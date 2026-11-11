@@ -25,6 +25,7 @@ import { SessionEventGate } from '../../shared/session-event-gate'
 import { asRecord, asString, extractAssistantText, extractCodexError, extractText, formatToolDoneStep, formatToolRunningStatus, itemIsUserMessage, summarizeCodexItem } from '../../shared/agent-event-text'
 import amatistaLogo from './assets/logoamatista.png'
 import { TaskControl } from './TaskPanel'
+import { useCubeView } from './CubeLayout'
 
 /**
  * Mascota Q (decorativa) -- window.Mascot lo expone mascot.js, un script
@@ -1572,6 +1573,9 @@ interface ChatPanelProps {
    *  criterio que el resto de esta interfaz -- sin este callback, el
    *  boton sigue cerrando el menu igual, sin fallar. */
   onOpenSettings?: () => void
+  /** Espacio cubico (K1): el panel no esta plano y de frente (gira, esta de costado o en la vista general). Su
+   *  rectangulo en pantalla no es real: la vista nativa del navegador se saca de la pantalla hasta que vuelva. */
+  spatialTransformed?: boolean
 }
 
 /**
@@ -1624,7 +1628,8 @@ function ChatPanel(props: ChatPanelProps) {
     onToolApprovalChange,
     autoConnectRequestId,
     onAutoConnectResult,
-    onOpenSettings
+    onOpenSettings,
+    spatialTransformed = false
   } = props
 
   const api = useMemo(() => window.universalAgent.forPanel(panelId), [panelId])
@@ -1717,6 +1722,13 @@ function ChatPanel(props: ChatPanelProps) {
     const el = browserContainerRef.current
     if (!el) return
     const report = (): void => {
+      // Espacio cubico (K1): bajo una transformacion 3D, getBoundingClientRect() es el rectangulo PROYECTADO, no el
+      // panel: la vista nativa quedaria mal ubicada y los clicks caerian en otro lado. Se saca de la pantalla.
+      // Provisorio hasta K2 (ocultarla explicitamente desde main).
+      if (spatialTransformed) {
+        void api.setBrowserViewBounds({ x: -20000, y: -20000, width: 1, height: 1 })
+        return
+      }
       const rect = el.getBoundingClientRect()
       void api.setBrowserViewBounds({ x: rect.x, y: rect.y, width: rect.width, height: rect.height })
     }
@@ -1724,7 +1736,7 @@ function ChatPanel(props: ChatPanelProps) {
     const observer = new ResizeObserver(report)
     observer.observe(el)
     return () => observer.disconnect()
-  }, [browserControlActive])
+  }, [browserControlActive, spatialTransformed])
   function pushTurnStep(step: string): void {
     turnStepsRef.current = [...turnStepsRef.current, step]
     setTurnSteps(turnStepsRef.current)
@@ -4395,6 +4407,21 @@ export default function App() {
     return { gridTemplateColumns: 'repeat(2, 1fr)', gridTemplateRows: 'repeat(2, 1fr)' }
   }, [openPanels.length])
 
+  // Espacio cubico (K1): los paneles abiertos son las caras laterales del cubo. Misma estructura que la grilla.
+  const cubeEnabled = settings.layoutMode === 'cube'
+  const cubePanels = useMemo(() => openPanels.map(entry => ({
+    panelId: entry.panelId,
+    chatId: entry.chatId,
+    title: chatSessions.find(chat => chat.id === entry.chatId)?.title ?? ''
+  })), [openPanels, chatSessions])
+  const cube = useCubeView(cubeEnabled, cubePanels, {
+    onAddPanel: () => {
+      const origin = openPanels.find(entry => entry.panelId === focusedPanelId) ?? openPanels[0]
+      if (origin) addPanelForChat(origin.chatId)
+    },
+    onFrontPanelChange: panelId => setFocusedPanelId(panelId)
+  })
+
   useEffect(() => {
     void bootstrap()
     void window.universalAgent.getFullscreen().then(setIsFullscreen)
@@ -6228,6 +6255,14 @@ export default function App() {
             >
               {isFullscreen ? 'Salir pantalla completa' : 'Pantalla completa'}
             </button>
+            {/* Espacio cubico (K1): grilla o cubo, guardado como preferencia. Los paneles no se reconectan. */}
+            <button
+              className="topbar-btn"
+              title="Cambiar entre la grilla de paneles y el espacio cubico"
+              onClick={() => mutateSettings(current => ({ ...current, layoutMode: current.layoutMode === 'cube' ? 'grid' : 'cube' }), true)}
+            >
+              {cubeEnabled ? 'Vista: cubo' : 'Vista: grilla'}
+            </button>
             {/* Fix real de UI (docs/_arch/verify_ui_paneles_0_9_0.md,
                 Problema 2): "Modelos y cuentas" era un segundo acceso
                 identico a Configuracion (mismo setSettingsOpen(true) que el
@@ -6238,10 +6273,17 @@ export default function App() {
         {openPanels.length === 0 ? (
           <div className="panels-empty">Cargando...</div>
         ) : (
-          <div className="panels-grid" style={panelsGridStyle}>
+          <div
+            ref={cube.stageRef}
+            className={cube.stageClassName}
+            style={cubeEnabled ? cube.stageStyle : panelsGridStyle}
+            {...cube.stageHandlers}
+          >
+            <div className="cube-rotor" style={cube.rotorStyle}>
             {openPanels.map((entry, index) => (
+              <div key={entry.panelId} className="panel-slot" {...cube.slotProps(index)}>
               <ChatPanel
-                key={entry.panelId}
+                spatialTransformed={!cube.isPanelFlat(index)}
                 panelId={entry.panelId}
                 panelIndex={index + 1}
                 chatId={entry.chatId}
@@ -6269,7 +6311,11 @@ export default function App() {
                 onAutoConnectResult={(success, error) => handleAutoConnectResult(entry.panelId, success, error)}
                 onOpenSettings={() => setSettingsOpen(true)}
               />
+              </div>
             ))}
+            {cube.extraFaces}
+            </div>
+            {cube.controls}
           </div>
         )}
       </main>

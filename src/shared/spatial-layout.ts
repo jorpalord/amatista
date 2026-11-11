@@ -1,0 +1,119 @@
+// Espacio cubico, K1 (docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md): el MODELO espacial, puro y sin
+// DOM. Decide que contenido va en cada cara, hacia donde mira el cubo, cual cara queda de frente y cual se puede usar.
+// Lo dibuja hoy el CSS 3D del renderer; manana lo puede dibujar una escena XR con las mismas reglas (seccion 4.1).
+//
+// Convenciones (las de CSS: x a la derecha, y hacia abajo, z hacia quien mira):
+// - cada cara lateral tiene un angulo base: frente 0, derecha 90, atras 180, izquierda 270;
+// - el cubo se orienta con `rotateX(pitch) rotateY(yaw)`; una cara lateral de angulo `a` queda de frente cuando
+//   `yaw + a` es multiplo de 360; arriba queda de frente con pitch -90 y abajo con pitch 90.
+
+export type CubeFace = 'front' | 'right' | 'back' | 'left' | 'top' | 'bottom'
+
+/** El anillo lateral, en el orden en que se reparten los paneles abiertos (D1: hasta 4). */
+export const LATERAL_FACES: readonly CubeFace[] = ['front', 'right', 'back', 'left']
+export const LATERAL_ANGLE: Readonly<Record<'front' | 'right' | 'back' | 'left', number>> = { front: 0, right: 90, back: 180, left: 270 }
+
+/** Un click se distingue de un arrastre a partir de este desplazamiento (contrato C5). */
+export const DRAG_THRESHOLD_PX = 7
+/** Grados de giro por pixel arrastrado. */
+export const DEGREES_PER_PX = 0.35
+
+export interface CubeOrientation {
+  yaw: number
+  pitch: number
+}
+
+/** Que se dibuja en cada cara. Las vistas de arriba y abajo son del chat que queda de frente (D2). */
+export type CubeFaceContent =
+  | { kind: 'panel'; panelId: string; slot: number }
+  | { kind: 'empty'; slot: number }
+  | { kind: 'tasks' }
+  | { kind: 'memory' }
+
+export const INITIAL_ORIENTATION: CubeOrientation = { yaw: 0, pitch: 0 }
+
+const mod360 = (degrees: number): number => ((degrees % 360) + 360) % 360
+
+/** Reparto de caras: los paneles abiertos ocupan el anillo lateral en orden; arriba, tareas y evidencia; abajo,
+ *  memoria y sistema. Mas de 4 paneles no caben en el anillo (MAX_PANELS = 4): los extra se ignoran. */
+export function layoutFaces(panelIds: readonly string[]): Record<CubeFace, CubeFaceContent> {
+  const lateral = Object.fromEntries(LATERAL_FACES.map((face, slot) => {
+    const panelId = panelIds[slot]
+    return [face, panelId ? { kind: 'panel', panelId, slot } : { kind: 'empty', slot }]
+  })) as Record<'front' | 'right' | 'back' | 'left', CubeFaceContent>
+  return { ...lateral, top: { kind: 'tasks' }, bottom: { kind: 'memory' } }
+}
+
+/** Alinea a la cara mas cercana (D6): yaw al multiplo de 90 mas cercano; pitch a -90, 0 o 90. */
+export function snapOrientation(orientation: CubeOrientation): CubeOrientation {
+  const yaw = Math.round(orientation.yaw / 90) * 90
+  const pitch = orientation.pitch <= -45 ? -90 : orientation.pitch >= 45 ? 90 : 0
+  return { yaw: yaw === 0 ? 0 : yaw, pitch }
+}
+
+/** La cara que mira a quien usa la app con esta orientacion (se alinea primero). */
+export function frontFace(orientation: CubeOrientation): CubeFace {
+  const snapped = snapOrientation(orientation)
+  if (snapped.pitch === -90) return 'top'
+  if (snapped.pitch === 90) return 'bottom'
+  const angle = mod360(-snapped.yaw)
+  return (Object.entries(LATERAL_ANGLE).find(([, base]) => base === angle)?.[0] ?? 'front') as CubeFace
+}
+
+/** Orientacion que trae `face` al frente, eligiendo el giro mas corto desde la actual (nunca una vuelta entera). */
+export function orientationForFace(face: CubeFace, current: CubeOrientation = INITIAL_ORIENTATION): CubeOrientation {
+  if (face === 'top') return { yaw: snapOrientation(current).yaw, pitch: -90 }
+  if (face === 'bottom') return { yaw: snapOrientation(current).yaw, pitch: 90 }
+  const target = -LATERAL_ANGLE[face as keyof typeof LATERAL_ANGLE]
+  const base = snapOrientation(current).yaw
+  const delta = mod360(target - base)
+  const shortest = delta > 180 ? delta - 360 : delta
+  const yaw = base + shortest
+  return { yaw: yaw === 0 ? 0 : yaw, pitch: 0 }
+}
+
+/** Pasa al panel siguiente (+1, la cara de la derecha) o al anterior (-1), siempre en el anillo lateral. */
+export function rotateRing(current: CubeOrientation, steps: number): CubeOrientation {
+  const yaw = snapOrientation(current).yaw - 90 * steps
+  return { yaw: yaw === 0 ? 0 : yaw, pitch: 0 }
+}
+
+/** Orientacion durante un arrastre: horizontal gira el anillo; vertical inclina hacia arriba o abajo (limite +-90). */
+export function dragOrientation(start: CubeOrientation, dx: number, dy: number, degreesPerPx: number = DEGREES_PER_PX): CubeOrientation {
+  const pitch = Math.max(-90, Math.min(90, start.pitch - dy * degreesPerPx))
+  return { yaw: start.yaw + dx * degreesPerPx, pitch }
+}
+
+/** Si un desplazamiento del puntero ya es un arrastre (y no un click). */
+export function isDrag(dx: number, dy: number): boolean {
+  return Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX
+}
+
+/** Una cara se puede usar (escribir, tocar botones) solo si esta de frente, alineada y sin la vista general (D3, D5). */
+export function isFaceInteractive(face: CubeFace, orientation: CubeOrientation, overview: boolean): boolean {
+  if (overview) return false
+  const snapped = snapOrientation(orientation)
+  return snapped.yaw === orientation.yaw && snapped.pitch === orientation.pitch && frontFace(orientation) === face
+}
+
+/** Transformacion base de cada cara dentro del cubo (ancho W y alto H de las caras laterales; profundidad = W).
+ *  Arriba y abajo giran sobre su propio plano con el anillo (`yaw`): sin compensarlo, al inclinar el cubo desde la
+ *  cara de atras quedaban cabeza abajo (encontrado en la prueba real de K1). `rotateZ(+-yaw)` las deja derechas. */
+export function faceTransform(face: CubeFace, width: number, height: number, yaw: number = 0): string {
+  // De a 90 grados: a mitad de un giro (vista general) el techo sigue calzando en las aristas del cubo; con el angulo
+  // exacto quedaba en diagonal. De frente (alineado) el resultado es el mismo.
+  const turn = Math.round(yaw / 90) * 90 || 0
+  if (face === 'top') return `rotateX(90deg) translateZ(${height / 2}px) rotateZ(${turn}deg)`
+  if (face === 'bottom') return `rotateX(-90deg) translateZ(${height / 2}px) rotateZ(${-turn || 0}deg)`
+  return `rotateY(${LATERAL_ANGLE[face as keyof typeof LATERAL_ANGLE]}deg) translateZ(${width / 2}px)`
+}
+
+/** Transformacion del cubo: la cara de frente queda en el plano de la pantalla (escala 1:1, su rectangulo es real);
+ *  en la vista general, el cubo se aleja e inclina para que se vean tres caras. */
+export function cubeTransform(orientation: CubeOrientation, width: number, height: number, overview: boolean): string {
+  const depth = frontFace(orientation) === 'top' || frontFace(orientation) === 'bottom' ? height / 2 : width / 2
+  if (overview) {
+    return `translateZ(${-depth}px) scale(0.55) rotateX(${orientation.pitch - 16}deg) rotateY(${orientation.yaw - 28}deg)`
+  }
+  return `translateZ(${-depth}px) rotateX(${orientation.pitch}deg) rotateY(${orientation.yaw}deg)`
+}

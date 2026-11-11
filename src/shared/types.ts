@@ -726,6 +726,8 @@ export interface AppSettings {
    * (connectSessionForWindow) rechaza conectar aunque la conexion exista por otra via.
    */
   deepseekPwaAcknowledged?: boolean
+  /** Espacio cubico (K1): como se muestran los paneles. Ausente = grilla (la vista de siempre). */
+  layoutMode?: 'grid' | 'cube'
 }
 
 /** Un preset simple -- ver AppSettings.presets. `providerId`/`modelId`

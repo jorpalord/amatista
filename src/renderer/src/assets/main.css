@@ -2129,3 +2129,79 @@ body,
 .task-form-criterion > input { flex: 1 1 220px; }
 .task-form .task-inline, .task-inline { flex-direction: row !important; align-items: center; gap: 5px !important; }
 .task-num { width: 64px; }
+
+/* Espacio cubico, K1 (CubeLayout.tsx, docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md). La grilla y el
+   cubo comparten estructura: en la grilla, el rotor y las ranuras no existen para el layout (display: contents) y
+   cada .chat-panel sigue siendo la celda de .panels-grid, como siempre. */
+.cube-rotor, .panel-slot { display: contents; }
+
+.panels-grid.cube-stage {
+  display: block !important;
+  position: relative;
+  overflow: hidden !important;
+  gap: 0;
+  perspective: 2400px;
+  background: radial-gradient(ellipse at center, #1b1428 0%, #100d19 72%);
+}
+.cube-stage .cube-rotor {
+  display: block;
+  position: absolute;
+  left: 50%;
+  top: calc(50% - 22px);
+  width: 0;
+  height: 0;
+  transform-style: preserve-3d;
+}
+.cube-stage .panel-slot,
+.cube-face,
+.cube-face-cover {
+  display: block;
+  position: absolute;
+  backface-visibility: hidden;
+  border-radius: 10px;
+}
+.cube-stage .panel-slot {
+  overflow: hidden;
+  background: #171717;
+  box-shadow: 0 0 0 1px rgba(188, 130, 244, .55), 0 0 28px rgba(188, 130, 244, .18);
+}
+.cube-stage .panel-slot > .chat-panel { width: 100%; height: 100%; }
+.cube-face {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 28px;
+  background: #20172f;
+  color: #f4effc;
+  box-shadow: 0 0 0 1px rgba(188, 130, 244, .55), 0 0 28px rgba(188, 130, 244, .18);
+}
+.cube-face-title { font-size: 20px; font-weight: 600; color: #deb2ff; }
+.cube-face-note { margin: 0; max-width: 60ch; color: #bdb1cc; font-size: 14px; line-height: 1.5; }
+.cube-face-action { border: 0; border-radius: 8px; padding: 10px 18px; background: #cf6614; color: #fff; font-size: 14px; cursor: pointer; }
+.cube-face-action:hover { background: #e07a2a; }
+.cube-face-cover { border: 0; background: transparent; cursor: pointer; }
+.cube-face-cover:hover { box-shadow: inset 0 0 0 2px #cf6614; }
+.cube-overview { cursor: grab; }
+.cube-controls {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  z-index: 5;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 12px;
+  background: rgba(32, 23, 47, .92);
+  box-shadow: 0 0 0 1px rgba(188, 130, 244, .35);
+}
+.cube-control { border: 0; border-radius: 8px; padding: 6px 10px; background: #2b223c; color: #f4effc; font-size: 13px; cursor: pointer; }
+.cube-control:hover { background: #3a2d52; }
+.cube-control-wide { padding: 6px 14px; }
+.cube-front-label { min-width: 220px; max-width: 420px; overflow: hidden; color: #bdb1cc; font-size: 12px; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) {
+  .cube-stage .cube-rotor { transition: none !important; }
+}

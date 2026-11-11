@@ -116,7 +116,9 @@ export function registerSettingsIpc(): void {
     browserControlAcknowledged: 'renderer',
     // EXPERIMENTAL DeepSeek PWA: lo escribe solo el boton de aceptacion de riesgo (App.tsx). main NO confia solo
     // en esto para permitir conectar -- connectSessionForWindow() lo vuelve a chequear (guard doble).
-    deepseekPwaAcknowledged: 'renderer'
+    deepseekPwaAcknowledged: 'renderer',
+    // Espacio cubico (K1): preferencia de vista, la escribe solo el interruptor de la barra superior.
+    layoutMode: 'renderer'
   }
 
   /** Asignacion generica campo por campo -- una funcion aparte (en vez de

@@ -52,6 +52,8 @@ interface StoredSettings {
   browserControlAcknowledged?: boolean
   /** EXPERIMENTAL DeepSeek PWA: mismo criterio (plano, no es secreto). */
   deepseekPwaAcknowledged?: boolean
+  /** Espacio cubico (K1): grilla o cubo (plano, no es secreto). */
+  layoutMode?: 'grid' | 'cube'
 }
 
 /** Fase 14: descarta cualquier valor invalido (no numerico, 0, negativo,
@@ -291,7 +293,8 @@ export function loadSettings(): AppSettings {
     // presets/projectRoots.
     computerUseAcknowledged: stored.computerUseAcknowledged ?? false,
     browserControlAcknowledged: stored.browserControlAcknowledged ?? false,
-    deepseekPwaAcknowledged: stored.deepseekPwaAcknowledged ?? false
+    deepseekPwaAcknowledged: stored.deepseekPwaAcknowledged ?? false,
+    layoutMode: stored.layoutMode === 'cube' ? 'cube' : 'grid'
   }
 }
 
@@ -352,7 +355,8 @@ export function saveSettings(settings: AppSettings): void {
     presets: settings.presets ?? [],
     computerUseAcknowledged: settings.computerUseAcknowledged ?? false,
     browserControlAcknowledged: settings.browserControlAcknowledged ?? false,
-    deepseekPwaAcknowledged: settings.deepseekPwaAcknowledged ?? false
+    deepseekPwaAcknowledged: settings.deepseekPwaAcknowledged ?? false,
+    layoutMode: settings.layoutMode === 'cube' ? 'cube' : 'grid'
   }
 
   writeFileSync(settingsPath(), JSON.stringify(stored, null, 2), 'utf8')
