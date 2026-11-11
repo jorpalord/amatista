@@ -53,6 +53,13 @@ export const EFFECT_TOOL_NAMES: ReadonlySet<string> = new Set([
   'send_to_window', 'parallel_ask'
 ])
 
+/** E2.2 (contrato E2 §4.1): las herramientas con efectos que pueden cambiar el WORKSPACE (no un aviso, ni otra app,
+ *  ni otro chat). Su ejecucion cuenta como "cambio registrado": deja obsoletas las comprobaciones anteriores de la
+ *  tarea. run_command y terminal_exec entran por las dudas: un comando puede escribir archivos. */
+export const WORKSPACE_CHANGE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'write_file', 'apply_patch', 'revert_file', 'run_command', 'terminal_exec', 'generate_image'
+])
+
 /** Nunca dentro de una receta: una receta no puede extender el catalogo, orquestar turnos en otros paneles ni
  *  salir del modo plan. */
 export const RECIPE_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([

@@ -12,6 +12,10 @@ import type {
   SandboxMode,
   StoredChatMessage,
   StoredChatSession,
+  StoredTask,
+  TaskContract,
+  TaskDetail,
+  TaskResult,
   ToolApprovalRequest
 } from '../shared/types'
 
@@ -139,6 +143,19 @@ interface UniversalAgentApi {
   getSettings(): Promise<AppSettings>
   saveSettings(settings: AppSettings): Promise<{ success: boolean }>
   resetLocalState(): Promise<AppSettings>
+  /** E2.2: borra el registro interno de los turnos sin tarea ya terminados (no toca los mensajes). */
+  purgeTasklessRunEvents(): Promise<{ runs: number; events: number }>
+
+  // E2.7: tareas con evidencia (ipc-tasks.ts). Cada canal devuelve { ok, value } o { ok: false, error }.
+  listTasks(): Promise<TaskResult<StoredTask[]>>
+  createTask(payload: { title: string; contract: TaskContract; chatId?: string; activate?: boolean }): Promise<TaskResult<TaskDetail>>
+  setActiveTask(chatId: string, taskId: string | null): Promise<TaskResult<null>>
+  activeTaskForChat(chatId: string): Promise<TaskResult<TaskDetail | null>>
+  taskDetail(taskId: string): Promise<TaskResult<TaskDetail>>
+  runTaskChecks(taskId: string): Promise<TaskResult<TaskDetail>>
+  runTaskCheck(payload: { taskId: string; criterionId: string; manual?: { passed: boolean; note?: string } }): Promise<TaskResult<TaskDetail>>
+  acceptTask(taskId: string): Promise<TaskResult<TaskDetail>>
+  deleteTask(taskId: string): Promise<TaskResult<null>>
 
   loadChats(): Promise<ChatDatabaseSnapshot>
   ensureChatSession(payload: {

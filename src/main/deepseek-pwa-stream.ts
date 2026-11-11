@@ -23,6 +23,8 @@ export type DeepSeekStreamEvent =
   | { kind: 'title'; title: string }
   | { kind: 'error'; code: unknown; msg: string }
   | { kind: 'initial'; thinkingEnabled: boolean | null; searchEnabled: boolean | null }
+  /** E2.3: `accumulated_token_usage` de la respuesta (el ultimo valor manda). */
+  | { kind: 'usage'; tokens: number }
 
 const CONTENT_PATH = /^response\/fragments\/(-?\d+)\/content$/
 
@@ -119,7 +121,14 @@ export class DeepSeekStreamParser {
     if (path === 'response/fragments' && Array.isArray(record.v)) { this.recognized = true; this.addFragments(record.v, out); return }
     // Regla 5: status final (FINISHED / INCOMPLETE / otro -- se reporta tal cual). quasi_status se ignora.
     if (path === 'response/status' && typeof record.v === 'string') { this.recognized = true; out.push({ kind: 'status', status: record.v }); return }
-    if (path.endsWith('quasi_status') || path.endsWith('accumulated_token_usage') || path.endsWith('elapsed_secs')) { this.recognized = true; return }
+    // E2.3: accumulated_token_usage ya no se descarta (consumo de la ejecucion). elapsed_secs es solo el tiempo de un
+    // fragmento de razonamiento, no del turno: se sigue ignorando.
+    if (path.endsWith('accumulated_token_usage')) {
+      this.recognized = true
+      if (typeof record.v === 'number' && Number.isFinite(record.v)) out.push({ kind: 'usage', tokens: record.v })
+      return
+    }
+    if (path.endsWith('quasi_status') || path.endsWith('elapsed_secs')) { this.recognized = true; return }
     // Regla 3/4: contenido del fragmento indicado (-1 = el ultimo), enrutado por su tipo.
     const match = CONTENT_PATH.exec(path)
     if (match && typeof record.v === 'string') {
@@ -174,6 +183,8 @@ export interface DeepSeekTurnOutcome {
   cancelledByUser: boolean
   inactivityTimeout: boolean
   unrecognizedSamples: string[]
+  /** E2.3: tokens de la respuesta segun la pagina (`accumulated_token_usage`); null/ausente = no lo informo. */
+  tokenUsage?: number | null
 }
 
 /** Los 2 limites reales de la interfaz web de DeepSeek que Amatista reconoce por nombre. */

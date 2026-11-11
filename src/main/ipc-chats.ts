@@ -13,7 +13,7 @@ import {
   saveChatMessage
 } from './chat-store'
 import { cancelTurnAndWait, sessionRegistry } from './runtime-state'
-import { discardRunsSince } from './run-store'
+import { discardRunsSince, purgeTasklessRunEvents } from './run-store'
 import type { ChatAttachment, ConversationRole } from '../shared/types'
 
 /** E1.6: cuanto se espera a que termine el turno cancelado antes de borrar (despues se descarta igual). */
@@ -99,4 +99,8 @@ export function registerChatsIpc(): void {
 
   ipcMain.handle('chats:deleteMessagesFrom', (_event, payload: { chatId: string; fromMessageId: string }) =>
     deleteMessagesFromStoppingTurn(payload.chatId, payload.fromMessageId))
+
+  // E2.2 (decision del usuario, contrato E2 §7.3): purga manual del registro interno de los turnos sin tarea ya
+  // terminados (la automatica, a los 30 dias, corre al arrancar). Los mensajes del chat no se tocan.
+  ipcMain.handle('runs:purgeTaskless', () => purgeTasklessRunEvents(0))
 }

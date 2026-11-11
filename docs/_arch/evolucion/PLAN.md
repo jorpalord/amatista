@@ -45,7 +45,7 @@ Disciplina de cada incremento (de la ruta): **hallazgo o necesidad → contrato 
 
 ### Bloque 2 — tareas con evidencia
 
-`E2.1` → `E2.2` → `E2.3` (consumo; comparte trabajo con `E4.1`) → `E2.4` (decisiones humanas; necesita `E5.0`) → `E2.5` → `E2.6` → `E2.7`.
+`E2.1` (tablas, tipos y estado de evidencia; **hecho**, 2026-11-11) → `E2.2` (ejecuciones unidas a su tarea, registro ampliado, evidencia derivada al terminar cada ejecución, retención de 30 días; **hecho**, 2026-11-11) → `E2.3` (consumo con procedencia de los 5 runtimes, con salidas reales; comparte trabajo con `E4.1`; **hecho**, 2026-11-11) → `E2.4` (decisiones humanas con tipo y origen, plan aprobado como nota; **hecho**, 2026-11-11) → `E2.5` (foto del workspace antes y después: los cambios de los CLI y de Codex entran en la evidencia; **hecho**, 2026-11-11) → `E2.6` (Amatista corre las comprobaciones: comando, diagnósticos, manual; **hecho**, 2026-11-11) → `E2.7` (interfaz mínima: la tarjeta de la tarea para auditarla sin leer el chat, comprobaciones y Aceptar; **hecho**, verificado en la app real con storage aislado, 2026-11-11). **Bloque 2 completo.**
 
 ### Bloque 3 — paralelismo aislado
 
@@ -78,4 +78,4 @@ Después de los bloques 1 y 2 y de `E5.1`: `E5.2` → `E5.3` → `E5.4` → `E5.
 
 ## 5. Primer paso recomendado
 
-Bloque 0, empezando por `E1.1` (`send_to_window`) y `E5.0` (validación de `trust` en main): son chicos, cada uno tiene una prueba en rojo clara y no dependen de ninguna decisión abierta. **Hechos el 2026-11-11.** `E1.2` y `E3.0a` también hechos. Del bloque 0 solo queda `E5.1` (prueba con teléfono físico, la hace el usuario). `E1.3` a `E1.6` hechos; la decisión 1 de §4 la tomó el usuario (sí al diálogo). `E1.7` hecho: la decisión con evidencia está en el contrato E1 §3.8. `E1.8` (la mitigación que propuso E1.7) también hecho: el bloque 1 está completo. Las decisiones 3 y 4 (y la retención, E2 §7.3) las tomó el usuario: el bloque 2 puede empezar por `E2.1`.
+Bloque 0, empezando por `E1.1` (`send_to_window`) y `E5.0` (validación de `trust` en main): son chicos, cada uno tiene una prueba en rojo clara y no dependen de ninguna decisión abierta. **Hechos el 2026-11-11.** `E1.2` y `E3.0a` también hechos. Del bloque 0 solo queda `E5.1` (prueba con teléfono físico, la hace el usuario). `E1.3` a `E1.6` hechos; la decisión 1 de §4 la tomó el usuario (sí al diálogo). `E1.7` hecho: la decisión con evidencia está en el contrato E1 §3.8. `E1.8` (la mitigación que propuso E1.7) también hecho: el bloque 1 está completo. Las decisiones 3 y 4 (y la retención, E2 §7.3) las tomó el usuario: el bloque 2 puede empezar por `E2.1`. **El bloque 2 está completo** (`E2.1` a `E2.7`). Sin decisiones pendientes se puede seguir con `E3.0` o con `E4.1`/`E4.2`; el resto del bloque 3 espera la decisión F2 (5 a 7) y el bloque 5 espera `E5.1`.

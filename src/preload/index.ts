@@ -10,6 +10,10 @@ import type {
   SandboxMode,
   StoredChatMessage,
   StoredChatSession,
+  StoredTask,
+  TaskContract,
+  TaskDetail,
+  TaskResult,
   ToolApprovalRequest
 } from '../shared/types'
 
@@ -196,6 +200,29 @@ const api = {
 
   resetLocalState: (): Promise<AppSettings> =>
     ipcRenderer.invoke('settings:resetLocalState'),
+  /** E2.2: borra el registro interno de los turnos sin tarea ya terminados (no toca los mensajes). */
+  purgeTasklessRunEvents: (): Promise<{ runs: number; events: number }> =>
+    ipcRenderer.invoke('runs:purgeTaskless'),
+
+  // E2.7: tareas con evidencia (ipc-tasks.ts). Cada canal devuelve { ok, value } o { ok: false, error }.
+  listTasks: (): Promise<TaskResult<StoredTask[]>> =>
+    ipcRenderer.invoke('tasks:list'),
+  createTask: (payload: { title: string; contract: TaskContract; chatId?: string; activate?: boolean }): Promise<TaskResult<TaskDetail>> =>
+    ipcRenderer.invoke('tasks:create', payload),
+  setActiveTask: (chatId: string, taskId: string | null): Promise<TaskResult<null>> =>
+    ipcRenderer.invoke('tasks:setActive', { chatId, taskId }),
+  activeTaskForChat: (chatId: string): Promise<TaskResult<TaskDetail | null>> =>
+    ipcRenderer.invoke('tasks:activeForChat', chatId),
+  taskDetail: (taskId: string): Promise<TaskResult<TaskDetail>> =>
+    ipcRenderer.invoke('tasks:detail', taskId),
+  runTaskChecks: (taskId: string): Promise<TaskResult<TaskDetail>> =>
+    ipcRenderer.invoke('tasks:runChecks', taskId),
+  runTaskCheck: (payload: { taskId: string; criterionId: string; manual?: { passed: boolean; note?: string } }): Promise<TaskResult<TaskDetail>> =>
+    ipcRenderer.invoke('tasks:runCheck', payload),
+  acceptTask: (taskId: string): Promise<TaskResult<TaskDetail>> =>
+    ipcRenderer.invoke('tasks:accept', taskId),
+  deleteTask: (taskId: string): Promise<TaskResult<null>> =>
+    ipcRenderer.invoke('tasks:delete', taskId),
 
   loadChats: (): Promise<ChatDatabaseSnapshot> =>
     ipcRenderer.invoke('chats:load'),

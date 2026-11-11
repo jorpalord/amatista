@@ -1,6 +1,6 @@
 # CONTRACT — Etapa 2: tareas con evidencia
 
-> **Estado:** diseño, sin implementar. Base: Amatista 0.16.0, `master` @ `6a06a35`.
+> **Estado:** implementado — `E2.1` a `E2.7` hechos, bloque 2 completo (2026-11-11). Base del diseño: Amatista 0.16.0, `master` @ `6a06a35`.
 > **Ruta:** [`RUTA_EVOLUCION_AMATISTA.md`](../RUTA_EVOLUCION_AMATISTA.md), etapa 2. **Plan e incrementos:** [`PLAN.md`](PLAN.md).
 > **Depende de:** etapa 1 (persistencia desde el motor e identidad de ejecución, [`CONTRACT_E1`](CONTRACT_E1_EJECUCION_CONFIABLE.md)).
 > Toda afirmación sobre el código actual cita archivo y línea de `master`. Lo que aparece como "propuesto" no existe todavía.
@@ -158,13 +158,21 @@ Se toma de la sesión en el instante en que empieza la ejecución (`runTurnForWi
   - → `comprobado`: **todos** los criterios `required` con procedimiento tienen un `task_checks` `passed` posterior al último cambio registrado.
   - → `aceptado`: solo por la acción humana explícita "Aceptar" (PC; teléfono recién en la etapa 5, con scope `control`).
 - Un cambio registrado después de una comprobación devuelve la tarea a `implementado` (la comprobación quedó obsoleta), y queda visible en el historial.
+  - **Lectura adoptada (E2.1, 2026-11-11).** La regla de arriba, al pie de la letra, haría que `implementado` no se vea nunca (apenas hay cambios faltan resultados) y choca con "un cambio posterior devuelve la tarea a `implementado`". Se implementa así (`deriveEvidence`, `src/main/task-store.ts`):
+    - `implementado`: hay trabajo hecho y, desde el último cambio, no corrió ninguna comprobación de un criterio obligatorio. También cuando no hay criterios obligatorios con comprobación (se acepta solo por revisión humana).
+    - `pendiente_de_comprobar`: desde el último cambio corrió al menos una de esas comprobaciones, o alguna no puede correr (falta acceso: un comando con el sandbox `read-only`), y no todas pasaron.
+    - `comprobado`: hay **al menos un** criterio obligatorio con comprobación y **todos** pasaron después del último cambio. Nunca es vacío: una tarea sin comprobaciones no queda "comprobada" sin haber comprobado nada.
+    - `aceptado`: aceptación humana sin cambios posteriores; un cambio posterior la deja obsoleta (`acceptanceStale`) y la tarea vuelve a derivarse de sus hechos.
+    - De cada criterio manda su **última** comprobación posterior al último cambio; `inconclusive` y `skipped` no cuentan como pasado. Lo que falta se informa por criterio (`sin_resultado`, `fallo`, `inconcluso`, `omitido`, `sin_acceso`).
 - Un revisor automático (otro modelo) agrega `human_note`/hallazgos; **nunca** cambia `evidence_state` a `aceptado`.
 
 ### 4.2 Registro de eventos de una ejecución
 
 - Un solo punto de enganche en el flujo de eventos de sesión, con el mismo patrón que `fanOutToRemote` (`runtime-state.ts:443`, en `try/catch`, nunca rompe el flujo): cada `item/toolCall/status`, error y decisión de aprobación de un chat con una ejecución abierta se agrega a `run_events`.
 - **Nunca** se guardan secretos (API keys, tokens), contenidos `data:` ni archivos completos: se reutiliza el filtrado de `remote-observers.ts:47-65` (claves prohibidas, recortes de 4.000 caracteres).
+  - **Ajuste (E2.2):** no se reutiliza ese filtro sino una **proyección armada a mano** (`projectRunEvents`, `run-store.ts`): herramienta, resultado, destino, `+/-` líneas, error recortado. Motivo: el filtro remoto descarta `path` (bien para el teléfono), y la ruta del archivo cambiado es justamente la evidencia; además, armar la proyección deja afuera por construcción todo lo que no se nombra (el `content` de `write_file`, el texto de `keyboard_type`, cualquier `data:`), en vez de depender de una lista de claves prohibidas.
 - Las decisiones humanas (`approval_decided`) guardan id, tipo de aprobación (requiere la clasificación de la etapa 5, §E5.0), título, decisión, hora y origen (`pc` | `phone`).
+  - **Implementado en E2.4:** decisión `aprobada`/`rechazada`/`cancelada`/`otra`; origen `pc`/`phone` (el humano), `confianza` (aprobada sola por la confianza de sesión que el humano activó antes) o `sistema` (anulada al cancelarse el turno, al desconectarse o al terminar el turno con un pedido de Codex sin responder, con su motivo); si se pidió confiar en la sesión, si la confianza quedó `activada` o `ignorada` (E5.0); `waitedMs` (espera de la respuesta humana). Los pedidos de Codex (`codex-server-request`) también. Reemplaza a `approval_resolved` de E1.6 (la recuperación reconoce los dos).
 
 ### 4.3 Cambios: Amatista los mide, no el modelo
 
@@ -172,6 +180,7 @@ Como los CLI y Codex editan sin pasar por `tool-registry.ts` (sin TOCTOU ni VCS 
 
 - **Si el workspace es un repo Git:** `WorkspaceSnapshot = { head, statusPorcelain, diffHash }` al empezar y al terminar la ejecución (`git rev-parse HEAD`, `git status --porcelain`, hash de `git diff`). La diferencia entre ambos es el cambio de esa ejecución. El diff completo se recalcula a pedido, no se copia a la base.
 - **Si no es Git:** lista de rutas tocadas según los eventos (`write_file`/`apply_patch`, Codex `fileChange`) + commits del VCS oculto en esa ventana de tiempo. Se marca como `parcial` en la evidencia.
+- **Implementado en E2.5 (`workspace-snapshot.ts`), con dos ajustes.** (1) La foto Git guarda, además de `HEAD`, cada archivo de `git status --porcelain` con una **huella de su contenido** (no un `diffHash` único): así la comparación dice qué archivos cambió la ejecución, incluido uno que ya estaba modificado antes y se volvió a tocar, y suma los archivos de los commits nuevos. (2) Se miden **solo las ejecuciones de una tarea** (la evidencia es de las tareas, y `git status` en un repo grande puede tardar); cada comando git tiene tiempo máximo y medir nunca rompe un turno. Sin Git, `measured: false` y `partial: true` (la evidencia usa los eventos de la ejecución); el VCS oculto no se consulta todavía.
 - Ejecuciones concurrentes en el mismo workspace hacen ambigua la atribución: se registra `ambiguous: true` (lo resuelve el aislamiento de la etapa 3).
 
 ### 4.4 Comprobaciones
@@ -202,19 +211,19 @@ getTaskEvidence(taskId: TaskId): TaskEvidence               // pedido, cambios, 
 
 | Id | Alcance | Prueba específica | Criterio de cierre |
 |---|---|---|---|
-| E2.1 | `task-store.ts`: tablas, tipos y funciones puras de transición de estado | Tests de transiciones (incluida la invalidación por cambio posterior) y de migración idempotente sobre una base existente | Arranca sobre una copia de la base real sin tocar las tablas actuales |
-| E2.2 | Asociar ejecuciones a tareas (`task_id`) sobre las ejecuciones que ya abre la etapa 1 (E1.3); ampliar `run_events` con llamadas a herramientas, cambios y errores | Test con la PWA falsa y con un runtime API simulado: las ejecuciones de una tarea quedan unidas a ella con la identidad correcta aunque el panel cambie de modelo | Cambiar de modelo en el panel no altera la identidad de una ejecución pasada |
-| E2.3 | Consumo reportado por runtime, con procedencia (detalle en etapa 4, §E4.1) | Fixtures reales de salida de Claude CLI, Antigravity, Codex y DeepSeek | Lo no informado queda `unknown`, nunca 0 |
-| E2.4 | Registro de decisiones humanas (depende de la clasificación de aprobaciones, E5.0) | Aprobar, rechazar y cancelar dejan un `approval_decided` con tipo y origen | — |
-| E2.5 | `WorkspaceSnapshot` antes/después | Repo temporal: un CLI simulado edita sin pasar por tools → el cambio aparece igual | Cambios de CLI/Codex visibles en la evidencia |
-| E2.6 | `CheckRunner` + `task_checks` | Comando que pasa, que falla, que excede el tiempo; diagnóstico LSP | Código de salida estructurado; nada se oculta |
-| E2.7 | Interfaz mínima: tarjeta de tarea con contrato, estado, ejecuciones, comprobaciones y botón "Aceptar" | Verificación real con la app (storage aislado) | Una tarea se audita sin leer el chat |
+| E2.1 | `task-store.ts`: tablas, tipos y funciones puras de transición de estado (**hecho**) | Tests de transiciones (incluida la invalidación por cambio posterior) y de migración idempotente sobre una base existente | Arranca sobre una copia de la base real sin tocar las tablas actuales |
+| E2.2 | Asociar ejecuciones a tareas (`task_id`) sobre las ejecuciones que ya abre la etapa 1 (E1.3); ampliar `run_events` con llamadas a herramientas, cambios y errores (**hecho**) | Test con la PWA falsa y con un runtime API simulado: las ejecuciones de una tarea quedan unidas a ella con la identidad correcta aunque el panel cambie de modelo | Cambiar de modelo en el panel no altera la identidad de una ejecución pasada |
+| E2.3 | Consumo reportado por runtime, con procedencia (detalle en etapa 4, §E4.1) (**hecho**; falta la salida real de un turno exitoso de Claude CLI) | Fixtures reales de salida de Claude CLI, Antigravity, Codex y DeepSeek | Lo no informado queda `unknown`, nunca 0 |
+| E2.4 | Registro de decisiones humanas (depende de la clasificación de aprobaciones, E5.0) (**hecho**) | Aprobar, rechazar y cancelar dejan un `approval_decided` con tipo y origen | — |
+| E2.5 | `WorkspaceSnapshot` antes/después (**hecho**) | Repo temporal: un CLI simulado edita sin pasar por tools → el cambio aparece igual | Cambios de CLI/Codex visibles en la evidencia |
+| E2.6 | `CheckRunner` + `task_checks` (**hecho**) | Comando que pasa, que falla, que excede el tiempo; diagnóstico LSP | Código de salida estructurado; nada se oculta |
+| E2.7 | Interfaz mínima: tarjeta de tarea con contrato, estado, ejecuciones, comprobaciones y botón "Aceptar" (**hecho**) | Verificación real con la app (storage aislado) | Una tarea se audita sin leer el chat |
 
 ## 7. Decisiones abiertas
 
 1. **Cómo nace una tarea:** ¿solo por acción explícita del humano (botón "Nueva tarea" con el formulario del contrato) o también propuesta por el modelo y confirmada por el humano? Recomendación: ambas, pero el modelo solo propone; la tarea existe recién al confirmar. **Decidido por el usuario (2026-11-11): ambas; el modelo solo propone y la tarea existe recién al confirmar.**
 2. **Turnos sin tarea:** ¿registrar ejecuciones para todos los turnos (recomendado: sí, `task_id` NULL, sirve para la etapa 4) o solo para los que pertenecen a una tarea? **Decidido por el usuario (2026-11-11): todos** (además, la recuperación tras un cierre y el diario de acciones de E1.6 dependen de eso).
-3. **Retención:** ¿cuánto tiempo se guardan `run_events` de turnos sin tarea? Propuesta: 30 días, con purga manual. **Decidido por el usuario (2026-11-11): 30 días, con purga manual.** Solo el registro interno de las ejecuciones; los mensajes del chat no se tocan.
+3. **Retención:** ¿cuánto tiempo se guardan `run_events` de turnos sin tarea? Propuesta: 30 días, con purga manual. **Decidido por el usuario (2026-11-11): 30 días, con purga manual.** Solo el registro interno de las ejecuciones; los mensajes del chat no se tocan. Implementado en `E2.2`: al arrancar se borran los eventos de las ejecuciones sin tarea cerradas hace más de 30 días, y Configuración → "Registro de ejecuciones" tiene la purga manual (todas las cerradas). Nunca la evidencia de una tarea ni una ejecución en curso; la fila de cada ejecución queda.
 
 ## 8. Fuera de alcance
 

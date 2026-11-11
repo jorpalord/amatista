@@ -124,7 +124,7 @@ Vue quedó descartado tal cual está (`@vue/language-server` sin camino real hoy
 - [`docs/_arch/HISTORY.md`](docs/_arch/HISTORY.md) — bitácora append-only, una entrada por fase/fix.
 - [`docs/_arch/PENDING.md`](docs/_arch/PENDING.md) — lo que sigue abierto, descartado explícitamente, o resuelto (con motivo).
 - [`docs/_arch/RUTA_EVOLUCION_AMATISTA.md`](docs/_arch/RUTA_EVOLUCION_AMATISTA.md) — hacia dónde va Amatista: ejecución confiable, tareas con evidencia, trabajo en paralelo aislado, eficiencia medible y asistente remoto.
-- [`docs/_arch/evolucion/`](docs/_arch/evolucion/PLAN.md) — contratos de implementación de esa ruta (uno por etapa) y el plan de incrementos. Implementación en curso: bloque 0 y bloque 1 completo, `E1.1` a `E1.8` (ejecuciones registradas, main guarda la salida de los turnos, foto al conectar con eventos numerados, recuperación tras un cierre, pregunta al cerrar con turnos trabajando, y ninguna clave cifrada se pierde en silencio).
+- [`docs/_arch/evolucion/`](docs/_arch/evolucion/PLAN.md) — contratos de implementación de esa ruta (uno por etapa) y el plan de incrementos. Implementación en curso: bloque 0 y bloque 1 completo, `E1.1` a `E1.8` (ejecuciones registradas, main guarda la salida de los turnos, foto al conectar con eventos numerados, recuperación tras un cierre, pregunta al cerrar con turnos trabajando, y ninguna clave cifrada se pierde en silencio). Bloque 2 (tareas con evidencia) completo, `E2.1` a `E2.7`: la tarea con su pedido y criterios, las ejecuciones unidas a ella con su consumo y las decisiones humanas, la foto del workspace, las comprobaciones que corre Amatista y una tarjeta para auditarla y aceptarla sin leer el chat (botón 📋 en el encabezado de cada panel).
 
 ## Desarrollo
 

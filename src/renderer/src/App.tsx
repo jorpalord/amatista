@@ -24,6 +24,7 @@ import { runtimeFor } from '../../shared/runtime-for'
 import { SessionEventGate } from '../../shared/session-event-gate'
 import { asRecord, asString, extractAssistantText, extractCodexError, extractText, formatToolDoneStep, formatToolRunningStatus, itemIsUserMessage, summarizeCodexItem } from '../../shared/agent-event-text'
 import amatistaLogo from './assets/logoamatista.png'
+import { TaskControl } from './TaskPanel'
 
 /**
  * Mascota Q (decorativa) -- window.Mascot lo expone mascot.js, un script
@@ -3493,6 +3494,8 @@ function ChatPanel(props: ChatPanelProps) {
               compartido -- mismos 2 controles identificados como de menor
               frecuencia real de uso (verify_ui_sidebar_header.md Tarea 1).
               Modelo/Panel/× siguen visibles, sin cambio. */}
+          {/* E2.7: la tarea activa del chat (titulo y estado); abre la tarjeta para auditarla sin leer el chat. */}
+          <TaskControl chatId={activeChat.id} workspacePath={activeWorkspacePath ?? ''} turnActive={turnActive} />
           <button
             className="topbar-btn"
             title="Más acciones"
@@ -5573,6 +5576,17 @@ export default function App() {
     return 'Instala Antigravity CLI con el boton Instalar Antigravity CLI; luego pulsa Revisar CLI.'
   }
 
+  /** E2.2 (decision del usuario, contrato E2 §7.3): purga manual del registro de turnos sin tarea. */
+  async function purgeTasklessRunEvents(): Promise<void> {
+    if (!window.confirm('¿Borrar el registro interno de todos los turnos sin tarea ya terminados? Los mensajes del chat no se tocan.')) return
+    try {
+      const result = await window.universalAgent.purgeTasklessRunEvents()
+      setNotice(result.events > 0 ? `Registro borrado: ${result.events} eventos de ${result.runs} turnos.` : 'No había registro de turnos sin tarea para borrar.')
+    } catch (error) {
+      setNotice(`No se pudo borrar el registro: ${String(error)}`)
+    }
+  }
+
   async function resetLocalState(): Promise<void> {
     const ok = window.confirm(
       'Esto borrara conexiones, modelos y carpetas raiz guardadas por Electron. No borra archivos del disco. Continuar?'
@@ -6793,6 +6807,25 @@ export default function App() {
                         <option key={model.id} value={model.id}>{providerIdentity(provider).name} · {model.displayName}</option>
                       ))}
                     </select>
+                  </>
+                )}
+              </section>
+
+              {/* E2.2 (docs/_arch/evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md §7.3): retencion del registro de ejecuciones. */}
+              <section className="settings-section">
+                <button className="settings-section-toggle" onClick={() => toggleSettingsSection('registroEjecuciones')}>
+                  <h3>Registro de ejecuciones</h3>
+                  <span className={expandedSettingsSections.has('registroEjecuciones') ? 'settings-section-chevron expanded' : 'settings-section-chevron'}>›</span>
+                </button>
+                {expandedSettingsSections.has('registroEjecuciones') && (
+                  <>
+                    <p className="settings-hint">
+                      De cada turno, Amatista guarda un registro interno (herramientas usadas, archivos cambiados, errores) que sirve de evidencia.
+                      El de los turnos que no son parte de una tarea se borra solo a los 30 días; el de las tareas se conserva. Los mensajes del chat nunca se tocan.
+                    </p>
+                    <div className="settings-actions-row">
+                      <button onClick={() => void purgeTasklessRunEvents()}>Borrar ahora el registro de turnos sin tarea</button>
+                    </div>
                   </>
                 )}
               </section>

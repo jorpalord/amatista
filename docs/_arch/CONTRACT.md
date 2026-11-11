@@ -6591,3 +6591,328 @@ Sexto incremento del bloque 1 (el último) de la ruta de evolución (`docs/_arch
 **No verificado:** la interfaz en la app real (los avisos se probaron por tipos y por el estado que los alimenta, no mirándolos en pantalla).
 
 Archivos: `src/main/safe-storage-guard.ts` (nuevo), `src/main/settings-store.ts`, `src/main/ipc-settings.ts`, `src/main/remote-tls.ts`, `src/main/remote-server.ts`, `src/shared/types.ts`, `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`, `tests/regression/secret-preservation.test.ts` (nuevo), `tests/regression/run-recovery.test.ts`, `docs/_arch/evolucion/experimentos/e17-safestorage/run.cjs` y `harness/main.js` (escenario G).
+
+## E2.1 — tareas con evidencia: tablas, tipos y estado de evidencia
+
+Primer incremento del bloque 2 de la ruta de evolución (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md` §3, §4.1 y §6. Decisiones del usuario aplicadas: la 3 (una tarea la crea el humano, o el modelo la propone y existe recién al confirmar) y la 4 (se registran todas las ejecuciones).
+
+**Cambio:**
+- **Tipos (`src/shared/types.ts`):** `TaskId`, `TaskContract`, `AcceptanceCriterion`, `CheckProcedure` (`command`, `diagnostics`, `manual`), `CheckStatus`, `EvidenceState`, `StoredTask`, `StoredTaskCheck`. El presupuesto (`budget`) queda para la etapa 4.
+- **Esquema (`src/main/task-schema.ts`, nuevo):**
+  - `migrateTaskSchema` crea `tasks` y `task_checks` y agrega a `task_runs` (nacida en E1.3) `task_id`, `usage_json`, `error_json`, `workspace_before_json` y `workspace_after_json`, más índices.
+  - Mismo mecanismo de siempre (`CREATE TABLE IF NOT EXISTS` + `ALTER TABLE … ADD COLUMN`), pero cada columna se agrega **solo si falta** (`PRAGMA table_info`) en vez del `try/catch` que se traga cualquier error. Todo va en una transacción.
+  - Sin `task_runs` falla con un mensaje claro y no deja nada a medias.
+  - `chat-store.ts` la corre al abrir la base. Va en un archivo aparte de `task-store.ts` para evitar un ciclo de imports.
+- **Tareas (`src/main/task-store.ts`, nuevo):**
+  - `deriveEvidence(facts)`: **pura y determinista**. A partir de los hechos (criterios, ejecuciones, último cambio, comprobaciones, sandbox, aceptación) devuelve el estado, lo que falta por criterio, las comprobaciones obsoletas y si la aceptación quedó obsoleta. Usa la **lectura adoptada** de §4.1, anotada en el contrato:
+    - `comprobado` nunca es vacío;
+    - un cambio posterior deja obsoletas las comprobaciones y la aceptación, y la tarea vuelve a `implementado`;
+    - con el sandbox `read-only`, un criterio con comando queda `sin_acceso`.
+  - `validateTaskContract`: el pedido completo. Revisa ids únicos, comandos con tiempo máximo razonable (≤ 30 min), diagnósticos con rutas, comprobación manual con instrucciones, workspace si hay comprobaciones que lo usan, y que se pidan comprobaciones solo si existe alguna. Los mensajes se muestran tal cual.
+  - `createTask` valida antes de guardar (una tarea inválida no se guarda), crea la tarea en `propuesto` con id `task_<uuid>`, y la acompañan `getTask` y `listTasks`.
+  - Las ejecuciones se unen a una tarea en E2.2, las comprobaciones las corre el `CheckRunner` (E2.6) y la aceptación la escribe la acción humana (E2.7).
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas | ✅ `tests/regression/task-store.test.ts` (11): `propuesto` (sin ejecución terminada con cambios; `fallido`/`cancelado`/`interrumpido`/`ejecutando` no cuentan); `implementado` → `pendiente_de_comprobar` → `comprobado` con lo que falta por criterio (un opcional que falla no bloquea); la última comprobación manda (`inconcluso`/`omitido` no cuentan como pasado); **invalidación**: un cambio posterior las deja obsoletas, vuelve a `implementado` y una comprobación a la misma hora que el cambio no vale; `sin_acceso` en `read-only`; `comprobado` nunca vacío; `aceptado` solo por aceptación humana y obsoleta tras un cambio; monótona salvo invalidación y pura (entrada congelada); validación del pedido (12 errores distintos); **migración sobre una base existente con datos** (esquema y contenido de las tablas previas intactos, fila de `task_runs` igual con las columnas nuevas vacías, segunda corrida idéntica, sin `task_runs` falla sin dejar nada); alta y lectura por el camino real de `chat-store` |
+| 2 | Criterio de cierre: **arrancar sobre una copia de la base real** | ✅ Sin ninguna instancia de Amatista corriendo, se copió `config/amatista.db` (cerrada limpia, sin `-wal`/`-shm`) a una carpeta temporal, verificando el hash, y se corrió sobre la copia el arranque real de la base (todas las migraciones de `chat-store`). Las 3 tablas existentes quedaron **idénticas en esquema y contenido**; se agregaron `run_events`, `task_runs` (con las 5 columnas), `tasks` y `task_checks`. Un **segundo arranque** en otro proceso no cambió nada. El hash de la base real fue **el mismo antes y después**, y no apareció ningún `-wal`/`-shm` en la carpeta real. Solo se imprimieron nombres de tablas, conteos y huellas, y la copia se borró al terminar |
+| 3 | No-regresión | ✅ Suite completa **203/203 en 3 corridas seguidas**; `npm run typecheck` y `npm run build` limpios. La migración está en `out/main/index.js`; `task-store` todavía no la usa la app (la conecta E2.2), así que el bundler la deja afuera |
+
+**Prueba en rojo:** no aplica en sentido estricto, porque los módulos son nuevos. Antes de E2.1 las tablas no existían y la prueba no compila. Lo que protege contra regresiones es la prueba de migración sobre una base con datos y la verificación sobre la copia de la base real.
+
+**Lo que queda para E2.2:** unir las ejecuciones a su tarea (`task_id`), ampliar `run_events` (llamadas a herramientas, cambios y errores), armar los hechos que consume `deriveEvidence` y guardar el estado derivado; la retención de 30 días con purga manual (decisión del usuario).
+
+Archivos: `src/main/task-schema.ts` (nuevo), `src/main/task-store.ts` (nuevo), `src/main/chat-store.ts`, `src/shared/types.ts`, `tests/regression/task-store.test.ts` (nuevo).
+
+## E2.2 — ejecuciones unidas a su tarea, registro ampliado, evidencia derivada y retención
+
+Segundo incremento del bloque 2 (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md` §3, §4.1, §4.2, §5, §6 y §7.3. Decisiones del usuario aplicadas: la 4 (se registran todas las ejecuciones) y la retención (30 días + purga manual).
+
+**Cambio:**
+- **Qué tarea tiene un turno (`task-store.ts`):**
+  - Cada chat puede tener una **tarea activa** (`tasks.active_chat_id`, columna nueva agregada solo si falta, con índice). Una tarea está activa en un chat como mucho: activarla en otro la muda.
+  - `setActiveTaskForChat` (transaccional; una tarea inexistente o borrada se rechaza sin cambiar nada) y `activeTaskForChat`.
+  - Un turno puede traer una **tarea explícita** (`RunTurnPayload.taskId`: sub-tareas de la etapa 3, el teléfono en la etapa 5), que manda. `resolveTaskForRun`: si la explícita no existe, el turno queda **sin** tarea; nunca cae en la activa, porque eso sería unirlo a otra tarea sin que nadie lo pida.
+  - La interfaz para elegir la tarea llega en E2.7.
+- **La ejecución lleva su tarea (`run-store.ts`):** `beginRun(chatId, engine, taskId)` guarda `task_id` y la identidad del motor tomada de la **sesión** al empezar (E1.3). Cambiar después el modelo del panel no altera una ejecución pasada. `run_started` y el evento `run/started` llevan `taskId`; `StoredRun.taskId`.
+- **Registro ampliado (§4.2):**
+  - Un solo punto de enganche, `recordSessionEvent` en `sendToChatWindow` (`runtime-state.ts`), en `try/catch` como `fanOutToRemote`: nunca rompe ni demora un turno.
+  - `projectRunEvents` (pura) guarda una **proyección armada a mano**, nunca el evento crudo:
+    - `tool_call` (herramienta, ok, destino, detalle del fallo recortado a 500) al terminar cada herramienta;
+    - `file_change` (rutas, `+/-` líneas) cuando el resultado trae `lineDiff`;
+    - de Codex, `commandExecution` (comando y código de salida) y `fileChange` (rutas);
+    - `error` (mensaje recortado a 1000).
+  - El inicio de las herramientas con efectos ya lo registra E1.6 (`action_started`). El destino se calcula sin la clave `name` (en ese evento es el nombre de la herramienta).
+  - Ajuste al contrato, anotado en §4.2: no se reutiliza el filtro del acceso remoto porque descarta las rutas, que acá son la evidencia.
+  - Un error que **corta** el turno (el camino API lo lanza, no lo emite) también queda como `error`, en el `catch` de `runTurnForWindow`.
+  - DeepSeek ahora manda `lineDiff` al terminar `write_file`/`apply_patch`, como el camino API: el paso muestra `+n -m` y el cambio queda en el registro.
+- **Evidencia derivada (`task-store.ts`):**
+  - `collectTaskFacts` arma los hechos desde la base:
+    - ejecuciones de la tarea;
+    - si hubo cambios o acciones (`file_change` o `action_started`);
+    - **último cambio**: `file_change`, o una herramienta que puede cambiar el workspace (`WORKSPACE_CHANGE_TOOL_NAMES`) al terminar, o desde que empezó si nunca terminó;
+    - comprobaciones (`task_checks`);
+    - sandbox de la última ejecución, provisorio hasta E2.6;
+    - aceptación.
+  - `refreshTaskEvidence` deriva y guarda el estado al **terminar cada ejecución** de la tarea (en el `finally` de `runTurnForWindow`, sin romper el cierre). Nunca escribe `aceptado` por su cuenta.
+  - `getTaskEvidence` cubre el `getTaskEvidence` del contrato §5.
+- **Retención (decisión del usuario):**
+  - `purgeTasklessRunEvents(días)` borra, en una transacción, los **eventos** de las ejecuciones **sin tarea ya cerradas**.
+  - Se conserva la fila de la ejecución (sirve para medir en la etapa 4), la evidencia de las tareas y lo de una ejecución en curso.
+  - Al arrancar (`index.ts`, después de la recuperación) corre con 30 días. La purga manual (todas las cerradas) está en Configuración → "Registro de ejecuciones" (`runs:purgeTaskless`).
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo sin el cambio | ✅ Prueba de comportamiento con solo APIs comunes, en una **copia temporal** con los archivos previos a E2.2 (copias exactas; el árbol real no se tocó): **fallan las 5**. `task_id` queda nulo; no hay `tool_call`/`file_change`; el error que corta el turno no queda como `error`; la tarea sigue en `propuesto` tras una ejecución con cambios; no hay purga manual. Con el código nuevo pasan las 5 |
+| 2 | Pruebas en verde | ✅ `tests/regression/task-runs.test.ts` (8): **criterio de cierre**, dos turnos de una tarea con el modelo A y después el B quedan unidos a ella con su identidad, y la ejecución pasada no cambia en nada; la explícita manda y una inexistente deja el turno sin tarea; registro de herramientas, cambio de archivo (`+1 -0`) y error, sin el contenido escrito; comandos y cambios informados por Codex; evidencia `propuesto` → `implementado` → `comprobado` → `implementado` (un cambio posterior la invalida, con 1 comprobación obsoleta); retención (30 días, purga manual, nunca la evidencia de una tarea ni un turno en curso, las filas quedan); tarea activa (una por chat, un chat por tarea, inexistente rechazada sin cambios, borrada ignorada); proyección pura (el texto tipeado nunca, detalle recortado, otros canales no) |
+| 3 | No-regresión | ✅ Suite completa **211/211 en 3 corridas seguidas**; `npm run typecheck` y `npm run build` limpios; los cambios están en `out/main/index.js` y en el renderer |
+
+**No verificado:** la app real (el botón de purga manual y su aviso se probaron por el canal IPC, no en pantalla).
+
+**Lo que queda:**
+- **E2.3:** consumo con procedencia.
+- **E2.4:** decisiones humanas con tipo y origen (`approval_decided`).
+- **E2.5:** el `WorkspaceSnapshot`, para ver los cambios de los CLI, que no pasan por las herramientas de Amatista.
+- **E2.6:** el `CheckRunner`.
+- **E2.7:** la interfaz de tareas.
+
+Archivos: `src/main/run-store.ts`, `src/main/task-store.ts`, `src/main/task-schema.ts`, `src/main/composed-tools.ts`, `src/main/runtime-state.ts`, `src/main/ipc-agent.ts`, `src/main/ipc-chats.ts`, `src/main/index.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/renderer/src/App.tsx`, `src/shared/types.ts`, `tests/regression/task-runs.test.ts` (nuevo).
+
+## E2.3 — consumo de cada ejecución con procedencia (lo no informado queda desconocido, nunca 0)
+
+Tercer incremento del bloque 2 (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md` §6 y, para el detalle, `CONTRACT_E4_EFICIENCIA_MEDIBLE.md` §3.1 (la captura por runtime de `E4.1` queda hecha acá).
+
+**Salidas reales (aprobado por el usuario):**
+- Se corrió una vez cada CLI con un pedido mínimo en una carpeta temporal:
+  - Claude CLI 2.1.275 con `--no-session-persistence`;
+  - Antigravity (agy 1.3.3) con `HOME`/`USERPROFILE` en una carpeta temporal, como lo hace Amatista, para no tocar su historial;
+  - Codex app-server 0.157.1 con el cliente del proyecto, en un hilo efímero y de solo lectura.
+- Además, `codex app-server generate-ts` dio los tipos exactos del protocolo del binario instalado.
+- Los datos de prueba (`tests/regression/_fixtures/usage/`) se guardaron **sin identificadores**: los ids de sesión, conversación, hilo, turno e ítem pasaron a valores fijos.
+- De Codex se guardaron solo las 3 notificaciones del turno que importan. Quedaron afuera la cuenta, los límites de la cuenta, los servidores MCP y el `cwd`.
+- Las capturas crudas se borraron.
+- DeepSeek ya tenía streams reales (`_fixtures/deepseek-pwa/`).
+
+**Hallazgo real:** la sesión de Claude CLI del usuario estaba **vencida**. Esa salida de error muestra que el CLI informa **todo en 0** (`usage`, `total_cost_usd`, `duration_api_ms`) cuando no hubo respuesta del proveedor. Registrar eso como consumo 0 sería justo el error que el contrato prohíbe: se registra desconocido. Falta la salida real de un turno exitoso (anotado en `PENDING.md`).
+
+**Cambio:**
+- **`UsageRecord`** (`shared/types.ts`), según el contrato E4 §3.1, más `reasoningTokens` (Codex, Antigravity y Claude separan el razonamiento) y `totalTokens` (DeepSeek solo informa un total). `StoredRun.usage`.
+- **`usage.ts` (nuevo)**: un lector **puro** por runtime. Regla común: lo no informado queda `undefined` con `…Source: 'unknown'`; un costo 0 no se registra.
+
+  | Runtime | Qué lee | Notas |
+  |---|---|---|
+  | Claude CLI | `usage` (entrada = sin cache + escritura + lectura de cache, semántica de la API de Anthropic; `thinking_tokens`), `total_cost_usd` (`provider-estimate`), `duration_api_ms` | `is_error` sin respuesta del proveedor → desconocido |
+  | Antigravity | `usage` (en la salida real total = entrada + salida: el razonamiento va dentro de la salida), `duration_seconds` | `status: 'ERROR'` → desconocido; sin costo |
+  | Codex | `thread/tokenUsage/updated`: total del hilo al final menos lo que el hilo ya tenía antes del turno (una notificación repetida no suma dos veces; se filtra por el id del turno); `turn/completed.turn.durationMs` | semántica de OpenAI: la entrada incluye lo cacheado; sin costo |
+  | DeepSeek | `accumulated_token_usage` de cada respuesta, sumado por ronda | antes el parser lo descartaba. Arranca en 0 en cada respuesta, así que parece contar los tokens de esa respuesta, pero no está documentado: se guarda como `totalTokens` y la procedencia lo dice. `elapsed_secs` sigue ignorado (es el tiempo de un fragmento de razonamiento, no del turno) |
+  | API | `ApiAgentResult.usage` (ya acumulado en todas las vueltas), tal cual | total 0 o ausente → desconocido |
+- **Guardado (`run-store.ts`):**
+  - `setRunUsage(chatId, usage)` actualiza el consumo de la ejecución en curso a medida que el runtime informa; lo último manda.
+  - `endRun` escribe **siempre** `usage_json`. Si el runtime no informó nada, queda un registro desconocido explícito, distinto de una ejecución anterior a E2.3, que no tiene `usage_json`.
+- **Conexión (`ipc-agent.ts`):** API y CLI después de `send`. Codex en su escucha de notificaciones, filtrando por el id de su turno. DeepSeek en cada ronda: el parser emite un evento `usage` y el resultado de cada respuesta trae `tokenUsage`.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo sin el cambio | ✅ Prueba de comportamiento con solo APIs comunes (lee `usage_json`), en una **copia temporal** con los archivos previos a E2.3: **fallan las 5**. No se guarda el consumo de API, Antigravity ni Codex; el parser de DeepSeek no entrega `accumulated_token_usage`; sin informe no queda un desconocido explícito. Con el código nuevo pasan las 5 |
+| 2 | Pruebas en verde | ✅ `tests/regression/run-usage.test.ts` (7): Claude real con error → desconocido; Claude con respuesta (forma real, valores a mano: falta la captura exitosa) normaliza la entrada y no registra un costo 0; Antigravity real (12041/58/57/12099, 4170 ms) y `ERROR` → desconocido; Codex real (25592/5/25597, 7683 ms), un segundo turno del mismo hilo cuenta solo lo suyo y una notificación repetida no duplica; DeepSeek real por el parser real (76 y 273) y una ronda sin informe no suma; API con y sin informe; **de punta a punta**, los 5 runtimes dejan su consumo en la ejecución y el que no informa queda desconocido explícito. En todos: ningún 0 inventado |
+| 3 | No-regresión | ✅ Suite completa **218/218 en 3 corridas seguidas**; `npm run typecheck` y `npm run build` limpios; los cambios están en `out/main/index.js` |
+
+**Lo que queda:**
+- La salida real de un turno exitoso de Claude CLI, cuando el usuario vuelva a iniciar sesión.
+- El consumo de `explore` y de la compactación (`E4.1`).
+- Clasificar los errores y límites (`E4.2`).
+- La tabla de precios para las conexiones por API key (`E4.3`).
+
+Archivos: `src/main/usage.ts` (nuevo), `src/main/run-store.ts`, `src/main/ipc-agent.ts`, `src/main/deepseek-pwa-stream.ts`, `src/main/deepseek-pwa-runtime.ts`, `src/shared/types.ts`, `tests/regression/run-usage.test.ts` (nuevo), `tests/regression/_fixtures/usage/` (nuevo: 3 salidas reales sin identificadores).
+
+## E2.4 — decisiones humanas con tipo y origen; plan aprobado como nota
+
+Cuarto incremento del bloque 2 (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md` §4.2, §4.5 y §6 (depende de la clasificación de aprobaciones de E5.0).
+
+**Antes:** E1.6 dejaba `approval_requested` y `approval_resolved` (`approved: true/false`) en el registro, para la recuperación. Faltaba:
+- el tipo y el título de la aprobación;
+- quién decidió;
+- si fue una decisión del momento o la confianza de sesión;
+- si se anuló sola al cancelarse el turno;
+- las respuestas a los pedidos de Codex;
+- el plan aprobado de `exit_plan_mode`, que se perdía.
+
+**Cambio:**
+- **`approval_decided`** (`run-store.ts`, `recordApprovalDecided`) en la ejecución en curso. Guarda:
+  - `approvalId`;
+  - `kind`: los de E5.0 (`session`, `recipe-run`, `hard`) más `codex-server-request`;
+  - `title`, recortado;
+  - `decision`: `aprobada`, `rechazada`, `cancelada` u `otra`, más `rawDecision` si es una respuesta de Codex que no se reconoce;
+  - `origin`: `pc`/`phone` si decidió el humano (hoy siempre la PC; el teléfono llega en la etapa 5), `confianza` si la aprobó sola la confianza de sesión que el humano activó antes, o `sistema` si se anuló;
+  - `reason`, solo cuando se anuló: `turno cancelado`, `desconexion` o `fin del turno`;
+  - `trust`: `activada` o `ignorada`, si se pidió confiar en la sesión (E5.0);
+  - `waitedMs`: cuánto esperó la respuesta humana (sirve para las métricas de intervención de la etapa 4);
+  - la hora es la del evento.
+- `approval_requested` ahora también lleva el tipo. La recuperación de E1.6 reconoce `approval_decided` y `approval_resolved`, por las ejecuciones viejas.
+- **Dónde se registra (`runtime-state.ts`, `ipc-agent.ts`):**
+  - `resolveToolApproval` (con el origen; `pc` por defecto);
+  - la aprobación automática por confianza en `requestToolApproval`;
+  - `rejectAllPendingApprovals`, que ahora recibe el motivo;
+  - los pedidos de Codex al llegar (`wireCodex`, con la hora) y al responderse (`agent:reply`). `codexApprovalDecision` traduce todas las respuestas del protocolo de codex 0.157.1: `accept`, `acceptForSession`, las dos enmiendas, `decline`, `cancel` y el `action` de las elicitaciones;
+  - `cancelPendingServerRequests`, al terminar el turno y al desconectar.
+- **Plan aprobado (§4.5, `tool-registry.ts`):** al aprobarse, `exit_plan_mode` deja un `human_note` (`kind: 'plan-aprobado'`, texto recortado a 8.000 caracteres) justo después de su `approval_decided`, que dice quién lo aprobó.
+- **Foto al reconectar (E1.5):** `pendingServerRequest` devuelve solo sus campos del contrato. La hora del pedido es interna; la encontró la suite.
+
+**Hallazgo:** `exit_plan_mode` pide la aprobación como tipo `session`. Con la confianza de sesión activa **se aprueba solo** y apaga el modo plan. Ahora queda registrado (origen `confianza`); el arreglo propuesto, pedirla como aprobación dura, queda en `PENDING.md` para que lo decida el usuario.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo sin el cambio | ✅ Prueba de comportamiento con solo APIs comunes, en una **copia temporal** con los archivos previos a E2.4: **fallan las 4**. Aprobar y rechazar no dejan `approval_decided`; lo que aprueba la confianza no queda registrado; la respuesta a Codex no queda; el plan aprobado no queda como nota. Con el código nuevo pasan las 4 |
+| 2 | Pruebas en verde | ✅ `tests/regression/approval-decisions.test.ts` (6): aprobar, rechazar y cancelar (id, tipo, título, decisión, origen, motivo, espera, hora; el pedido también con su tipo); confianza `ignorada` en una dura, `activada` en una de sesión, y lo siguiente con origen `confianza`; Codex (aceptar para la sesión, rechazar, y un pedido sin responder anulado al terminar el turno); traducción de todas las respuestas del protocolo y una desconocida como `otra`; el plan aprobado como nota después de la decisión, y uno rechazado sin nota; la recuperación de E1.6 con `approval_decided` |
+| 3 | No-regresión | ✅ Suite completa **224/224 en 3 corridas seguidas**, después de corregir la foto de E1.5, que la suite marcó en las 3 primeras; `npm run typecheck` y `npm run build` limpios; los cambios están en `out/main/index.js` |
+
+Archivos: `src/main/run-store.ts`, `src/main/runtime-state.ts`, `src/main/ipc-agent.ts`, `src/main/tool-registry.ts`, `src/shared/types.ts`, `tests/regression/approval-decisions.test.ts` (nuevo).
+
+## E2.5 — foto del workspace antes y después: los cambios de los CLI y de Codex entran en la evidencia
+
+Quinto incremento del bloque 2 (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md` §4.3 y §6.
+
+**Antes:** la evidencia de cambios dependía de los eventos de las herramientas de Amatista (`file_change`, `action_started`). Claude CLI, Antigravity y Codex editan archivos **sin pasar por ellas**, así que una tarea cuyo trabajo lo hizo un CLI quedaba en `propuesto`, como si no se hubiera hecho nada (comprobado en la prueba en rojo).
+
+**Cambio:**
+- **`workspace-snapshot.ts` (nuevo):**
+  - `takeWorkspaceSnapshot(workspace)`. En un repo Git guarda `HEAD` (o `null` si el repo no tiene commits) y cada archivo de `git status --porcelain=v1 -z --untracked-files=all` con su estado y una **huella de su contenido**: sha256, o tamaño y fecha si pasa de 20 MB, o `null` si está borrado. Más de 2.000 archivos con cambios: la foto se recorta y la medición queda parcial. Nunca lanza: un problema queda como `kind: 'error'` y una carpeta sin Git como `not-git`. Cada comando git tiene un tiempo máximo de 8 s.
+  - `describeWorkspaceChange(antes, después, workspace, ambiguous)` devuelve:
+    - los archivos cuyo estado o contenido cambió, incluido uno ya modificado antes que se volvió a tocar;
+    - los que desaparecieron de la lista;
+    - si `HEAD` se movió, los archivos de los commits nuevos (`git diff --name-only`, o `git show` si era el primero);
+    - `measured`/`partial` y hasta 200 rutas.
+  - `enterWorkspace`/`leaveWorkspace`: si en algún momento hubo dos ejecuciones en el mismo workspace, las dos quedan `ambiguous` (contrato §4.3; lo resuelve el aislamiento de la etapa 3).
+  - `parsePorcelainZ` (pura): renombres y copias, y nombres con espacios.
+- **`runTurnForWindow`:**
+  - Toma la foto **antes** de que el runtime empiece y **después** de que termina, y las guarda en `task_runs.workspace_before_json`/`workspace_after_json` (`setRunWorkspaceSnapshot`).
+  - Deja un evento `workspace_change` con la diferencia.
+  - Solo en las ejecuciones **de una tarea**: la evidencia es de las tareas, y `git status` en un repo grande de Windows puede tardar. Un turno sin tarea no paga ese costo.
+- **Evidencia (`task-store.ts`):** un `workspace_change` medido y con cambios cuenta como trabajo hecho y como "último cambio". Por eso deja obsoletas las comprobaciones anteriores, igual que un `file_change`.
+- **Tipos** (`shared/types.ts`): `SnapshotEntry`, `WorkspaceSnapshot`, `WorkspaceChange`; `StoredRun.workspaceBefore`/`workspaceAfter`.
+
+**Ajustes al contrato**, anotados en §4.3:
+- Se guardan huellas por archivo, no un `diffHash` único. Así se sabe qué archivos cambiaron y no solo que algo cambió.
+- Solo se miden las ejecuciones de una tarea.
+- Sin Git todavía no se consulta el VCS oculto: la evidencia usa los eventos de la ejecución.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo sin el cambio | ✅ Prueba de comportamiento con solo APIs comunes, en una **copia temporal** con los archivos previos a E2.5: **fallan las 3**. Lo que editó el CLI no queda en el registro; **la tarea queda en `propuesto`**; no hay fotos. Con el código nuevo pasan las 3 |
+| 2 | Pruebas en verde | ✅ `tests/regression/workspace-snapshot.test.ts` (6), con **repos Git reales** (identidad solo con `-c`, nunca la configuración global) y un CLI simulado que escribe en disco. **Criterio de cierre:** un archivo nuevo, uno editado, uno borrado y uno ya modificado antes que se vuelve a tocar quedan en la evidencia; uno ya modificado que no se toca no; la tarea queda `implementado` sin ningún evento de tools. Además: un CLI que commitea (HEAD se mueve, el archivo del commit queda aunque ya no figura en `git status`); sin Git (no medido, el turno sigue bien); dos ejecuciones a la vez (ambiguas) y después una sola (no); un turno sin tarea no se mide; renombres, espacios, repo sin commits y primer commit |
+| 3 | No-regresión | ✅ Suite completa 230/230 en 2 de 3 corridas. En la otra, `process-tree-call-sites.test.ts` (ajena a E2.5) pasó sus pruebas pero falló al borrar su carpeta temporal (`EPERM`); anotado en `PENDING.md` con su arreglo propuesto y la carpeta borrada a mano. `npm run typecheck` y `npm run build` limpios; los cambios están en `out/main/index.js` |
+
+**No verificado:** un repo grande real (el tiempo de `git status` con muchos archivos), y Codex o un CLI reales editando. La medición es la misma: no depende de quién edite.
+
+Archivos: `src/main/workspace-snapshot.ts` (nuevo), `src/main/ipc-agent.ts`, `src/main/run-store.ts`, `src/main/task-store.ts`, `src/shared/types.ts`, `tests/regression/workspace-snapshot.test.ts` (nuevo).
+
+## E2.6 — Amatista corre las comprobaciones de las tareas (`CheckRunner`)
+
+Sexto incremento del bloque 2 (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md` §4.4, §5 y §6. Criterio de cierre: código de salida estructurado; nada se oculta.
+
+**Cambio (`check-runner.ts`, nuevo):**
+- **`runCheck(taskId, criterionId, { runId?, sandbox?, manual? })`** (contrato §5). Corre la comprobación del criterio en el **workspace de la tarea** (el primero autorizado) y con **su sandbox** (el de la última ejecución de la tarea, o el indicado).
+  - **`command`** (`runCommandCheck`):
+    - la shell en el workspace, con el tiempo máximo del criterio. Al vencer **se corta el árbol completo** (`killProcessTree`) y queda `inconclusive`, sin código;
+    - el **código de salida estructurado** (columna `exit_code`, no adentro de un texto) se compara contra el esperado: `passed` o `failed`;
+    - un error al lanzar o un fin sin código queda `inconclusive`, con el motivo.
+  - **`diagnostics`** (`runDiagnosticsCheck`):
+    - un `LspManager` **efímero** del workspace abre cada archivo (`ensureOpen`), espera diagnósticos frescos y cuenta los errores (`severity` 1) contra `maxErrors`;
+    - un archivo inexistente o fuera del workspace, sin language server, o con diagnósticos no confirmados a tiempo queda `inconclusive`;
+    - al terminar, `stopAll`.
+  - **`manual`**: la marca el humano (`{ passed, note }`); sin su resultado, `runCheck` lanza y no guarda nada.
+  - **Sandbox `read-only`** (§4.4): un comando no corre, y queda `skipped` con el motivo, **a la vista**. Diagnósticos y manual sí corren.
+- **Extracto:** el **final** de la salida (donde suele estar el resultado), recortado a 4.000 caracteres con aviso. `redactSecrets` reemplaza los secretos con forma reconocible: claves `sk-`, `tvly-`, `AIza`, tokens de GitHub y de Slack, y `Bearer`.
+- **Nada se oculta:**
+  - cada resultado se **agrega** a `task_checks`; una corrida posterior nunca borra ni reemplaza a una anterior;
+  - también queda como evento `check` en la ejecución comprobada (por defecto, la última de la tarea; `recordCheckOnRun` en `run-store.ts`, aunque ya haya terminado);
+  - después se recalcula la evidencia (`refreshTaskEvidence`).
+- `runAutomaticChecks(taskId)` corre en orden todas las automáticas (las manuales quedan para el humano). `listTaskChecks(taskId)` (`task-store.ts`) devuelve todas, en orden.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo | No aplica en sentido estricto: antes de E2.6 no había forma de correr comprobaciones (módulo nuevo; la prueba ni compila) |
+| 2 | Pruebas en verde | ✅ `tests/regression/check-runner.test.ts` (6): comando que pasa, que falla (código 3 estructurado, stderr en el extracto) y que pasa con un código esperado distinto de 0; **comando que excede el tiempo**: `inconclusive` sin código y el proceso cortado de verdad (el archivo que iba a escribir después nunca aparece); extracto con el final, el aviso de recorte y sin la clave; **diagnósticos con el language server real de TypeScript** (0 errores pasa, 1 error falla con la línea y el mensaje, dentro del máximo pasa, inexistente o fuera del workspace es `inconclusive`); **de punta a punta**: turno real con un cambio → `implementado` → comprobación que falla → `pendiente_de_comprobar` → todas las automáticas → `comprobado` (un opcional que falla no bloquea), con las 3 comprobaciones en el historial y en el registro de la ejecución; `read-only` → `skipped` a la vista, manual sin resultado rechazada, manual marcada pasa, pedidos inválidos sin guardar nada. Sin procesos del language server ni carpetas temporales sueltas al terminar |
+| 3 | No-regresión | ✅ Suite completa **236/236 en 3 corridas seguidas**; `npm run typecheck` y `npm run build` limpios. Todavía no lo llama la app: lo conecta la interfaz de E2.7, así que el bundler lo deja afuera |
+
+**No verificado:** la app real (no hay interfaz todavía); los otros language servers (Python, Rust y demás) en una comprobación.
+
+Archivos: `src/main/check-runner.ts` (nuevo), `src/main/run-store.ts`, `src/main/task-store.ts`, `tests/regression/check-runner.test.ts` (nuevo).
+
+## E2.7 — Interfaz mínima de tareas: una tarea se audita sin leer el chat
+
+Séptimo y último incremento del bloque 2 (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md` §5 y §6. Criterio de cierre: una tarea se audita sin leer el chat.
+
+**Cambio en main:**
+- **`acceptTask(taskId, source)`** (`task-store.ts`): el **único** que escribe la aceptación (contrato §5).
+  - Guarda `accepted_at` y `accepted_source` (columna nueva, `TASK_LATER_COLUMNS`; `'pc'` hoy, `'phone'` en la etapa 5).
+  - Deja una nota humana `tarea-aceptada` en la última ejecución de la tarea, con cuántas comprobaciones obligatorias faltaban (`pendingGaps`).
+  - Después recalcula la evidencia.
+  - La decisión es del humano en cualquier estado; la interfaz avisa antes si no está `comprobado`.
+  - Una tarea borrada o inexistente no se acepta.
+- **`getTaskDetail(taskId)`**: todo lo necesario para auditar, en un solo pedido.
+  - Contiene la tarea, la evidencia derivada, la hora del último cambio y **todas** las comprobaciones.
+  - `obsoleteCheckIds` marca las comprobaciones anteriores al último cambio, con la misma regla que `deriveEvidence`; la interfaz no deriva nada propio.
+  - Cada ejecución viene resumida desde su registro (`TaskRunSummary`):
+    - ciclo, horas y motor;
+    - uso: el informado, o "desconocido" explícito;
+    - herramientas y cuántas fallaron;
+    - aprobaciones aprobadas, rechazadas y canceladas, y cuántas fueron por confianza;
+    - archivos cambiados, de las tools y de la medición del workspace, sin repetir;
+    - la medición del workspace;
+    - errores y notas humanas.
+- **`deleteTask`**: a la papelera. Deja de estar activa y de recibir turnos; su registro queda.
+- `recordOnStoredRun(runId, kind, payload)` (`run-store.ts`) generaliza a `recordCheckOnRun`.
+- Los tipos `GapReason`, `CriterionGap` y `TaskEvidence` pasan a `shared/types.ts`, porque los usa la interfaz; `task-store.ts` los re-exporta.
+- **`ipc-tasks.ts`** (nuevo) expone los canales `tasks:list`, `tasks:create` (con opción de activarla en el chat), `tasks:setActive`, `tasks:activeForChat`, `tasks:detail`, `tasks:runChecks`, `tasks:runCheck` (con el resultado del humano si es manual), `tasks:accept` y `tasks:delete`. Cada canal devuelve `{ ok, value }` o `{ ok: false, error }` con el mensaje para mostrar: nunca un rechazo sin explicar.
+
+**Interfaz (`TaskPanel.tsx`, nuevo):**
+- En el encabezado de cada panel, el botón **📋** muestra la tarea activa del chat y su estado, con un color por estado. Se actualiza al cambiar de chat, al terminar cada turno y al cerrar la ventana.
+- La **tarjeta** muestra, de arriba abajo:
+  - título, estado y su explicación en una línea;
+  - la aceptación, con fecha y origen, y el aviso si quedó obsoleta;
+  - si está activa en este chat, y el último cambio;
+  - el **pedido**: objetivo, restricciones, workspace y evidencia pedida;
+  - los **criterios**: procedimiento, último resultado (con "(obsoleta)" si corresponde), lo que falta según la evidencia, y los botones "Correr" o, si es manual, "Pasa" / "No pasa" con nota;
+  - las **ejecuciones**, de la más nueva a la más vieja;
+  - el **historial de comprobaciones**, completo: las fallidas siguen y las obsoletas están marcadas, con su salida desplegable;
+  - las acciones: "Correr comprobaciones", "Aceptar", "Activar en este chat" / "Quitar de este chat" y "Borrar".
+- Mientras la ventana está abierta, la tarjeta se refresca cada 3 s, porque un turno puede estar corriendo.
+- **Todas las tareas** muestra cada tarea con su estado, y dónde está activa.
+- **Nueva tarea**:
+  - campos: título, objetivo, restricciones (una por línea) y el workspace, precargado del chat;
+  - criterios: cada uno con texto, obligatorio u opcional, y comprobación: comando (con tiempo máximo y código esperado), diagnósticos, manual o ninguna;
+  - la evidencia pedida se deduce de los criterios;
+  - la validación es la de main: los errores se muestran tal cual y no se guarda nada.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo | No aplica en sentido estricto: antes de E2.7 no había ni aceptación ni canales de tareas (módulo nuevo; la prueba no compila contra el árbol anterior) |
+| 2 | Pruebas en verde | ✅ `tests/regression/task-ui.test.ts` (3, por los canales IPC reales y con turnos reales del runtime falso). **De punta a punta:** crear y activar → turno real → la tarjeta trae el motor, las herramientas, el archivo cambiado, el uso y lo que falta → la automática falla (a la vista) y después pasa → una manual sin resultado se rechaza con mensaje → marcada → `comprobado` → un turno nuevo deja las 3 comprobaciones obsoletas y marcadas → aceptar (queda `aceptado`, `pc`, y la nota con 2 pendientes en la última ejecución, visible en la tarjeta) → un cambio posterior deja la aceptación obsoleta. **Resumen de una ejecución:** aprobaciones 2/1/1 con 1 por confianza, herramientas 2 con 1 falla, error, plan aprobado, archivos de la medición sin repetir y ordenados. **Activar, mover entre chats, quitar y borrar:** un pedido inválido devuelve todos los errores y no guarda ni activa nada; aceptar una inexistente o una borrada falla con mensaje y no escribe |
+| 3 | No-regresión | ✅ Suite **239/239 en 2 de 3 corridas**; en la otra falló solo `process-tree-call-sites` (intermitencia conocida de limpieza, PENDING). Antes, con la prueba nueva todavía mal, una corrida tuvo además 3 intermitencias conocidas que pasan aisladas. `npm run typecheck` y `npm run build` limpios |
+| 4 | **App real** | ✅ Electron con el build de producción y un `AMATISTA_STORAGE_ROOT` **aislado** en el scratchpad. Se sembró con los módulos de producción un chat, un repo git temporal como workspace, la tarea activa (comando, manual y sin comprobación) y 2 ejecuciones con su registro (la primera con una comprobación que falla y que la segunda deja obsoleta). Manejada por CDP: **38/38** — el encabezado con la tarea y su estado; la tarjeta con las 20 piezas de la auditoría (pedido, estado explicado, criterios, lo que falta, motor, uso informado y desconocido, herramienta con error, aprobación por confianza, archivos, error, plan, comprobación fallida y obsoleta, historial); correr → "Falta comprobar"; marcar la manual con nota → "Comprobada"; Aceptar (sin aviso, porque estaba comprobada) → "Aceptada el … desde la PC" y el botón deshabilitado; el encabezado lo refleja; el formulario vacío muestra los errores de main; el lleno crea la tarea, que queda `propuesto` y activa; la lista muestra las dos. La base, leída después: `aceptado` / `pc`, las 3 comprobaciones (la fallida incluida) y la nota `tarea-aceptada` con 0 pendientes. Se repitió entera después del último ajuste visual (los errores de una ejecución con el prefijo "Error:") |
+
+**No incluido (queda para después):**
+- las tareas que propone el modelo (decisión 3: existen recién cuando el humano confirma; necesita una herramienta del modelo y su confirmación);
+- editar el pedido de una tarea creada;
+- restaurar una tarea borrada desde la interfaz.
+
+**No verificado:**
+- turnos reales de un modelo con la tarjeta abierta: el refresco con un turno en curso solo se cubrió con las pruebas, con el runtime falso;
+- diagnósticos desde la interfaz.
+
+Archivos: `src/main/ipc-tasks.ts` (nuevo), `src/main/task-store.ts`, `src/main/task-schema.ts`, `src/main/run-store.ts`, `src/main/index.ts`, `src/shared/types.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/renderer/src/TaskPanel.tsx` (nuevo), `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`, `tests/regression/task-ui.test.ts` (nuevo).

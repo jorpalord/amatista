@@ -113,7 +113,7 @@ interface TaskBudget {
 
 | Id | Alcance | Prueba específica |
 |---|---|---|
-| E4.1 | Captura de consumo y tiempos por runtime en `UsageRecord`: `ApiAgentResult.usage`, `usage`/`total_cost_usd`/`duration_api_ms` de Claude, `usage` de Antigravity, `thread/tokenUsage/updated` de Codex, `accumulated_token_usage`/`elapsed_secs` de DeepSeek, consumo de `explore` y compactación | Fixtures con salidas reales de cada runtime; lo no informado queda `unknown` |
+| E4.1 | (**Captura por runtime hecha en E2.3**, 2026-11-11: API, Claude CLI, Antigravity, Codex y DeepSeek; quedan el consumo de `explore` y de la compactación.) Captura de consumo y tiempos por runtime en `UsageRecord`: `ApiAgentResult.usage`, `usage`/`total_cost_usd`/`duration_api_ms` de Claude, `usage` de Antigravity, `thread/tokenUsage/updated` de Codex, `accumulated_token_usage`/`elapsed_secs` de DeepSeek, consumo de `explore` y compactación | Fixtures con salidas reales de cada runtime; lo no informado queda `unknown` |
 | E4.2 | Clasificación de errores y límites (`RunError`) | Un fixture por tipo (429, longitud, tope de rondas, tiempo, cancelación) |
 | E4.3 | Tabla de precios versionada para conexiones por API key | Cálculo con una tabla de prueba; una conexión por suscripción nunca recibe precio |
 | E4.4 | Presupuestos por tarea y política al alcanzarlos | Tope de rondas alcanzado → pausa; ampliar exige aprobación |

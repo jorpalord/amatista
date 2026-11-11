@@ -288,6 +288,189 @@ export interface StoredRun {
   lifecycle: RunLifecycle
   startedAt: string
   endedAt?: string
+  /** E2.2: tarea a la que pertenece (ausente = turno sin tarea). */
+  taskId?: string
+  /** E2.3: consumo con procedencia (ausente = ejecucion anterior a E2.3, nunca medida). */
+  usage?: UsageRecord
+  /** E2.5: fotos del workspace al empezar y al terminar (solo ejecuciones de una tarea). */
+  workspaceBefore?: WorkspaceSnapshot
+  workspaceAfter?: WorkspaceSnapshot
+}
+
+// E2.5 (docs/_arch/evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md §4.3): foto del workspace y lo que cambio una
+// ejecucion (lo mide Amatista, no el modelo). Ver src/main/workspace-snapshot.ts.
+export interface SnapshotEntry {
+  path: string
+  /** Las dos letras de git status (XY), p. ej. ' M', '??', 'D '. */
+  status: string
+  /** Huella del contenido; null = el archivo no existe (borrado). */
+  hash: string | null
+}
+
+export interface WorkspaceSnapshot {
+  kind: 'git' | 'not-git' | 'error'
+  takenAt: string
+  /** HEAD del repo; null = repo sin commits todavia. */
+  head?: string | null
+  entries?: SnapshotEntry[]
+  truncated?: boolean
+  error?: string
+}
+
+export interface WorkspaceChange {
+  /** false = no se pudo medir (no es Git, o una foto fallo): la evidencia queda parcial. */
+  measured: boolean
+  changed: boolean
+  /** Archivos que cambio la ejecucion (relativos a la raiz del repo, ordenados). */
+  paths: string[]
+  pathsTruncated?: boolean
+  headMoved: boolean
+  /** Archivos de los commits nuevos (si HEAD se movio). */
+  commitPaths?: string[]
+  /** La medicion no es completa (foto recortada, o no se pudo medir). */
+  partial: boolean
+  /** Otra ejecucion trabajo en el mismo workspace al mismo tiempo: la atribucion no es segura. */
+  ambiguous: boolean
+}
+
+/** E2.3 (contrato E2 §6; detalle en el contrato E4 §3.1): consumo de una ejecucion con su procedencia. Lo que el
+ *  runtime no informa queda undefined con `...Source: 'unknown'` -- NUNCA 0. `reasoningTokens` y `totalTokens` se
+ *  suman a lo que pedia el contrato E4 (Codex, Antigravity y Claude informan razonamiento; DeepSeek, solo un total). */
+export interface UsageRecord {
+  inputTokens?: number
+  outputTokens?: number
+  cachedTokens?: number
+  /** Parte de outputTokens que fue razonamiento, si el runtime lo separa. */
+  reasoningTokens?: number
+  totalTokens?: number
+  /** Tiempo que informa el proveedor o el CLI (no el que mide Amatista: ese es started_at/ended_at). */
+  providerDurationMs?: number
+  costUsd?: number
+  costSource: 'observed' | 'provider-estimate' | 'price-table' | 'unknown'
+  tokenSource: 'reported' | 'unknown'
+  /** De donde salio cada dato, p. ej. 'claude-cli:result.usage'. */
+  sources: string[]
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// E2.1 (docs/_arch/evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md §3.1): tareas con evidencia. Una tarea dice que se
+// pidio, con que restricciones y con que criterios se acepta; sus ejecuciones (task_runs) la intentan; sus
+// comprobaciones (task_checks) las corre Amatista. "Termino de correr" (RunLifecycle) y "cumplio el objetivo"
+// (EvidenceState) son cosas distintas y nunca se infieren una de otra.
+
+export type TaskId = `task_${string}`
+
+/** Como se comprueba un criterio. Las corre Amatista, no el modelo (contrato E2 §4.4). */
+export type CheckProcedure =
+  | { kind: 'command'; command: string; cwd: 'workspace'; timeoutMs: number; expectExitCode: number }
+  | { kind: 'diagnostics'; paths: string[]; maxErrors: number }
+  | { kind: 'manual'; instructions: string }
+
+/** Sin `check`, el criterio solo se acepta por revision humana. */
+export interface AcceptanceCriterion {
+  id: string
+  text: string
+  check?: CheckProcedure
+  required: boolean
+}
+
+export type EvidenceKind = 'diff' | 'checks' | 'human-review'
+
+/** El pedido. El presupuesto (`budget`) llega con la etapa 4. */
+export interface TaskContract {
+  objective: string
+  constraints: string[]
+  authorizedResources: { workspaces: string[]; tools?: string[]; network?: boolean }
+  acceptance: AcceptanceCriterion[]
+  evidenceRequired: EvidenceKind[]
+}
+
+export type CheckStatus = 'passed' | 'failed' | 'skipped' | 'inconclusive'
+
+/** Evidencia y aceptacion (contrato E2 §4.1). `aceptado` solo lo escribe la aceptacion humana explicita. */
+export type EvidenceState = 'propuesto' | 'implementado' | 'pendiente_de_comprobar' | 'comprobado' | 'aceptado'
+
+export interface StoredTask {
+  id: TaskId
+  originChatId?: string
+  /** E2.2: chat donde la tarea esta activa ahora (sus turnos se unen a ella). Una tarea, un chat como mucho. */
+  activeChatId?: string
+  title: string
+  contract: TaskContract
+  evidenceState: EvidenceState
+  createdAt: string
+  updatedAt: string
+  acceptedAt?: string
+  /** E2.7: quien acepto (la PC hoy; el telefono en la etapa 5). */
+  acceptedSource?: 'pc' | 'phone'
+  deletedAt?: string
+}
+
+/** E2.1: por que un criterio obligatorio con comprobacion todavia no esta cumplido. */
+export type GapReason = 'sin_resultado' | 'fallo' | 'inconcluso' | 'omitido' | 'sin_acceso'
+
+/** Un criterio obligatorio con comprobacion que todavia no esta cumplido sobre la version actual del trabajo. */
+export interface CriterionGap {
+  criterionId: string
+  reason: GapReason
+}
+
+/** E2.1: estado de evidencia derivado de los hechos de la tarea (task-store.ts, deriveEvidence). */
+export interface TaskEvidence {
+  state: EvidenceState
+  /** Lo que falta para `comprobado` (criterios obligatorios con comprobacion). */
+  gaps: CriterionGap[]
+  /** Comprobaciones anteriores al ultimo cambio: quedaron obsoletas (siguen en el historial). */
+  obsoleteChecks: number
+  /** Hubo una aceptacion, pero el trabajo cambio despues: ya no vale (queda en el historial). */
+  acceptanceStale: boolean
+}
+
+/** E2.7: una ejecucion de la tarea, resumida para auditarla sin leer el chat. */
+export interface TaskRunSummary {
+  id: string
+  chatId: string
+  lifecycle: RunLifecycle
+  startedAt: string
+  endedAt?: string
+  engine: Pick<EngineIdentity, 'providerId' | 'modelId' | 'modelString' | 'runtime' | 'sandbox'>
+  usage?: UsageRecord
+  toolCalls: number
+  failedToolCalls: number
+  /** Archivos que cambio (tools y medicion del workspace), sin repetir. */
+  changedPaths: string[]
+  workspaceChange?: WorkspaceChange
+  errors: string[]
+  approvals: { aprobadas: number; rechazadas: number; canceladas: number; porConfianza: number }
+  /** Notas humanas (p. ej. el plan aprobado). */
+  notes: Array<{ kind: string; text: string }>
+}
+
+/** E2.7: respuesta de los canales de tareas: el valor, o el error para mostrar. */
+export type TaskResult<T> = { ok: true; value: T } | { ok: false; error: string }
+
+/** E2.7: todo lo que hace falta para auditar una tarea (contrato E2 §5, getTaskEvidence). */
+export interface TaskDetail {
+  task: StoredTask
+  evidence: TaskEvidence
+  lastChangeAt: string | null
+  runs: TaskRunSummary[]
+  checks: StoredTaskCheck[]
+  /** Comprobaciones anteriores al ultimo cambio (la misma regla que deriveEvidence): quedan a la vista, sin valer. */
+  obsoleteCheckIds: string[]
+}
+
+export interface StoredTaskCheck {
+  id: string
+  taskId: TaskId
+  runId?: string
+  criterionId: string
+  procedure: CheckProcedure
+  status: CheckStatus
+  exitCode?: number
+  outputExcerpt?: string
+  startedAt: string
+  endedAt?: string
 }
 
 /** E5.0 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.4): tipo de una aprobacion pendiente, guardado en
@@ -295,6 +478,15 @@ export interface StoredRun {
  *  'recipe-run' = aprobacion unica de una corrida de receta; 'hard' = guardia monotona (Familia A/B, navegador,
  *  crear recetas). Solo 'session' puede activar la confianza de sesion, y lo hace cumplir main. */
 export type ToolApprovalKind = 'session' | 'recipe-run' | 'hard'
+
+/** E2.4 (docs/_arch/evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md §4.2): decisiones humanas registradas. Ademas de los
+ *  tipos de E5.0, los pedidos de Codex (`serverRequest`: comandos, cambios, permisos). */
+export type RecordedApprovalKind = ToolApprovalKind | 'codex-server-request'
+/** `otra`: una respuesta de Codex que no se reconoce (se guarda tal cual en `rawDecision`). */
+export type ApprovalDecision = 'aprobada' | 'rechazada' | 'cancelada' | 'otra'
+/** Quien decidio: el humano en la PC o en el telefono (etapa 5); `confianza` = aprobada sola por la confianza de
+ *  sesion que el humano activo antes; `sistema` = anulada porque el turno termino o se desconecto (nadie decidio). */
+export type ApprovalOrigin = 'pc' | 'phone' | 'confianza' | 'sistema'
 
 export interface ToolApprovalRequest {
   id: string

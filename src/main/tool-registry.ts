@@ -50,7 +50,7 @@ import type { LspManager, LspSymbolsResult } from './lsp-manager'
 import type { WebFetchResult, WebSearchResult } from './web-search'
 import type { TerminalCommandResult } from './terminal-manager'
 import { getSkillBody } from './skill-manager'
-import { beginAction, finishAction } from './run-store'
+import { beginAction, finishAction, recordHumanNote } from './run-store'
 // Orquestador paralelo (docs/_arch/verify_parallel_orchestrator_design.md):
 // SOLO tipos -- `import type` se erasa por completo en la compilacion, cero
 // require() real en el bundle final. Mismo criterio exacto ya documentado
@@ -3787,6 +3787,10 @@ export class ToolRegistry {
           if (!approved) {
             return { ok: false, output: 'El usuario rechazo el plan -- segui en modo plan, ajustalo segun su feedback y volve a llamar exit_plan_mode cuando este listo de nuevo.' }
           }
+
+          // E2.4 (contrato E2 §4.5): el plan aprobado queda como nota de la ejecucion (antes se perdia). Quien lo
+          // aprobo esta en el `approval_decided` justo anterior (pc, o confianza de sesion).
+          recordHumanNote(ctx.sessionId, { kind: 'plan-aprobado', text: plan })
 
           // Molde real de toolTrustSession (docs/_arch/verify_plan_mode_design.md,
           // Tarea 3): 1 aprobacion puntual transiciona el estado de la

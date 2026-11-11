@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import path from 'node:path'
 import { getAppDataSubdir } from './app-paths'
+import { migrateTaskSchema } from './task-schema'
 import type {
   ChatAttachment,
   ChatDatabaseSnapshot,
@@ -228,6 +229,10 @@ function db(): DatabaseSync {
   } catch {
     // La columna ya existe.
   }
+
+  // E2.1 (docs/_arch/evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md §3): tareas con evidencia -- tablas tasks y
+  // task_checks, y las columnas de la etapa 2 en task_runs (creada arriba, E1.3). Idempotente y en una transaccion.
+  migrateTaskSchema(database)
 
   return database
 }

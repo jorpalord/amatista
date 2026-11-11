@@ -563,6 +563,7 @@ export class DeepSeekPwaRuntime {
     let status: string | null = null
     let title: string | null = null
     let thinkingEnabled: boolean | null = null
+    let tokenUsage: number | null = null // E2.3
     const errors: Array<{ code: unknown; msg: string }> = []
     let sawThink = false
     let sawResponse = false
@@ -583,6 +584,7 @@ export class DeepSeekPwaRuntime {
         else if (event.kind === 'title') title = event.title
         else if (event.kind === 'error') errors.push({ code: event.code, msg: event.msg })
         else if (event.kind === 'initial') thinkingEnabled = event.thinkingEnabled
+        else if (event.kind === 'usage') tokenUsage = event.tokens
       }
     }
     handle(stream.backlog.splice(0))
@@ -617,7 +619,8 @@ export class DeepSeekPwaRuntime {
     const outcome: DeepSeekTurnOutcome = {
       httpStatus: stream.httpStatus, status, responseText, thinkText, recognized: stream.parser.recognized, errors,
       networkError: stream.networkError ?? (this.stopped && !stream.ended ? 'el chat se desconecto a mitad del turno' : null),
-      cancelledByUser: this.cancelRequested, inactivityTimeout, unrecognizedSamples: stream.parser.unrecognizedSamples
+      cancelledByUser: this.cancelRequested, inactivityTimeout, unrecognizedSamples: stream.parser.unrecognizedSamples,
+      tokenUsage
     }
     log(`resultado: http=${outcome.httpStatus} status=${status} respuesta=${responseText.length} razonamiento=${thinkText.length} thinking_enabled=${thinkingEnabled} cancelado=${this.cancelRequested} remoto=${this.remoteSessionId}`)
     return { outcome, remoteSessionId: this.remoteSessionId, title, thinkingEnabledConfirmed: thinkingEnabled }

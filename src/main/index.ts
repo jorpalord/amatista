@@ -7,6 +7,7 @@ import { createAppWindow } from './window-manager'
 import { registerWindowIpc } from './ipc-window'
 import { registerSettingsIpc } from './ipc-settings'
 import { registerChatsIpc } from './ipc-chats'
+import { registerTasksIpc } from './ipc-tasks'
 import { registerCliIpc } from './ipc-cli'
 import { registerProjectsAndWorkspaceIpc } from './ipc-projects-workspace'
 import { registerAttachmentsIpc } from './ipc-attachments'
@@ -23,7 +24,7 @@ import { waitForProcessTreeKills } from './process-tree'
 import { registerRemoteAccessIpc } from './ipc-remote-access'
 import { stopRemoteAccess } from './remote-server'
 import { closeChatDatabase } from './chat-store'
-import { recoverInterruptedRuns } from './run-store'
+import { purgeTasklessRunEvents, recoverInterruptedRuns, RUN_EVENTS_RETENTION_DAYS } from './run-store'
 
 // Storage centralizado: TODO lo que Amatista (y Electron internamente:
 // cache, cookies, local storage) escribe en disco vive bajo D:\AMATISTA\data.
@@ -60,6 +61,7 @@ startMcpApprovalPipeServer()
 registerWindowIpc()
 registerSettingsIpc()
 registerChatsIpc()
+registerTasksIpc()
 registerCliIpc()
 registerProjectsAndWorkspaceIpc()
 registerAttachmentsIpc()
@@ -90,6 +92,14 @@ app.whenReady().then(() => {
     if (recovered.length > 0) console.log(`[amatista] ${recovered.length} ejecucion(es) interrumpida(s) por un cierre anterior`)
   } catch (error) {
     console.error('[amatista] no se pudieron recuperar las ejecuciones interrumpidas', error)
+  }
+  // E2.2 (decision del usuario, contrato E2 §7.3): el registro interno de los turnos sin tarea se guarda 30 dias.
+  // Despues de la recuperacion: una ejecucion recien marcada interrumpida ya uso su registro.
+  try {
+    const purged = purgeTasklessRunEvents(RUN_EVENTS_RETENTION_DAYS)
+    if (purged.events > 0) console.log(`[amatista] registro de ${purged.runs} turno(s) sin tarea de mas de ${RUN_EVENTS_RETENTION_DAYS} dias borrado`)
+  } catch (error) {
+    console.error('[amatista] no se pudo aplicar la retencion del registro de ejecuciones', error)
   }
   createAppWindow()
   // Fase Paneles-1: windowRegistry (Fase 22a) se retiro por completo -- la

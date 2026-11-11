@@ -38,12 +38,13 @@ import { normalizeHistory } from './context-envelope'
 import { getChatSummaryState, getChatTitle, getPersonaText, getTodos, loadChatMessages } from './chat-store'
 import { asRecord, asString, codexTurnKey, eventSystemNotices, extractAssistantText, formatToolDoneStep, formatToolRunningStatus, itemIsUserMessage, summarizeCodexItem } from '../shared/agent-event-text'
 import { persistSystemNotice, type AssistantOutputWriter } from './turn-output'
-import { recordApprovalRequested, recordApprovalResolved } from './run-store'
+import { recordApprovalDecided, recordApprovalRequested, recordSessionEvent, waitedSince } from './run-store'
 import { listSkillsCatalog } from './skill-manager'
 import { getCachedAgentsMd } from './agents-md'
 import { fanOutToRemote } from './remote-observers'
 import type {
   AppSettings,
+  ApprovalOrigin,
   ChatAttachSnapshot,
   ChatAttachment,
   ConversationMessage,
@@ -350,7 +351,7 @@ export interface SessionRuntimeState {
   currentOutput: AssistantOutputWriter | null
   /** E1.5: pedidos de Codex (`serverRequest`) sin responder. Antes solo vivian en el eventLog; la foto al reconectar
    *  los incluye para que la aprobacion siga visible. */
-  pendingServerRequests: Map<string, { requestId: string | number; method: string; params: Record<string, unknown> }>
+  pendingServerRequests: Map<string, { requestId: string | number; method: string; params: Record<string, unknown>; requestedAt?: string }>
 }
 
 function createEmptySession(): SessionRuntimeState {
@@ -509,7 +510,12 @@ export function sendToChatWindow(chatId: string, channel: string, rawPayload: Re
   // Acceso remoto F0 (docs/_experiments/remote-control/CONTRACT.md §3): copia FILTRADA a los observadores remotos
   // y al anillo con secuencia. No toca visiblePanelId ni el eventLog: lo de abajo sigue exactamente igual.
   try { fanOutToRemote(chatId, channel, payload) } catch { /* el telefono nunca rompe ni demora un turno */ }
-  if (session) collectTurnStep(session, channel, payload)
+  if (session) {
+    collectTurnStep(session, channel, payload)
+    // E2.2 (contrato E2 §4.2): herramientas, cambios y errores al registro de la ejecucion en curso. Mismo criterio que
+    // fanOutToRemote: nunca rompe ni demora el flujo.
+    try { recordSessionEvent(chatId, channel, payload) } catch (error) { console.error('[amatista] registro de la ejecucion', error) }
+  }
   const panelId = session?.visiblePanelId ?? null
   if (panelId) {
     sendToWindow(panelId, channel, payload)
@@ -636,7 +642,10 @@ export function attachPanelToChat(panelId: string, chatId: string): ChatAttachSn
     pendingApprovals: [...session.pendingToolApprovals.entries()].map(([id, pending]) => ({
       id, title: pending.title, detail: pending.detail, allowTrust: pending.allowTrust, kind: pending.kind
     })),
-    pendingServerRequest: serverRequests.length > 0 ? serverRequests[serverRequests.length - 1] : null,
+    // Solo los campos de la foto (E1.5): `requestedAt` es interno (E2.4, espera de la decision).
+    pendingServerRequest: serverRequests.length > 0
+      ? (({ requestId, method, params }) => ({ requestId, method, params }))(serverRequests[serverRequests.length - 1])
+      : null,
     planMode: { active: session.planModeActive, enforced: session.planModeEnforced }
   }
 }
@@ -759,7 +768,7 @@ export function cancelSessionTurn(chatId: string): boolean {
   // canceló de verdad -- puramente observacional, no reemplaza a
   // currentTurnAbort/cancelCurrentTurn como mecanismo real de cancelacion.
   session.turnAbortSignal?.abort()
-  rejectAllPendingApprovals(session, chatId)
+  rejectAllPendingApprovals(session, chatId, 'turno cancelado')
   return true
 }
 
@@ -1121,12 +1130,16 @@ export function disablePlanMode(chatId: string): void {
 function requestToolApproval(chatId: string, title: string, detail: string, kind: ToolApprovalKind): Promise<boolean> {
   const session = getSession(chatId)
   const allowTrust = kind === 'session'
-  if (allowTrust && session.toolTrustSession) return Promise.resolve(true)
+  if (allowTrust && session.toolTrustSession) {
+    // E2.4: aprobada sola por la confianza de sesion -- queda registrado que no la decidio el humano en ese momento.
+    recordApprovalDecided(chatId, { approvalId: randomUUID(), kind, title, decision: 'aprobada', origin: 'confianza', waitedMs: 0 })
+    return Promise.resolve(true)
+  }
 
   return new Promise(resolve => {
     const id = randomUUID()
     session.pendingToolApprovals.set(id, { resolve, kind, allowTrust, title, detail, requestedAt: new Date().toISOString() })
-    recordApprovalRequested(chatId, id, title) // E1.6: diario de la ejecucion
+    recordApprovalRequested(chatId, id, title, kind) // E1.6: diario de la ejecucion
     sendToChatWindow(chatId, 'agent:toolApproval', { id, title, detail, allowTrust, kind })
   })
 }
@@ -1138,7 +1151,9 @@ export function resolveToolApproval(
   chatId: string,
   id: string,
   approved: boolean,
-  trustRequested: boolean
+  trustRequested: boolean,
+  /** E2.4: quien decidio (la PC hoy; el telefono en la etapa 5). */
+  origin: ApprovalOrigin = 'pc'
 ): { kind: ToolApprovalKind; trustIgnored: boolean } | null {
   const session = getSession(chatId)
   const pending = session.pendingToolApprovals.get(id)
@@ -1147,17 +1162,37 @@ export function resolveToolApproval(
   const wantsTrust = approved && trustRequested
   if (wantsTrust && pending.allowTrust) setSessionToolTrust(chatId, true)
   pending.resolve(approved)
-  recordApprovalResolved(chatId, id, approved) // E1.6: diario de la ejecucion
+  // E2.4 (contrato E2 §4.2): la decision con su tipo y su origen.
+  recordApprovalDecided(chatId, {
+    approvalId: id,
+    kind: pending.kind,
+    title: pending.title,
+    decision: approved ? 'aprobada' : 'rechazada',
+    origin,
+    trust: wantsTrust ? (pending.allowTrust ? 'activada' : 'ignorada') : undefined,
+    waitedMs: waitedSince(pending.requestedAt)
+  })
   return { kind: pending.kind, trustIgnored: wantsTrust && !pending.allowTrust }
 }
 
 /** Resuelve como rechazadas todas las aprobaciones pendientes de la sesion (cancelacion/desconexion). */
-function rejectAllPendingApprovals(session: SessionRuntimeState, chatId: string): void {
+function rejectAllPendingApprovals(session: SessionRuntimeState, chatId: string, reason: string): void {
   for (const [id, pending] of session.pendingToolApprovals) {
     pending.resolve(false)
-    recordApprovalResolved(chatId, id, false) // E1.6: diario de la ejecucion
+    // E2.4: anulada (nadie la decidio): el turno se cancelo o la sesion se desconecto.
+    recordApprovalDecided(chatId, { approvalId: id, kind: pending.kind, title: pending.title, decision: 'cancelada', origin: 'sistema', reason, waitedMs: waitedSince(pending.requestedAt) })
   }
   session.pendingToolApprovals.clear()
+}
+
+/** E2.4: anula los pedidos de Codex sin responder (fin del turno o desconexion) y deja constancia en el registro. */
+export function cancelPendingServerRequests(chatId: string, reason: string): void {
+  const session = sessionRegistry.get(chatId)
+  if (!session) return
+  for (const [id, pending] of session.pendingServerRequests) {
+    recordApprovalDecided(chatId, { approvalId: id, kind: 'codex-server-request', title: pending.method, decision: 'cancelada', origin: 'sistema', reason, waitedMs: waitedSince(pending.requestedAt) })
+  }
+  session.pendingServerRequests.clear()
 }
 
 /** E1.6: chats con un turno corriendo ahora. */
@@ -1282,8 +1317,8 @@ export function disconnectSession(chatId: string): void {
     session.turnInFlight = false
     session.cancelCurrentTurn = null
     session.turnAbortSignal = null
-    rejectAllPendingApprovals(session, chatId)
-    session.pendingServerRequests.clear()
+    rejectAllPendingApprovals(session, chatId, 'desconexion')
+    cancelPendingServerRequests(chatId, 'desconexion')
     if (session.toolTrustSession) setSessionToolTrust(chatId, false)
     // Fix estructural (docs/_arch/verify_session_flags_survive_disconnect_design.md,
     // ya aprobado): computerUseActive/browserControlActive DEJAN de
@@ -1399,11 +1434,14 @@ export function wireCodex(panelId: string, client: CodexClient): void {
     // E1.5: el pedido queda registrado hasta que se responde (agent:reply) o termina el turno.
     const record = message as { id?: string | number; method?: string; params?: unknown }
     if (record.id !== undefined) {
+      const method = typeof record.method === 'string' ? record.method : 'server/request'
       getSession(panelId).pendingServerRequests.set(String(record.id), {
         requestId: record.id,
-        method: typeof record.method === 'string' ? record.method : 'server/request',
-        params: asRecord(record.params)
+        method,
+        params: asRecord(record.params),
+        requestedAt: new Date().toISOString()
       })
+      recordApprovalRequested(panelId, String(record.id), method, 'codex-server-request') // E2.4
     }
     sendSessionEvent(panelId, { kind: 'serverRequest', ...message })
   })

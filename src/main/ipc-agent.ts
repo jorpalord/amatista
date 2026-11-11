@@ -65,6 +65,7 @@ import {
   requestSessionToolApproval,
   resolvedWorkspace,
   sendSessionEvent,
+  cancelPendingServerRequests,
   sendToChatWindow,
   sessionRegistry,
   setBrowserControlActive,
@@ -88,9 +89,13 @@ import type { ParallelSubtaskAssignment } from './parallel-orchestrator'
 import type { ExecuteContext } from './tool-registry'
 import { listComposedToolDefinitions } from './composed-tools'
 import type { ChatAttachment, ConversationMessage, EngineIdentity, RunLifecycle, SandboxMode, TodoList } from '../shared/types'
-import { beginRun, endRun } from './run-store'
+import { appendRunEvent, beginRun, codexApprovalDecision, endRun, recordApprovalDecided, setRunUsage, setRunWorkspaceSnapshot, waitedSince } from './run-store'
+import { describeWorkspaceChange, enterWorkspace, leaveWorkspace, takeWorkspaceSnapshot } from './workspace-snapshot'
+import type { WorkspaceSnapshot } from '../shared/types'
+import { usageFromAntigravityEnvelope, usageFromApiResult, usageFromClaudeResult, usageFromCodexTurn, usageFromDeepSeekRounds } from './usage'
+import { refreshTaskEvidence, resolveTaskForRun } from './task-store'
 import { AssistantOutputWriter, STOPPED_MARK, codexMessageKey, persistInjectedUserMessage, persistSystemNotice } from './turn-output'
-import { extractAssistantText } from '../shared/agent-event-text'
+import { asRecord, extractAssistantText } from '../shared/agent-event-text'
 
 const DEBUG_TOOLS = process.env.AMATISTA_DEBUG_TOOLS === '1'
 
@@ -229,6 +234,9 @@ export interface RunTurnPayload {
    *  mensaje de usuario del chat destino, con la marca del chat que lo mando. Sin esto, ese pedido no quedaba
    *  guardado en ningun lado. */
   injectedBy?: { fromLabel: string }
+  /** E2.2: tarea explicita de este turno (sub-tareas de la etapa 3, el telefono en la etapa 5). Sin esto, el turno se
+   *  une a la tarea activa del chat, si hay (task-store.ts, resolveTaskForRun). */
+  taskId?: string
   attachments?: ChatAttachment[]
   history?: ConversationMessage[]
   modelId: string
@@ -359,14 +367,14 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
   // guards (un turno rechazado no deja fila) y antes de llamar al runtime -- con la identidad del motor de la SESION.
   // `run/started`/`run/finished` son eventos propios de main, para TODOS los runtimes; los `turn/*` de cada runtime
   // siguen intactos (el renderer los usa para su estado de turno, y un turn/completed extra lo romperia).
-  const run = beginRun(chatId, engineIdentityOf(session, payload))
+  const run = beginRun(chatId, engineIdentityOf(session, payload), resolveTaskForRun(chatId, payload.taskId))
   session.currentRunId = run.runId
   session.currentTurnSteps = [] // E1.5: pasos de herramientas de ESTE turno
   session.currentToolRunning = null
   sendSessionEvent(chatId, {
     kind: 'notification',
     method: 'run/started',
-    params: { runId: run.runId, startedAt: run.startedAt, runtime: session.activeRuntime, providerId: session.provider?.id ?? payload.providerId, modelId: session.model?.id ?? payload.modelId }
+    params: { runId: run.runId, startedAt: run.startedAt, runtime: session.activeRuntime, providerId: session.provider?.id ?? payload.providerId, modelId: session.model?.id ?? payload.modelId, ...(run.taskId ? { taskId: run.taskId } : {}) }
   })
   // E1.4 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.2): el texto del asistente lo guarda main, con
   // el mismo id que viaja como `itemId` y que el renderer usa para ese mensaje (doble escritura idempotente).
@@ -376,6 +384,15 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
     runtime: session.activeRuntime ?? undefined
   }, { steps: () => [...session.currentTurnSteps] }) // E1.5: los pasos se guardan con el mensaje
   session.currentOutput = output
+  // E2.5 (contrato E2 §4.3): foto del workspace ANTES de que el runtime empiece. Solo en las ejecuciones de una tarea
+  // (la evidencia es de las tareas, y git status en un repo grande puede tardar); nunca lanza.
+  const measuredWorkspace = run.taskId && session.activeWorkspace ? session.activeWorkspace : null
+  let workspaceBefore: WorkspaceSnapshot | null = null
+  if (measuredWorkspace) {
+    enterWorkspace(run.runId, measuredWorkspace)
+    workspaceBefore = await takeWorkspaceSnapshot(measuredWorkspace)
+    setRunWorkspaceSnapshot(run, 'before', workspaceBefore)
+  }
   let lifecycle: RunLifecycle = 'fallido'
   let failure: string | undefined
   let backstopFired = false
@@ -407,14 +424,34 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
   } catch (error) {
     lifecycle = 'fallido'
     failure = error instanceof Error ? error.message : String(error)
+    // E2.2: un error que corta el turno (el camino API lo lanza, no lo emite como evento) tambien queda como `error`
+    // en el registro, igual que los que llegan por el flujo de eventos.
+    appendRunEvent(run, 'error', { message: failure.length > 1000 ? `${failure.slice(0, 999)}…` : failure })
     throw error
   } finally {
     clearTimeout(backstopTimer)
     output.close() // texto en streaming que haya quedado sin guardar (un error a mitad de turno)
     session.currentOutput = null
     session.currentToolRunning = null
-    session.pendingServerRequests.clear() // E1.5: un pedido de Codex no sobrevive a su turno
+    cancelPendingServerRequests(chatId, 'fin del turno') // E1.5: un pedido de Codex no sobrevive a su turno (E2.4: queda anulado en el registro)
+    // E2.5: foto DESPUES y lo que cambio la ejecucion (incluido lo que un CLI o Codex edito sin pasar por las tools).
+    if (measuredWorkspace && workspaceBefore) {
+      try {
+        const workspaceAfter = await takeWorkspaceSnapshot(measuredWorkspace)
+        setRunWorkspaceSnapshot(run, 'after', workspaceAfter)
+        const ambiguous = leaveWorkspace(run.runId, measuredWorkspace)
+        const change = await describeWorkspaceChange(workspaceBefore, workspaceAfter, measuredWorkspace, ambiguous)
+        appendRunEvent(run, 'workspace_change', change as unknown as Record<string, unknown>)
+      } catch (error) {
+        leaveWorkspace(run.runId, measuredWorkspace)
+        console.error('[amatista] no se pudo medir el cambio del workspace', error)
+      }
+    }
     const endedAt = endRun(run, lifecycle, failure)
+    // E2.2: la ejecucion de una tarea termino -- se recalcula su estado de evidencia (nunca rompe el cierre del turno).
+    if (run.taskId) {
+      try { refreshTaskEvidence(run.taskId) } catch (error) { console.error('[amatista] estado de evidencia de la tarea', error) }
+    }
     session.currentRunId = null
     sendSessionEvent(chatId, {
       kind: 'notification',
@@ -548,6 +585,9 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
     // E1.5: texto final de Codex con el MISMO criterio que la interfaz (extractAssistantText sobre turn/completed,
     // shared/agent-event-text.ts); si no trae texto, lo acumulado de los deltas.
     let completedText = ''
+    // E2.3: notificaciones de consumo de ESTE turno (filtradas por su id cuando se conoce).
+    const codexTokenUpdates: unknown[] = []
+    let codexTurnId: string | null = null
     let turnCancelled = false
     const CODEX_TURN_TIMEOUT_MS = 120_000
     // PIEZA 5 del fix del Hallazgo 1 (docs/_arch/verify_parallel_idle_detection_design.md,
@@ -564,6 +604,13 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
       let settled = false
       const timer = setTimeout(() => finishTurn?.(), CODEX_TURN_TIMEOUT_MS)
       const onNotification = (message: { method?: string; params?: unknown }): void => {
+        // E2.3: consumo del turno (thread/tokenUsage/updated) y su duracion (turn/completed).
+        if (message.method === 'turn/started') codexTurnId = String(asRecord(asRecord(message.params).turn).id ?? '') || null
+        if (message.method === 'thread/tokenUsage/updated') {
+          const turnId = asRecord(message.params).turnId
+          if (!codexTurnId || turnId === undefined || turnId === codexTurnId) codexTokenUpdates.push(message.params)
+          setRunUsage(chatId, usageFromCodexTurn(codexTokenUpdates))
+        }
         if (message.method === 'item/agentMessage/delta') {
           const delta = extractCodexDeltaText(message.params)
           accumulatedText += delta
@@ -573,6 +620,7 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
           if (message.method === 'turn/completed') {
             completedText = extractAssistantText(message.params)
             output.adoptMessageId(codexMessageKey(message.params))
+            setRunUsage(chatId, usageFromCodexTurn(codexTokenUpdates, message.params))
           }
           finishTurn?.()
         }
@@ -743,6 +791,7 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
       try { return record() } catch (error) { console.error('[deepseek-pwa] termometro:', error); return null }
     }
 
+    const deepseekRoundTokens: Array<number | null> = [] // E2.3: consumo informado por cada respuesta
     for (let round = 0; round < maxRounds; round++) {
       let result: Awaited<ReturnType<DeepSeekPwaRuntime['send']>>
       const startsConversation = !pwa.hasRemoteConversation()
@@ -760,6 +809,8 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
       }
       if (requestChatId && result.remoteSessionId) { finalRemoteSessionId = result.remoteSessionId; setChatRemoteSessionId(requestChatId, result.remoteSessionId) }
       session.activeContextSeeded = true
+      deepseekRoundTokens.push(result.outcome.tokenUsage ?? null) // E2.3
+      setRunUsage(chatId, usageFromDeepSeekRounds(deepseekRoundTokens))
 
       const verdict = describeStreamOutcome(result.outcome)
       if (verdict.kind !== 'error') {
@@ -820,7 +871,9 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
       // siempre ("este runtime no tiene..."), sin logica nueva que mantener aca.
       emit('item/toolCall/status', { name: call.name, phase: 'start', ...call.args })
       const toolResult = await toolRegistry.execute(call.name, call.args, buildPwaToolContext())
-      emit('item/toolCall/status', { name: call.name, phase: 'done', ok: toolResult.ok, ...call.args })
+      // E2.2: con lineDiff, igual que el camino API (runtime-state.ts, wireApi): el paso muestra "+n -m" y el registro
+      // de la ejecucion guarda el cambio (file_change).
+      emit('item/toolCall/status', { name: call.name, phase: 'done', ok: toolResult.ok, ...call.args, ...(toolResult.ok && toolResult.lineDiff ? { lineDiff: toolResult.lineDiff } : {}) })
       outgoingText = toolResultMessage(toolResult.output, analysis.ignoredCalls)
     }
 
@@ -859,6 +912,7 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
       // ignoran, mismo criterio que antigravity/gemini ya ignoraban effort.
       const result = await session.apiRuntime.send(payload.text, context, abort.signal, payload.effort)
       session.activeContextSeeded = true
+      setRunUsage(chatId, usageFromApiResult(session.activeRuntime ?? 'api', result.usage)) // E2.3
       const itemId = output.messageId
       output.finish(result.text, result.attachments)
       sendSessionEvent(chatId, {
@@ -943,6 +997,8 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
     cliRuntime.updateMaxTurns(settings.maxTurnsCli)
     const result = await cliRuntime.send(payload.text, seedContext, payload.effort)
     session.activeContextSeeded = true
+    // E2.3: el consumo sale del resultado crudo de cada CLI.
+    setRunUsage(chatId, session.activeRuntime === 'antigravity' ? usageFromAntigravityEnvelope(result.raw) : usageFromClaudeResult(result.raw))
     const itemId = output.messageId
     output.finish(result.text)
     sendSessionEvent(chatId, {
@@ -1684,6 +1740,16 @@ export function registerAgentIpc(): void {
     const session = getSession(resolveChatIdForPanel(payload.panelId))
     if (!session.codexClient) throw new Error('Codex no esta conectado.')
     session.codexClient.respondToServerRequest(payload.requestId, payload.result)
+    // E2.4 (contrato E2 §4.2): la respuesta del humano a un pedido de Codex, con su tipo y origen.
+    const pending = session.pendingServerRequests.get(String(payload.requestId))
+    recordApprovalDecided(resolveChatIdForPanel(payload.panelId), {
+      approvalId: String(payload.requestId),
+      kind: 'codex-server-request',
+      title: pending?.method ?? 'server/request',
+      ...codexApprovalDecision(payload.result),
+      origin: 'pc',
+      waitedMs: waitedSince(pending?.requestedAt)
+    })
     session.pendingServerRequests.delete(String(payload.requestId)) // E1.5
     return { success: true }
   })
