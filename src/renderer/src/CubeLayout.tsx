@@ -1,5 +1,6 @@
 // Espacio cubico, K1 (docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md): la escena CSS 3D. Los paneles
-// abiertos son las caras laterales (D1); arriba y abajo, vistas del chat de frente (D2, por ahora marcadores: K3).
+// abiertos son las caras laterales (D1); arriba y abajo, vistas del chat de frente (D2): su contenido lo dibuja quien
+// usa el cubo (K3, renderInfoFace), el cubo solo dice de que chat son y si estan de frente.
 // Las reglas viven en src/shared/spatial-layout.ts (puro, reutilizable en XR); aca solo se dibujan.
 //
 // La grilla y el cubo comparten la MISMA estructura (escenario > rotor > una ranura por panel > ChatPanel): en la
@@ -78,6 +79,9 @@ export interface CubeViewOptions {
   focusedPanelId: string | null
   /** K2: paneles con una aprobacion pendiente. Si alguno no esta de frente, aparece un aviso para traerlo. */
   attentionPanelIds: string[]
+  /** K3: contenido de arriba (tareas y evidencia) y abajo (memoria y sistema). `chatId`/`title`: el chat del panel
+   *  sobre el que se inclino el cubo (null si ahi no hay panel). `live`: esa cara esta de frente. */
+  renderInfoFace: (face: 'top' | 'bottom', context: { chatId: string | null; title: string; live: boolean }) => ReactNode
 }
 
 export function useCubeView(enabled: boolean, panels: CubePanel[], options: CubeViewOptions): CubeView {
@@ -143,6 +147,7 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
   // Arriba y abajo muestran el chat del panel lateral sobre el que se inclino el cubo.
   const lateralUnder = faces[frontFace({ yaw: orientation.yaw, pitch: 0 })]
   const derivedFor = lateralUnder.kind === 'panel' ? panels[lateralUnder.slot]?.title ?? '' : ''
+  const derivedChatId = lateralUnder.kind === 'panel' ? panels[lateralUnder.slot]?.chatId ?? null : null
 
   // Escape sale de la vista general (devuelve la cara que estaba de frente).
   useEffect(() => {
@@ -249,13 +254,14 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
           </div>
         )
       })}
-      {(['top', 'bottom'] as const).map(face => (
-        <div key={face} className="cube-face cube-face-info" data-face={face} style={faceBox(face)} inert={!isFaceInteractive(face, orientation, overview)}>
-          <div className="cube-face-title">{face === 'top' ? 'Tareas y evidencia' : 'Memoria y sistema'}</div>
-          <p className="cube-face-note">Del chat de frente: <strong>{derivedFor || 'sin chat'}</strong>.</p>
-          <p className="cube-face-note">Proximo paso del espacio cubico (K3): {face === 'top' ? 'la tarea activa, sus ejecuciones, comprobaciones y Aceptar.' : 'el resumen y las decisiones de la compactacion, la conexion y los permisos.'}</p>
-        </div>
-      ))}
+      {(['top', 'bottom'] as const).map(face => {
+        const live = isFaceInteractive(face, orientation, overview)
+        return (
+          <div key={face} className="cube-face cube-face-info" data-face={face} style={faceBox(face)} inert={!live}>
+            {options.renderInfoFace(face, { chatId: derivedChatId, title: derivedFor, live })}
+          </div>
+        )
+      })}
       {overview && (['front', 'right', 'back', 'left', 'top', 'bottom'] as const).map(face => (
         <button
           key={`cover-${face}`}

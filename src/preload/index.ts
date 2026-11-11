@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'ele
 import type {
   AppSettings,
   ChatAttachSnapshot,
+  ChatOverview,
   ChatAttachment,
   ChatDatabaseSnapshot,
   ConversationMessage,
@@ -217,6 +218,9 @@ const api = {
     ipcRenderer.invoke('tasks:setActive', { chatId, taskId }),
   activeTaskForChat: (chatId: string): Promise<TaskResult<TaskDetail | null>> =>
     ipcRenderer.invoke('tasks:activeForChat', chatId),
+  /** Espacio cubico, K3: todo_write, memoria de la compactacion, conexion y permisos de un chat (solo lectura). */
+  chatOverview: (chatId: string): Promise<ChatOverview | null> =>
+    ipcRenderer.invoke('chat:overview', chatId),
   taskDetail: (taskId: string): Promise<TaskResult<TaskDetail>> =>
     ipcRenderer.invoke('tasks:detail', taskId),
   runTaskChecks: (taskId: string): Promise<TaskResult<TaskDetail>> =>

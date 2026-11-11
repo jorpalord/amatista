@@ -1,6 +1,7 @@
 import type {
   AppSettings,
   ChatAttachSnapshot,
+  ChatOverview,
   ChatAttachment,
   ChatDatabaseSnapshot,
   CliStatus,
@@ -153,6 +154,8 @@ interface UniversalAgentApi {
   createTask(payload: { title: string; contract: TaskContract; chatId?: string; activate?: boolean }): Promise<TaskResult<TaskDetail>>
   setActiveTask(chatId: string, taskId: string | null): Promise<TaskResult<null>>
   activeTaskForChat(chatId: string): Promise<TaskResult<TaskDetail | null>>
+  /** Espacio cubico, K3: todo_write, memoria de la compactacion, conexion y permisos de un chat (solo lectura). */
+  chatOverview(chatId: string): Promise<ChatOverview | null>
   taskDetail(taskId: string): Promise<TaskResult<TaskDetail>>
   runTaskChecks(taskId: string): Promise<TaskResult<TaskDetail>>
   runTaskCheck(payload: { taskId: string; criterionId: string; manual?: { passed: boolean; note?: string } }): Promise<TaskResult<TaskDetail>>

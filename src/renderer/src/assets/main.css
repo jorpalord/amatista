@@ -2225,6 +2225,21 @@ body,
 .cube-attention > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cube-attention-action { flex: none; border: 0; border-radius: 8px; padding: 4px 10px; background: #cf6614; color: #fff; font-size: 12px; cursor: pointer; }
 .cube-attention-action:hover { background: #e07a2a; }
+/* K3: arriba y abajo con los datos del chat de frente. El cuerpo ocupa la franja visible y se desplaza adentro. */
+.cube-face-info { align-items: stretch; }
+.cube-info-body { flex: 1 1 auto; min-height: 0; width: 100%; overflow-y: auto; padding-right: 6px; color: #ddd; font-size: 13px; line-height: 1.45; }
+.cube-info-body > .task-section:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+.cube-todo-list { list-style: none; margin: 4px 0; padding-left: 0 !important; display: flex; flex-direction: column; gap: 4px; }
+.cube-todo { display: flex; align-items: baseline; gap: 8px; }
+.cube-todo-mark { flex: none; width: 1.2em; text-align: center; }
+.cube-todo-in_progress .cube-todo-mark { color: #e8b866; }
+.cube-todo-completed { color: #8c8c8c; }
+.cube-todo-completed .cube-todo-text { text-decoration: line-through; }
+.cube-summary { margin: 4px 0 0; padding: 10px 12px; border-radius: 8px; background: #171717; color: #e4e4e4; font-family: inherit; font-size: 12.5px; white-space: pre-wrap; }
+.cube-topic { margin-top: 10px; }
+.cube-system { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0 0 6px; }
+.cube-system dt { color: #a5a5a5; }
+.cube-system dd { margin: 0; color: #e4e4e4; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: reduce) {
   .cube-stage .cube-rotor { transition: none !important; }
 }

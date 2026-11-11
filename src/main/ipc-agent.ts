@@ -97,6 +97,7 @@ import { describeWorkspaceChange, enterWorkspace, leaveWorkspace, takeWorkspaceS
 import type { WorkspaceSnapshot } from '../shared/types'
 import { usageFromAntigravityEnvelope, usageFromApiResult, usageFromClaudeResult, usageFromCodexTurn, usageFromDeepSeekRounds } from './usage'
 import { refreshTaskEvidence, resolveTaskForRun } from './task-store'
+import { chatOverview } from './chat-overview'
 import { AssistantOutputWriter, STOPPED_MARK, codexMessageKey, persistInjectedUserMessage, persistSystemNotice } from './turn-output'
 import { asRecord, extractAssistantText } from '../shared/agent-event-text'
 
@@ -1890,6 +1891,10 @@ export function registerAgentIpc(): void {
   // Espacio cubico, K2 (D3): el renderer informa si el panel esta de frente (visible) o en otra cara del cubo.
   ipcMain.handle('agent:spatialVisibility:set', (_event, payload: { panelId: string; visible: boolean }) =>
     setPanelSpatialVisibility(payload.panelId, payload.visible))
+
+  // Espacio cubico, K3: lo que muestran arriba y abajo del cubo para un chat (solo lectura, ver chat-overview.ts).
+  ipcMain.handle('chat:overview', (_event, chatId: unknown) =>
+    typeof chatId === 'string' && chatId.length > 0 ? chatOverview(chatId) : null)
 
   // Navegador embebido (docs/_arch/verify_embedded_browser_design.md,
   // Tarea 3): mismo patron exacto que agent:computerUse:set de arriba.

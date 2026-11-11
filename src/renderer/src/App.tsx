@@ -26,6 +26,7 @@ import { asRecord, asString, extractAssistantText, extractCodexError, extractTex
 import amatistaLogo from './assets/logoamatista.png'
 import { TaskControl } from './TaskPanel'
 import { useCubeView } from './CubeLayout'
+import { MemoryFace, TasksFace } from './CubeFaces'
 
 /**
  * Mascota Q (decorativa) -- window.Mascot lo expone mascot.js, un script
@@ -4433,7 +4434,9 @@ export default function App() {
     },
     onFrontPanelChange: panelId => setFocusedPanelId(panelId),
     focusedPanelId,
-    attentionPanelIds
+    attentionPanelIds,
+    // K3: arriba, tareas y evidencia; abajo, memoria y sistema. Siempre del chat del panel sobre el que se inclino.
+    renderInfoFace: (face, context) => face === 'top' ? <TasksFace {...context} /> : <MemoryFace {...context} />
   })
 
   // Dialogo de aprobacion: en la grilla, el del panel enfocado o, si no tiene, el de cualquier panel (como siempre).

@@ -185,6 +185,32 @@ export interface TodoItem {
 
 export type TodoList = TodoItem[]
 
+/** Espacio cubico, K3: lo que muestran arriba (tareas y evidencia) y abajo (memoria y sistema) del cubo para un chat.
+ *  Lo arma main (chat-overview.ts) leyendo lo que ya existe. Solo lectura, y nunca secretos (ni API key ni endpoint). */
+export interface ChatOverview {
+  chatId: string
+  /** Ultima lista de `todo_write` ([] = el modelo nunca la armo en este chat). */
+  todos: TodoList
+  /** Resumen y temas de la compactacion (null = todavia no se compacto este chat). */
+  memory: { summary: string; topics: Record<string, MemoryTopic> } | null
+  /** Conexion y permisos de la sesion del chat. Sin sesion (`hasSession` false), todo apagado y sin datos. */
+  system: {
+    hasSession: boolean
+    connected: boolean
+    runtime: string | null
+    providerName: string | null
+    modelName: string | null
+    authMode: AuthMode | null
+    workspace: string | null
+    sandbox: SandboxMode | null
+    planMode: { active: boolean; enforced: boolean }
+    toolTrust: boolean
+    computerUse: boolean
+    browserControl: boolean
+    turnInFlight: boolean
+  }
+}
+
 export interface RuntimeContextEnvelope {
   workspace: string
   providerName: string

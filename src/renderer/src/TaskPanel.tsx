@@ -3,7 +3,7 @@
 // estado y lo que falta, ejecuciones, comprobaciones (todas, tambien las que fallaron o quedaron obsoletas) y el boton
 // Aceptar. Criterio de cierre: una tarea se audita sin leer el chat. Todo sale de main (ipc-tasks.ts); la interfaz no
 // deriva ningun estado propio.
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type {
   AcceptanceCriterion,
@@ -182,7 +182,8 @@ interface TaskCardProps {
   onDelete: () => void
 }
 
-function TaskCard({ detail, chatId, busy, onRunAll, onRunOne, onAccept, onSetActive, onDelete }: TaskCardProps) {
+/** La tarjeta de una tarea. Tambien la usa la cara de arriba del espacio cubico (K3, ActiveTaskSection). */
+export function TaskCard({ detail, chatId, busy, onRunAll, onRunOne, onAccept, onSetActive, onDelete }: TaskCardProps) {
   const { task, evidence } = detail
   const [notes, setNotes] = useState<Record<string, string>>({})
   const obsolete = useMemo(() => new Set(detail.obsoleteCheckIds), [detail.obsoleteCheckIds])
@@ -296,6 +297,19 @@ function TaskCard({ detail, chatId, busy, onRunAll, onRunOne, onAccept, onSetAct
       </div>
     </div>
   )
+}
+
+/** Aceptar una tarea que no esta comprobada pide confirmacion: la aceptacion queda registrada con ese estado. */
+export function confirmAcceptance(current: TaskDetail): boolean {
+  const state = current.evidence.state
+  if (state === 'comprobado') return true
+  const missing = current.evidence.gaps.length
+  const reason = `La tarea está en "${STATE_LABEL[state]}"${missing ? ` y faltan ${missing} comprobación(es) obligatoria(s)` : ''}.`
+  return window.confirm(`${reason}\n\n¿Aceptarla igual? La aceptación queda registrada con ese estado.`)
+}
+
+export function confirmTaskDeletion(current: TaskDetail): boolean {
+  return window.confirm(`¿Borrar la tarea "${current.task.title}"? Deja de recibir turnos; su registro queda.`)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -464,12 +478,7 @@ export function TaskControl({ chatId, workspacePath, turnActive }: { chatId: str
   }
 
   function accept(current: TaskDetail): void {
-    const state = current.evidence.state
-    if (state !== 'comprobado') {
-      const missing = current.evidence.gaps.length
-      const reason = `La tarea está en "${STATE_LABEL[state]}"${missing ? ` y faltan ${missing} comprobación(es) obligatoria(s)` : ''}.`
-      if (!window.confirm(`${reason}\n\n¿Aceptarla igual? La aceptación queda registrada con ese estado.`)) return
-    }
+    if (!confirmAcceptance(current)) return
     void act('Aceptando…', () => api.acceptTask(current.task.id))
   }
 
@@ -480,7 +489,7 @@ export function TaskControl({ chatId, workspacePath, turnActive }: { chatId: str
   }
 
   async function remove(current: TaskDetail): Promise<void> {
-    if (!window.confirm(`¿Borrar la tarea "${current.task.title}"? Deja de recibir turnos; su registro queda.`)) return
+    if (!confirmTaskDeletion(current)) return
     const done = await unwrap(api.deleteTask(current.task.id), setError)
     if (done !== undefined) await loadView({ kind: 'list' })
     void refreshActive()
@@ -559,6 +568,63 @@ export function TaskControl({ chatId, workspacePath, turnActive }: { chatId: str
         </div>,
         document.body
       )}
+    </>
+  )
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Espacio cubico, K3 (docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md, D2): la tarea activa del chat de
+// frente, en la cara de arriba. Misma tarjeta y mismas acciones que la ventana de arriba (correr comprobaciones,
+// Aceptar, activar, borrar), con las mismas confirmaciones. `live`: la cara esta de frente; mientras, se mantiene al dia.
+
+export function ActiveTaskSection({ chatId, live }: { chatId: string; live: boolean }) {
+  const api = window.universalAgent
+  const [detail, setDetail] = useState<TaskDetail | null | undefined>(undefined) // undefined = cargando
+  const [busy, setBusy] = useState<string | null>(null)
+  const [error, setError] = useState('')
+  // El cubo gira: una respuesta que llega tarde no puede pintar la tarea de otro chat.
+  const chatRef = useRef(chatId)
+  chatRef.current = chatId
+
+  const refresh = useCallback(async (): Promise<void> => {
+    const forChat = chatId
+    const value = await unwrap(api.activeTaskForChat(forChat), message => { if (chatRef.current === forChat) setError(message) })
+    if (chatRef.current === forChat) setDetail(value ?? null)
+  }, [api, chatId])
+
+  useEffect(() => { setDetail(undefined); setError(''); void refresh() }, [refresh])
+  useEffect(() => {
+    if (!live || busy) return
+    const timer = window.setInterval(() => { void refresh() }, 3000)
+    return () => window.clearInterval(timer)
+  }, [live, busy, refresh])
+
+  async function act(label: string, work: () => Promise<TaskResult<TaskDetail | null>>): Promise<void> {
+    setBusy(label)
+    setError('')
+    await unwrap(work(), setError)
+    setBusy(null)
+    await refresh()
+  }
+
+  if (detail === undefined) return <p className="task-muted">Cargando la tarea…</p>
+  return (
+    <>
+      {error && <pre className="task-error">{error}</pre>}
+      {detail === null
+        ? <p className="task-muted">Este chat no tiene una tarea activa. Se crea o se activa con el botón "Tarea" del panel.</p>
+        : (
+          <TaskCard
+            detail={detail}
+            chatId={chatId}
+            busy={busy}
+            onRunAll={() => void act('Corriendo comprobaciones…', () => api.runTaskChecks(detail.task.id))}
+            onRunOne={(criterionId, manual) => void act(manual ? 'Guardando…' : 'Corriendo…', () => api.runTaskCheck({ taskId: detail.task.id, criterionId, ...(manual ? { manual } : {}) }))}
+            onAccept={() => { if (confirmAcceptance(detail)) void act('Aceptando…', () => api.acceptTask(detail.task.id)) }}
+            onSetActive={makeActive => void act('Guardando…', () => api.setActiveTask(chatId, makeActive ? detail.task.id : null))}
+            onDelete={() => { if (confirmTaskDeletion(detail)) void act('Borrando…', () => api.deleteTask(detail.task.id)) }}
+          />
+        )}
     </>
   )
 }
