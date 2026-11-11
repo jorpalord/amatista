@@ -108,6 +108,35 @@ export function faceTransform(face: CubeFace, width: number, height: number, yaw
   return `rotateY(${LATERAL_ANGLE[face as keyof typeof LATERAL_ANGLE]}deg) translateZ(${width / 2}px)`
 }
 
+/** K4 (C5): atajos del cubo, mismo orden que el prototipo: 1 a 4 los paneles del anillo, 5 arriba, 6 abajo. */
+export const SHORTCUT_FACES: readonly CubeFace[] = ['front', 'right', 'back', 'left', 'top', 'bottom']
+
+export function faceForShortcut(key: string): CubeFace | null {
+  return /^[1-6]$/.test(key) ? SHORTCUT_FACES[Number(key) - 1] : null
+}
+
+/** K4 (C5): un atajo del cubo actua solo si nadie lo uso antes, no se esta escribiendo (campo, selector o contenido
+ *  editable), no hay un dialogo abierto y no hay modificadores (no pisa atajos de la app ni del sistema). */
+export function isCubeKeyAllowed(input: {
+  ctrlKey: boolean
+  altKey: boolean
+  metaKey: boolean
+  editing: boolean
+  modalOpen: boolean
+  defaultPrevented: boolean
+}): boolean {
+  return !input.defaultPrevented && !input.editing && !input.modalOpen && !input.ctrlKey && !input.altKey && !input.metaKey
+}
+
+/** K4: a donde lleva Escape. De la vista general, a la cara que estaba de frente; de arriba o abajo, al panel de debajo
+ *  (el del anillo sobre el que se inclino el cubo); en el anillo, a ningun lado (null: la tecla queda libre). */
+export function escapeOrientation(orientation: CubeOrientation, overview: boolean): CubeOrientation | null {
+  if (overview) return orientationForFace(frontFace(orientation), orientation)
+  const face = frontFace(orientation)
+  if (face !== 'top' && face !== 'bottom') return null
+  return orientationForFace(frontFace({ yaw: orientation.yaw, pitch: 0 }), orientation)
+}
+
 /** Que hacer para que el panel de frente y el enfocado de la app sean el mismo (K2). */
 export type FrontFocusAction = { kind: 'bring'; panelId: string } | { kind: 'focus'; panelId: string } | null
 

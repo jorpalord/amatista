@@ -2225,6 +2225,11 @@ body,
 .cube-attention > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cube-attention-action { flex: none; border: 0; border-radius: 8px; padding: 4px 10px; background: #cf6614; color: #fff; font-size: 12px; cursor: pointer; }
 .cube-attention-action:hover { background: #e07a2a; }
+/* K4: foco visible en los controles del cubo, las tapas de la vista general y la cara que recibe el foco. */
+.cube-control:focus-visible, .cube-face-action:focus-visible, .cube-attention-action:focus-visible { outline: 2px solid #deb2ff; outline-offset: 2px; }
+.cube-face-cover:focus-visible { outline: none; box-shadow: inset 0 0 0 3px #deb2ff; }
+.cube-stage .panel-slot:focus-visible, .cube-stage .cube-face:focus-visible { outline: 2px solid #deb2ff; outline-offset: -2px; }
+.cube-sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 /* K3: arriba y abajo con los datos del chat de frente. El cuerpo ocupa la franja visible y se desplaza adentro. */
 .cube-face-info { align-items: stretch; }
 .cube-info-body { flex: 1 1 auto; min-height: 0; width: 100%; overflow-y: auto; padding-right: 6px; color: #ddd; font-size: 13px; line-height: 1.45; }

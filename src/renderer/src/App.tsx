@@ -6309,9 +6309,10 @@ export default function App() {
             ref={cube.stageRef}
             className={cube.stageClassName}
             style={cubeEnabled ? cube.stageStyle : panelsGridStyle}
+            {...cube.stageAria}
             {...cube.stageHandlers}
           >
-            <div className="cube-rotor" style={cube.rotorStyle}>
+            <div ref={cube.rotorRef} className="cube-rotor" style={cube.rotorStyle}>
             {openPanels.map((entry, index) => (
               <div key={entry.panelId} className="panel-slot" {...cube.slotProps(index)}>
               <ChatPanel

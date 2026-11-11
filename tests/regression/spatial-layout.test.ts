@@ -6,9 +6,12 @@ import assert from 'node:assert/strict'
 import {
   cubeTransform,
   dragOrientation,
+  escapeOrientation,
+  faceForShortcut,
   faceTransform,
   frontFace,
   INITIAL_ORIENTATION,
+  isCubeKeyAllowed,
   isDrag,
   isFaceInteractive,
   layoutFaces,
@@ -142,4 +145,33 @@ test('K2: el panel de frente y el enfocado son el mismo, sin rebote entre los do
   assert.equal(reconcileFrontAndFocus({ panelIds, focusedPanelId: 'p2', frontPanelId: null, overview: false, focusMoved: false }), null)
   // Un foco fuera del anillo no se puede traer: gana la cara de frente.
   assert.deepEqual(reconcileFrontAndFocus({ panelIds, focusedPanelId: 'p9', frontPanelId: 'p1', overview: false, focusMoved: true }), { kind: 'focus', panelId: 'p1' })
+})
+
+test('K4: atajos 1 a 6 (paneles del anillo, arriba, abajo); cualquier otra tecla no es un atajo', () => {
+  assert.deepEqual(['1', '2', '3', '4', '5', '6'].map(faceForShortcut), ['front', 'right', 'back', 'left', 'top', 'bottom'])
+  for (const key of ['0', '7', '12', 'a', '', ' ', 'Escape', 'ArrowLeft']) assert.equal(faceForShortcut(key), null, key)
+})
+
+test('K4 (C5): un atajo no actua al escribir, con un dialogo abierto, con modificadores ni si alguien ya lo uso', () => {
+  const base = { ctrlKey: false, altKey: false, metaKey: false, editing: false, modalOpen: false, defaultPrevented: false }
+  assert.equal(isCubeKeyAllowed(base), true)
+  for (const flag of ['ctrlKey', 'altKey', 'metaKey', 'editing', 'modalOpen', 'defaultPrevented'] as const) {
+    assert.equal(isCubeKeyAllowed({ ...base, [flag]: true }), false, flag)
+  }
+})
+
+test('K4: Escape sale de la vista general y de arriba o abajo (al panel de debajo); en el anillo no hace nada', () => {
+  // Vista general a mitad de un giro: vuelve a la cara que estaba de frente, alineada.
+  assert.deepEqual(escapeOrientation({ yaw: -100, pitch: 10 }, true), orientationForFace('right', { yaw: -100, pitch: 10 }))
+  // Arriba, inclinado sobre el panel de atras (giro 180): vuelve a ese panel, plano.
+  const fromTop = escapeOrientation(orientationForFace('top', { yaw: -180, pitch: 0 }), false)
+  assert.ok(fromTop)
+  assert.equal(frontFace(fromTop), 'back')
+  assert.equal(fromTop.pitch, 0)
+  const fromBottom = escapeOrientation(orientationForFace('bottom', { yaw: -90, pitch: 0 }), false)
+  assert.ok(fromBottom)
+  assert.equal(frontFace(fromBottom), frontFace({ yaw: -90, pitch: 0 }))
+  assert.equal(fromBottom.pitch, 0)
+  // En el anillo, la tecla queda libre (null).
+  for (const face of ['front', 'right', 'back', 'left'] as const) assert.equal(escapeOrientation(orientationForFace(face), false), null, face)
 })

@@ -10,9 +10,12 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, 
 import {
   cubeTransform,
   dragOrientation,
+  escapeOrientation,
+  faceForShortcut,
   faceTransform,
   frontFace,
   INITIAL_ORIENTATION,
+  isCubeKeyAllowed,
   isDrag,
   isFaceInteractive,
   LATERAL_FACES,
@@ -20,6 +23,7 @@ import {
   orientationForFace,
   reconcileFrontAndFocus,
   rotateRing,
+  SHORTCUT_FACES,
   type CubeFace,
   type CubeOrientation
 } from '../../shared/spatial-layout'
@@ -32,12 +36,16 @@ export interface CubePanel {
 
 export interface CubeView {
   stageRef: RefObject<HTMLDivElement | null>
+  /** K4: el rotor, para mover el cubo directo en el DOM mientras se arrastra (sin volver a dibujar React). */
+  rotorRef: RefObject<HTMLDivElement | null>
+  /** K4: nombre accesible del escenario (en la grilla, nada). */
+  stageAria: { role?: 'region'; 'aria-label'?: string }
   stageClassName: string
   stageStyle: CSSProperties | undefined
   stageHandlers: Partial<Record<'onPointerDown' | 'onPointerMove' | 'onPointerUp' | 'onPointerCancel', (event: ReactPointerEvent<HTMLDivElement>) => void>>
   rotorStyle: CSSProperties | undefined
   /** Props de la ranura de un panel (posicion en su cara, y `inert` si no esta de frente). */
-  slotProps(index: number): { style?: CSSProperties; inert?: boolean; 'data-face'?: CubeFace }
+  slotProps(index: number): { style?: CSSProperties; inert?: boolean; 'data-face'?: CubeFace; tabIndex?: number; role?: 'group'; 'aria-label'?: string }
   /** El panel esta plano y de frente (escala 1:1): su vista nativa del navegador se puede mostrar. */
   isPanelFlat(index: number): boolean
   /** K2 (D3): el panel esta en la cara de frente, alineada y fuera de la vista general (aunque todavia este girando
@@ -52,6 +60,9 @@ export interface CubeView {
 const ANIMATION_MS = 450
 const FACE_MARGIN_X = 88
 const FACE_MARGIN_Y = 64
+/** K4 (C5): con cualquiera de estos abiertos, los atajos del cubo no actuan. */
+const MODAL_SELECTOR = '.approval-overlay, .task-overlay, .settings-panel, .image-viewer, .context-menu, [aria-modal="true"]'
+const SHORTCUTS_HINT_ID = 'cube-shortcuts-hint'
 
 function useStageSize(ref: RefObject<HTMLDivElement | null>, enabled: boolean): { width: number; height: number } {
   const [size, setSize] = useState({ width: 0, height: 0 })
@@ -67,8 +78,17 @@ function useStageSize(ref: RefObject<HTMLDivElement | null>, enabled: boolean): 
   return size
 }
 
-function prefersReducedMotion(): boolean {
-  return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
+/** Movimiento reducido del sistema, y sus cambios mientras la app esta abierta (K4). */
+function useReducedMotion(): boolean {
+  const query = useMemo(() => (typeof window !== 'undefined' ? window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? null : null), [])
+  const [reduced, setReduced] = useState(() => query?.matches === true)
+  useEffect(() => {
+    if (!query) return
+    const onChange = (): void => setReduced(query.matches)
+    query.addEventListener('change', onChange)
+    return () => query.removeEventListener('change', onChange)
+  }, [query])
+  return reduced
 }
 
 export interface CubeViewOptions {
@@ -91,9 +111,13 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
   const [overview, setOverview] = useState(false)
   const [animating, setAnimating] = useState(false)
   const [dragging, setDragging] = useState(false)
-  const drag = useRef<{ x: number; y: number; start: CubeOrientation; moved: boolean; pointerId: number } | null>(null)
+  // K4 (C6): el arrastre no pasa por React. Cada movimiento guarda la orientacion (`latest`) y, una vez por cuadro, se
+  // aplica directo al DOM; React se entera una sola vez, al soltar. Antes cada movimiento volvia a dibujar la app entera
+  // (con sus paneles): con la CPU frenada x4 el arrastre caia a 13 cuadros por segundo.
+  const drag = useRef<{ x: number; y: number; start: CubeOrientation; moved: boolean; pointerId: number; latest: CubeOrientation; frame: number | null } | null>(null)
+  const rotorRef = useRef<HTMLDivElement | null>(null)
   const suppressClick = useRef(false)
-  const reducedMotion = prefersReducedMotion()
+  const reducedMotion = useReducedMotion()
 
   const width = Math.max(360, stage.width - FACE_MARGIN_X * 2)
   const height = Math.max(320, stage.height - FACE_MARGIN_Y * 2)
@@ -120,6 +144,8 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
   optionsRef.current = options
   const orientationRef = useRef(orientation)
   orientationRef.current = orientation
+  const overviewRef = useRef(overview)
+  overviewRef.current = overview
   const frontContent = faces[front]
   const frontPanelId = frontContent.kind === 'panel' ? frontContent.panelId : null
   const focusedPanelId = options.focusedPanelId
@@ -149,15 +175,37 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
   const derivedFor = lateralUnder.kind === 'panel' ? panels[lateralUnder.slot]?.title ?? '' : ''
   const derivedChatId = lateralUnder.kind === 'panel' ? panels[lateralUnder.slot]?.chatId ?? null : null
 
-  // Escape sale de la vista general (devuelve la cara que estaba de frente).
+  // K4 (C5): teclado. 1 a 4, los paneles; 5 arriba; 6 abajo (mismo orden que las tapas de la vista general). Escape
+  // sale de la vista general o de arriba/abajo. Nunca mientras se escribe, con un dialogo abierto o con modificadores.
   useEffect(() => {
-    if (!enabled || !overview) return
+    if (!enabled) return
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') move(orientationForFace(frontFace(orientation), orientation), false)
+      const target = event.target instanceof HTMLElement ? event.target : null
+      const editing = Boolean(target && (target.isContentEditable || target.closest('input, textarea, select')))
+      const modalOpen = Boolean(document.querySelector(MODAL_SELECTOR))
+      if (!isCubeKeyAllowed({ ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey, editing, modalOpen, defaultPrevented: event.defaultPrevented })) return
+      const current = orientationRef.current
+      if (event.key === 'Escape') {
+        const next = escapeOrientation(current, overviewRef.current)
+        if (next) { event.preventDefault(); move(next, false) }
+        return
+      }
+      const face = faceForShortcut(event.key)
+      if (face && !event.repeat) { event.preventDefault(); move(orientationForFace(face, current), false) }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [enabled, overview, orientation, move])
+  }, [enabled, move])
+
+  // K4: si el elemento con foco quedo en una cara que ya no esta de frente (inert) o desaparecio (las tapas de la vista
+  // general, el aviso de una aprobacion), el foco pasa a la cara de frente: el teclado nunca queda en algo que no se ve.
+  useEffect(() => {
+    if (!enabled) return
+    const active = document.activeElement
+    const lost = !active || active === document.body || Boolean(active.closest('[inert]'))
+    if (!lost) return
+    stageRef.current?.querySelector<HTMLElement>(`[data-face="${front}"]:not(.cube-face-cover):not([inert])`)?.focus({ preventScroll: true })
+  }, [enabled, orientation, overview, front])
 
   const selectFace = (face: CubeFace): void => {
     if (suppressClick.current) { suppressClick.current = false; return }
@@ -166,7 +214,7 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
 
   if (!enabled) {
     return {
-      stageRef, stageClassName: 'panels-grid', stageStyle: undefined, stageHandlers: {}, rotorStyle: undefined,
+      stageRef, rotorRef, stageAria: {}, stageClassName: 'panels-grid', stageStyle: undefined, stageHandlers: {}, rotorStyle: undefined,
       slotProps: () => ({}), isPanelFlat: () => true, isPanelInteractive: () => true, bringPanelToFront: () => {},
       extraFaces: null, controls: null
     }
@@ -195,12 +243,32 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
     return { ...box, paddingTop: band, paddingBottom: band }
   }
 
+  // Mientras se arrastra: el rotor y el techo y el piso (compensan el giro, ver faceTransform) se mueven en el DOM.
+  const paintDrag = (next: CubeOrientation): void => {
+    const rotor = rotorRef.current
+    if (!rotor) return
+    rotor.style.transform = cubeTransform(next, width, height, true)
+    rotor.querySelectorAll<HTMLElement>('[data-face="top"], [data-face="bottom"]').forEach(element => {
+      const face = element.dataset.face as CubeFace
+      element.style.transform = `${faceTransform(face, width, height, next.yaw)}${element.classList.contains('cube-face-cover') ? ' translateZ(1px)' : ''}`
+    })
+  }
+  const endDrag = (commit: boolean): boolean => {
+    const current = drag.current
+    drag.current = null
+    if (!current?.moved) return false
+    if (current.frame !== null) window.cancelAnimationFrame(current.frame)
+    if (commit) setOrientation(current.latest)
+    setDragging(false)
+    return true
+  }
+
   // Arrastrar gira solo en la vista general: de frente, el panel se usa normalmente (escribir, seleccionar texto).
   const stageHandlers: CubeView['stageHandlers'] = overview
     ? {
         onPointerDown: event => {
           if (event.button !== 0) return
-          drag.current = { x: event.clientX, y: event.clientY, start: orientation, moved: false, pointerId: event.pointerId }
+          drag.current = { x: event.clientX, y: event.clientY, start: orientation, moved: false, pointerId: event.pointerId, latest: orientation, frame: null }
         },
         onPointerMove: event => {
           const current = drag.current
@@ -210,21 +278,22 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
           if (!current.moved && !isDrag(dx, dy)) return
           if (!current.moved) {
             current.moved = true
-            setDragging(true)
+            setDragging(true) // un solo render: sin transicion mientras dura el arrastre
             event.currentTarget.setPointerCapture(current.pointerId)
           }
-          setOrientation(dragOrientation(current.start, dx, dy))
+          current.latest = dragOrientation(current.start, dx, dy)
+          if (current.frame === null) {
+            current.frame = window.requestAnimationFrame(() => { current.frame = null; paintDrag(current.latest) })
+          }
         },
         onPointerUp: event => {
-          const current = drag.current
-          drag.current = null
-          if (!current?.moved) return
+          const pointerId = drag.current?.pointerId
+          if (!endDrag(true)) return
           suppressClick.current = true // el click que sigue a un arrastre no elige cara
           window.setTimeout(() => { suppressClick.current = false }, 0)
-          setDragging(false)
-          if (event.currentTarget.hasPointerCapture(current.pointerId)) event.currentTarget.releasePointerCapture(current.pointerId)
+          if (pointerId !== undefined && event.currentTarget.hasPointerCapture(pointerId)) event.currentTarget.releasePointerCapture(pointerId)
         },
-        onPointerCancel: () => { drag.current = null; setDragging(false) }
+        onPointerCancel: () => { endDrag(true) }
       }
     : {}
 
@@ -245,7 +314,7 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
         const content = faces[face]
         if (content.kind !== 'empty') return null
         return (
-          <div key={`empty-${face}`} className="cube-face cube-face-empty" data-face={face} style={faceBox(face)} inert={!isFaceInteractive(face, orientation, overview)}>
+          <div key={`empty-${face}`} className="cube-face cube-face-empty" data-face={face} style={faceBox(face)} inert={!isFaceInteractive(face, orientation, overview)} tabIndex={-1} role="group" aria-label={`Cara ${content.slot + 1}, sin panel`}>
             <div className="cube-face-title">Cara {content.slot + 1} · sin panel</div>
             {panels.length < LATERAL_FACES.length && (
               <button className="cube-face-action" onClick={() => optionsRef.current.onAddPanel()}>+ Abrir chat</button>
@@ -257,7 +326,7 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
       {(['top', 'bottom'] as const).map(face => {
         const live = isFaceInteractive(face, orientation, overview)
         return (
-          <div key={face} className="cube-face cube-face-info" data-face={face} style={faceBox(face)} inert={!live}>
+          <div key={face} className="cube-face cube-face-info" data-face={face} style={faceBox(face)} inert={!live} tabIndex={-1} role="group" aria-label={face === 'top' ? 'Arriba: tareas y evidencia' : 'Abajo: memoria y sistema'}>
             {options.renderInfoFace(face, { chatId: derivedChatId, title: derivedFor, live })}
           </div>
         )
@@ -268,6 +337,7 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
           className="cube-face-cover"
           data-face={face}
           aria-label={`Traer al frente: ${frontTitle(faces[face])}`}
+          aria-keyshortcuts={String(SHORTCUT_FACES.indexOf(face) + 1)}
           style={{ ...faceBox(face), transform: `${faceTransform(face, width, height, orientation.yaw)} translateZ(1px)` }}
           onClick={() => selectFace(face)}
         />
@@ -286,21 +356,26 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
         <button className="cube-attention-action" onClick={() => bringPanelToFront(panels[waiting[0]].panelId)}>Traer al frente</button>
       </div>
     )}
-    <div className="cube-controls" onPointerDown={event => event.stopPropagation()}>
-      <button className="cube-control" title="Panel anterior" onClick={() => move(rotateRing(orientation, -1), false)}>◀</button>
-      <button className="cube-control" title="Arriba: tareas y evidencia" onClick={() => move(orientationForFace('top', orientation), false)}>▲</button>
+    <div className="cube-controls" role="toolbar" aria-label="Navegación del cubo" aria-describedby={SHORTCUTS_HINT_ID} onPointerDown={event => event.stopPropagation()}>
+      <button className="cube-control" title="Panel anterior" aria-label="Panel anterior" onClick={() => move(rotateRing(orientation, -1), false)}>◀</button>
+      <button className="cube-control" title="Arriba: tareas y evidencia" aria-label="Arriba: tareas y evidencia" aria-keyshortcuts="5" onClick={() => move(orientationForFace('top', orientation), false)}>▲</button>
       <span className="cube-front-label" aria-live="polite">{overview ? 'Vista general: arrastra para girar, toca una cara para traerla' : frontTitle()}</span>
-      <button className="cube-control" title="Abajo: memoria y sistema" onClick={() => move(orientationForFace('bottom', orientation), false)}>▼</button>
-      <button className="cube-control" title="Panel siguiente" onClick={() => move(rotateRing(orientation, 1), false)}>▶</button>
-      <button className="cube-control cube-control-wide" onClick={() => move(overview ? orientationForFace(front, orientation) : orientation, !overview)}>
+      <button className="cube-control" title="Abajo: memoria y sistema" aria-label="Abajo: memoria y sistema" aria-keyshortcuts="6" onClick={() => move(orientationForFace('bottom', orientation), false)}>▼</button>
+      <button className="cube-control" title="Panel siguiente" aria-label="Panel siguiente" onClick={() => move(rotateRing(orientation, 1), false)}>▶</button>
+      <button className="cube-control cube-control-wide" aria-keyshortcuts={overview ? 'Escape' : undefined} onClick={() => move(overview ? orientationForFace(front, orientation) : orientation, !overview)}>
         {overview ? 'Volver (Esc)' : 'Vista general'}
       </button>
+      <span id={SHORTCUTS_HINT_ID} className="cube-sr-only">
+        Atajos, fuera de los campos de texto: 1 a 4 traen cada panel, 5 arriba, 6 abajo. Escape sale de la vista general y de arriba o abajo.
+      </span>
     </div>
     </>
   )
 
   return {
     stageRef,
+    rotorRef,
+    stageAria: { role: 'region', 'aria-label': 'Espacio cúbico de paneles' },
     stageClassName: overview ? 'panels-grid cube-stage cube-overview' : 'panels-grid cube-stage',
     stageStyle: undefined,
     stageHandlers,
@@ -308,7 +383,14 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
     slotProps: index => {
       const face = LATERAL_FACES[index]
       if (!face) return { style: { display: 'none' }, inert: true }
-      return { style: faceBox(face), inert: !isFaceInteractive(face, orientation, overview), 'data-face': face }
+      return {
+        style: faceBox(face),
+        inert: !isFaceInteractive(face, orientation, overview),
+        'data-face': face,
+        tabIndex: -1, // K4: recibe el foco cuando el que lo tenia quedo en una cara que no se ve
+        role: 'group',
+        'aria-label': `Panel ${index + 1} · ${panels[index]?.title ?? ''}`
+      }
     },
     isPanelFlat: index => !animating && !dragging && isPanelInteractive(index),
     isPanelInteractive,
