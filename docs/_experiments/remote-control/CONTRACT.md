@@ -2,8 +2,8 @@
 
 > Rama `experiment/remote-control`, creada desde `master` (`4996703`, v0.15.2).
 > - **Diseño:** §0–§7.
-> - **Parte 1 implementada y verificada (2026-09-25):** el puente de red del lado de Amatista, ver §8. Sin commit.
-> - **Parte 2 implementada y verificada en emulador (2026-09-25):** la app nativa de Android (`android/remote-viewer/`), ver §9. Sin commit. **Falta la prueba con un teléfono físico** (§9.6).
+> - **Parte 1 implementada y verificada (2026-09-25):** el puente de red del lado de Amatista, ver §8. Commit `4f84f91` (incluido en v0.16.0).
+> - **Parte 2 implementada y verificada en emulador (2026-09-25):** la app nativa de Android (`android/remote-viewer/`), ver §9. Commits `5a1430c` y `634a52e` (incluidos en v0.16.0). **Falta la prueba con un teléfono físico** (§9.6).
 > Base: `docs/_arch/verify_android_access_design.md` (ruta B, §2B y §4). Alcance de F0: **solo lectura**. Ver mensajes, ver el estado de los turnos y recibir avisos. **Nunca** mandar, cancelar, aprobar ni cambiar nada; eso es de una fase posterior.
 > Toda afirmación sobre el código cita archivo y línea de `master`. Toda afirmación externa cita la documentación oficial.
 
@@ -363,7 +363,7 @@ La verificación debería incluir, además de tests: las invariantes de §3.4 (s
   - pinning en tiempo de ejecución dentro de un WebView de Capacitor (el mecanismo está documentado, pero no se probó);
   - si tu proveedor de internet te da IP pública (condición para WireGuard directo).
 
-## 8. Parte 1 — el puente de red en el proceso principal (implementado, sin commit)
+## 8. Parte 1 — el puente de red en el proceso principal (implementado, commit `4f84f91`)
 
 ### 8.1 Qué se construyó
 
@@ -462,7 +462,7 @@ La verificación debería incluir, además de tests: las invariantes de §3.4 (s
 
 > Estado de estos puntos tras la Parte 2: ver §9.6.
 
-## 9. Parte 2 — la app nativa de Android (implementada, sin commit)
+## 9. Parte 2 — la app nativa de Android (implementada, commits `5a1430c` y `634a52e`)
 
 ### 9.1 Decisión: nativa (Kotlin + Jetpack Compose), sin WebView
 

@@ -480,8 +480,8 @@ if (panelId && isPrincipalPanel) {
       'disparar nada. Una sub-tarea que falla o no responde NUNCA aborta a las demas -- el resultado agregado ' +
       'marca cual fallo y por que, las que funcionaron se devuelven igual.' +
       ' NOTA de este servidor MCP: solo disponible si este chat es el "principal" de su grupo de paneles, mismo ' +
-      'criterio que send_to_window. Cancelar este turno desde Amatista NO cancela sub-tareas ya despachadas a ' +
-      'otros paneles (limitacion real de este puente, ver PENDING.md).',
+      'criterio que send_to_window. Cancelar este turno desde Amatista tambien cancela las sub-tareas que esten ' +
+      'corriendo en otros paneles, y las que todavia no arrancaron quedan marcadas como canceladas sin ejecutarse.',
     {
       subtasks: z
         .array(z.string())

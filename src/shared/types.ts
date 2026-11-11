@@ -238,10 +238,70 @@ export interface RuntimeContextEnvelope {
   attachments?: ChatAttachment[]
 }
 
+/** E1.3 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.2): ciclo operativo de una ejecucion (un turno).
+ *  Describe si termino de correr, NO si cumplio un objetivo (eso es la evidencia de la etapa 2). Hoy main usa
+ *  'ejecutando', 'terminado', 'cancelado' y 'fallido'; 'interrumpido' lo asigna la recuperacion al arrancar (E1.6);
+ *  'en_cola' y 'esperando_aprobacion' quedan para el despacho con dependencias (etapa 3). */
+export type RunLifecycle =
+  | 'en_cola' | 'ejecutando' | 'esperando_aprobacion'
+  | 'terminado' | 'fallido' | 'cancelado' | 'interrumpido'
+
+/** E1.3: identidad del motor de una ejecucion, tomada de la SESION al empezar el turno (no del panel al guardar). */
+export interface EngineIdentity {
+  providerId: string
+  providerType: ProviderType
+  modelId: string
+  modelString: string
+  runtime: string
+  sandbox: SandboxMode
+  effort?: string
+  planMode: { active: boolean; enforced: boolean }
+}
+
+/** E1.5 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.3): lo que recibe un panel al empezar a mostrar
+ *  un chat. Reemplaza a la lista de eventos acumulados que antes se reproducian: el texto sale de la base (lo guarda
+ *  main) y el estado vivo, de esta foto. `seq` = ultimo evento ya reflejado; la interfaz ignora los de numero <= seq. */
+export interface ChatAttachSnapshot {
+  activeRuntime: string | null
+  toolTrustSession: boolean
+  seq: number
+  messages: StoredChatMessage[]
+  /** Turno en curso: `outputMessageId` = mensaje del asistente que ya tiene texto guardado (null si todavia no hay);
+   *  `activeTool` = herramienta corriendo ahora ("Ejecutando: ..."), null si ninguna (la interfaz pausa su vigilancia). */
+  turn: {
+    runId: string | null
+    startedAt: number | null
+    steps: string[]
+    outputMessageId: string | null
+    activeTool: string | null
+  } | null
+  pendingApprovals: ToolApprovalRequest[]
+  pendingServerRequest: { requestId: string | number; method: string; params: Record<string, unknown> } | null
+  planMode: { active: boolean; enforced: boolean }
+}
+
+/** E1.3: una ejecucion guardada (tabla task_runs). */
+export interface StoredRun {
+  id: string
+  chatId: string
+  engine: EngineIdentity
+  lifecycle: RunLifecycle
+  startedAt: string
+  endedAt?: string
+}
+
+/** E5.0 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.4): tipo de una aprobacion pendiente, guardado en
+ *  main junto a la aprobacion. 'session' = aprobacion blanda de una tool (admite "confiar en la sesion");
+ *  'recipe-run' = aprobacion unica de una corrida de receta; 'hard' = guardia monotona (Familia A/B, navegador,
+ *  crear recetas). Solo 'session' puede activar la confianza de sesion, y lo hace cumplir main. */
+export type ToolApprovalKind = 'session' | 'recipe-run' | 'hard'
+
 export interface ToolApprovalRequest {
   id: string
   title: string
   detail: string
+  /** E5.0: tipo de la aprobacion (ver ToolApprovalKind). Informativo para la UI; la regla la aplica main. */
+  kind?: ToolApprovalKind
   /**
    * Tools de sistema Windows (docs/_arch/verify_windows_control_design.md):
    * `false` SOLO para las 3 guardias monotonas (close_app/lock_screen/
@@ -293,6 +353,10 @@ export interface ProviderProfile {
   authMode: AuthMode
   endpoint?: string
   apiKey?: string
+  /** E1.8 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.8): hay una API key guardada que no se pudo
+   *  descifrar (la clave de cifrado de este perfil cambio). Main la conserva sin tocar; la interfaz avisa que hay que
+   *  volver a cargarla. Lo calcula main al cargar: nunca se guarda en disco. */
+  apiKeyUnreadable?: boolean
   enabled: boolean
   models: ModelProfile[]
   /** Fix de seguridad/UX: false = este proveedor NO puede usar
@@ -389,6 +453,8 @@ export interface AppSettings {
   integrations?: {
     tavily?: {
       apiKey?: string
+      /** E1.8: igual que ProviderProfile.apiKeyUnreadable. */
+      apiKeyUnreadable?: boolean
     }
   }
   /** Presets simples (docs/_arch/verify_simple_presets_design.md): sin
@@ -461,6 +527,9 @@ export interface RemoteAccessStatus {
   pin?: string
   /** false = la clave vive solo en memoria (sin cifrado del sistema disponible): hay que volver a emparejar al reiniciar. */
   identityPersistent?: boolean
+  /** E1.8: la clave guardada del certificado no se pudo descifrar y se genero una nueva al encender: los telefonos
+   *  emparejados ya no la reconocen y tienen que volver a emparejarse. */
+  identityReplaced?: boolean
   devices: Array<{ deviceId: string; name: string; createdAt: string; lastSeenAt: string; connected: boolean }>
   connectedCount: number
   pairing: { active: boolean; expiresAt?: number }

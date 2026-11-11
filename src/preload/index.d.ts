@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  ChatAttachSnapshot,
   ChatAttachment,
   ChatDatabaseSnapshot,
   CliStatus,
@@ -42,15 +43,11 @@ interface PanelApi {
   detachFromChat(): Promise<{ success: boolean }>
 
   /** F0: el panel empieza a mostrar `chatId` -- SIEMPRE antes de cualquier
-   *  connectAgent()/sendMessage() real para ese chatId. `events` son los
-   *  eventos de sesion bufferizados mientras nadie mostraba este chat
-   *  (agent:event con forma real, listos para pasar por el mismo
-   *  handleAgentEvent() que procesa eventos en vivo). */
-  attachToChat(chatId: string): Promise<{
-    activeRuntime: string | null
-    toolTrustSession: boolean
-    events: Array<{ channel: string; payload: Record<string, unknown> }>
-  }>
+   *  connectAgent()/sendMessage() real para ese chatId. E1.5: devuelve una
+   *  foto -- los mensajes del chat leidos de la base (main guarda la salida
+   *  de los turnos) y el estado vivo (turno en curso, aprobaciones, plan),
+   *  con `seq` = ultimo evento ya reflejado en ella. */
+  attachToChat(chatId: string): Promise<ChatAttachSnapshot>
 
   connectAgent(payload: {
     providerId: string
@@ -96,7 +93,7 @@ interface PanelApi {
   onIncomingMessage(callback: (message: unknown) => void): () => void
 
   onToolApprovalRequest(callback: (request: ToolApprovalRequest) => void): () => void
-  respondToolApproval(id: string, approved: boolean, trust?: boolean): Promise<{ success: boolean }>
+  respondToolApproval(id: string, approved: boolean, trust?: boolean): Promise<{ success: boolean; trustIgnored?: boolean }>
   onToolTrustChanged(callback: (state: { active: boolean }) => void): () => void
   disableToolTrust(): Promise<{ success: boolean }>
 
@@ -267,7 +264,7 @@ interface UniversalAgentApi {
 
   /** Fase Paneles-3: evento dirigido al SHELL (App()), no a un panel
    *  puntual -- ver el mismo comentario en preload/index.ts. */
-  onPanelOpenAndConnectRequest(callback: (payload: { requestId: string; chatId: string }) => void): () => void
+  onPanelOpenAndConnectRequest(callback: (payload: { requestId: string; chatId: string; connect?: boolean }) => void): () => void
   respondPanelOpenAndConnect(result: { requestId: string; success: boolean; panelId?: string; error?: string }): Promise<{ success: boolean }>
 
   /** F0 del rediseño de sesiones en segundo plano: desconexion REAL a nivel

@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
 import type {
   AppSettings,
+  ChatAttachSnapshot,
   ChatAttachment,
   ChatDatabaseSnapshot,
   ConversationMessage,
@@ -58,12 +59,9 @@ function forPanel(panelId: string) {
     /** F0: el panel empieza a mostrar `chatId` -- devuelve lo que necesita
      *  para ponerse al dia con lo que haya pasado en segundo plano (ver
      *  attachPanelToChat(), runtime-state.ts). Llamar SIEMPRE antes de
-     *  cualquier agent:send/agent:connect real para ese chatId. */
-    attachToChat: (chatId: string): Promise<{
-      activeRuntime: string | null
-      toolTrustSession: boolean
-      events: Array<{ channel: string; payload: Record<string, unknown> }>
-    }> =>
+     *  cualquier agent:send/agent:connect real para ese chatId. E1.5: es una
+     *  foto (mensajes de la base + estado vivo), ya no una lista de eventos. */
+    attachToChat: (chatId: string): Promise<ChatAttachSnapshot> =>
       ipcRenderer.invoke('agent:attach', { panelId, chatId }),
 
     connectAgent: (payload: {
@@ -111,7 +109,7 @@ function forPanel(panelId: string) {
     onToolApprovalRequest: (callback: (request: ToolApprovalRequest) => void) =>
       filteredListener('agent:toolApproval', callback),
 
-    respondToolApproval: (id: string, approved: boolean, trust?: boolean): Promise<{ success: boolean }> =>
+    respondToolApproval: (id: string, approved: boolean, trust?: boolean): Promise<{ success: boolean; trustIgnored?: boolean }> =>
       ipcRenderer.invoke('agent:toolApproval:respond', { panelId, id, approved, trust }),
 
     onToolTrustChanged: (callback: (state: { active: boolean }) => void) =>
@@ -337,8 +335,8 @@ const api = {
    *  (confirmado en la investigacion, ver docs/_arch/verify_panels_scope.md
    *  Paneles-3 Tarea 2). Mismo patron de listener que onFullscreenChanged
    *  de arriba -- un solo listener real, App() esta siempre montado. */
-  onPanelOpenAndConnectRequest: (callback: (payload: { requestId: string; chatId: string }) => void) => {
-    const listener = (_event: IpcRendererEvent, data: { requestId: string; chatId: string }) => callback(data)
+  onPanelOpenAndConnectRequest: (callback: (payload: { requestId: string; chatId: string; connect?: boolean }) => void) => {
+    const listener = (_event: IpcRendererEvent, data: { requestId: string; chatId: string; connect?: boolean }) => callback(data)
     ipcRenderer.on('panel:openAndConnectRequest', listener)
     return () => ipcRenderer.removeListener('panel:openAndConnectRequest', listener)
   },

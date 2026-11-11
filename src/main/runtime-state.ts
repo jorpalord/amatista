@@ -35,19 +35,36 @@ import { TerminalManager } from './terminal-manager'
 import { ToolRegistry } from './tool-registry'
 import { getAppDataSubdir } from './app-paths'
 import { normalizeHistory } from './context-envelope'
-import { getChatSummaryState, getChatTitle, getPersonaText, getTodos } from './chat-store'
+import { getChatSummaryState, getChatTitle, getPersonaText, getTodos, loadChatMessages } from './chat-store'
+import { asRecord, asString, codexTurnKey, eventSystemNotices, extractAssistantText, formatToolDoneStep, formatToolRunningStatus, itemIsUserMessage, summarizeCodexItem } from '../shared/agent-event-text'
+import { persistSystemNotice, type AssistantOutputWriter } from './turn-output'
+import { recordApprovalRequested, recordApprovalResolved } from './run-store'
 import { listSkillsCatalog } from './skill-manager'
 import { getCachedAgentsMd } from './agents-md'
 import { fanOutToRemote } from './remote-observers'
 import type {
   AppSettings,
+  ChatAttachSnapshot,
   ChatAttachment,
   ConversationMessage,
   ModelProfile,
   ProviderProfile,
   RuntimeContextEnvelope,
-  SandboxMode
+  SandboxMode,
+  ToolApprovalKind
 } from '../shared/types'
+
+/** E5.0: una aprobacion pendiente con su tipo. `allowTrust` sale del tipo (solo 'session') y se guarda aparte para
+ *  que el handler de respuesta lo compruebe sin volver a derivarlo. */
+export interface PendingToolApproval {
+  resolve: (approved: boolean) => void
+  kind: ToolApprovalKind
+  allowTrust: boolean
+  title: string
+  /** E1.5: la foto que recibe un panel al reconectar muestra la aprobacion pendiente completa. */
+  detail: string
+  requestedAt: string
+}
 
 /** Fase Paneles-1: reemplaza el registro de multiples ventanas de Fase 22a
  *  (`windowRegistry`) -- bajo el alcance simplificado (paneles DENTRO de
@@ -247,7 +264,9 @@ export interface SessionRuntimeState {
    * setBrowserControlActive() (mas abajo), nunca directo.
    */
   browserControlActive: boolean
-  pendingToolApprovals: Map<string, (approved: boolean) => void>
+  /** E5.0: cada aprobacion pendiente guarda su tipo y si admite "confiar en la sesion" -- antes solo el resolver,
+   *  y la regla de no activar la confianza en una aprobacion dura la aplicaba unicamente el renderer. */
+  pendingToolApprovals: Map<string, PendingToolApproval>
   /**
    * "Modo plan" (docs/_arch/verify_plan_mode_design.md, Tarea 2): copia
    * MUTABLE y viva del sandbox real de esta conexion -- a diferencia de
@@ -306,6 +325,32 @@ export interface SessionRuntimeState {
    * falta ademas el "desde cuando" para mostrar tiempo transcurrido).
    */
   turnStartedAt: number | null
+  /** E1.3 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.2): id de la ejecucion en curso (run-store.ts),
+   *  mismo ciclo de vida que turnInFlight. Lo usara la cancelacion por id de ejecucion (etapa 5). */
+  currentRunId: string | null
+  /** E1.5 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.3): numero del ultimo evento de sesion de este
+   *  chat. Cada evento lo lleva como `eventSeq`; la foto al reconectar dice hasta cual ya esta reflejado, y la
+   *  interfaz ignora lo que llegue con un numero igual o menor (no aplica dos veces lo mismo). El contador es UNICO
+   *  para todo el proceso (lastEventSeq): si una sesion se descarta y se vuelve a crear, sus numeros siguen subiendo
+   *  y la interfaz nunca confunde un evento nuevo con uno ya visto. */
+  eventSeq: number
+  /** E1.5: pasos de herramientas del turno en curso, con el mismo formato que la interfaz (shared/agent-event-text).
+   *  Main los guarda con el mensaje del asistente y los incluye en la foto al reconectar. */
+  currentTurnSteps: string[]
+  /** E1.5: herramienta corriendo ahora en el turno ("Ejecutando: ..."), null si ninguna. */
+  currentToolRunning: string | null
+  /** E1.6: se resuelve cuando el turno en curso termina del todo (el `finally` de runTurnForWindow). Permite
+   *  cancelar y ESPERAR (cancelTurnAndWait): cerrar la app, editar o regenerar. null sin turno. */
+  turnSettled: Promise<void> | null
+  /** E1.6 (contrato E1 §3.2, regla 6): la ejecucion en curso quedo descartada (se edito o regenero el chat
+   *  mientras seguia): sus avisos de sistema ya no se guardan. */
+  currentRunDiscarded: boolean
+  /** E1.5: escritor de la salida del turno en curso (E1.4); al reconectar un panel se fuerza su guardado para que
+   *  la base tenga todo lo recibido hasta ese instante. */
+  currentOutput: AssistantOutputWriter | null
+  /** E1.5: pedidos de Codex (`serverRequest`) sin responder. Antes solo vivian en el eventLog; la foto al reconectar
+   *  los incluye para que la aprobacion siga visible. */
+  pendingServerRequests: Map<string, { requestId: string | number; method: string; params: Record<string, unknown> }>
 }
 
 function createEmptySession(): SessionRuntimeState {
@@ -342,7 +387,15 @@ function createEmptySession(): SessionRuntimeState {
     priorSandbox: null,
     visiblePanelId: null,
     eventLog: [],
-    turnStartedAt: null
+    turnStartedAt: null,
+    currentRunId: null,
+    eventSeq: 0,
+    currentTurnSteps: [],
+    currentToolRunning: null,
+    turnSettled: null,
+    currentRunDiscarded: false,
+    currentOutput: null,
+    pendingServerRequests: new Map()
   }
 }
 
@@ -437,11 +490,26 @@ const EVENT_LOG_MAX = 500
  *  attachPanelToChat()). `chat:incomingMessage` (mensajeria entre ventanas,
  *  cross-window-messaging.ts) NO pasa por aca a proposito -- sigue siendo
  *  panelId-directo, fuera de alcance de F0 (orquestacion cross-chat es F2). */
-function sendToChatWindow(chatId: string, channel: string, payload: Record<string, unknown>): void {
+/** E1.5: ultimo numero de evento emitido en este proceso (ver SessionRuntimeState.eventSeq). */
+let lastEventSeq = 0
+
+export function sendToChatWindow(chatId: string, channel: string, rawPayload: Record<string, unknown>): void {
+  const session = sessionRegistry.get(chatId)
+  // E1.5: TODOS los eventos de sesion llevan su chat (`chatId`) y su numero (`eventSeq`), y los avisos de sistema que
+  // el evento agrega al chat quedan guardados por main antes de salir (`noticeIds`, ver eventSystemNotices()).
+  let payload = rawPayload
+  if (session) {
+    session.eventSeq = ++lastEventSeq
+    payload = { chatId, ...rawPayload, eventSeq: session.eventSeq }
+    if (channel === 'agent:event' && !session.currentRunDiscarded) {
+      const noticeIds = persistEventNotices(asString(payload.chatId) || chatId, payload)
+      if (noticeIds) payload.noticeIds = noticeIds
+    }
+  }
   // Acceso remoto F0 (docs/_experiments/remote-control/CONTRACT.md §3): copia FILTRADA a los observadores remotos
   // y al anillo con secuencia. No toca visiblePanelId ni el eventLog: lo de abajo sigue exactamente igual.
   try { fanOutToRemote(chatId, channel, payload) } catch { /* el telefono nunca rompe ni demora un turno */ }
-  const session = sessionRegistry.get(chatId)
+  if (session) collectTurnStep(session, channel, payload)
   const panelId = session?.visiblePanelId ?? null
   if (panelId) {
     sendToWindow(panelId, channel, payload)
@@ -450,6 +518,34 @@ function sendToChatWindow(chatId: string, channel: string, payload: Record<strin
   if (!session) return
   session.eventLog.push({ channel, payload })
   if (session.eventLog.length > EVENT_LOG_MAX) session.eventLog.shift()
+}
+
+/** E1.5: guarda los avisos de sistema del evento (mismo texto que muestra la interfaz) y devuelve sus ids. */
+function persistEventNotices(chatId: string, payload: Record<string, unknown>): Record<string, string> | null {
+  const notices = Object.entries(eventSystemNotices(payload))
+  if (notices.length === 0) return null
+  return Object.fromEntries(notices.map(([key, text]) => [key, persistSystemNotice(chatId, text as string)]))
+}
+
+/** E1.5: paso de herramienta del turno en curso, con la MISMA regla que la interfaz (App.tsx, handleAgentEvent): una
+ *  tool terminada (`item/toolCall/status` que no es 'start') o un item de Codex terminado (no del usuario). */
+function collectTurnStep(session: SessionRuntimeState, channel: string, payload: Record<string, unknown>): void {
+  if (channel !== 'agent:event' || !session.turnInFlight) return
+  const method = asString(payload.method)
+  const params = asRecord(payload.params)
+  if (method === 'item/toolCall/status') {
+    if (asString(params.phase) === 'start') {
+      session.currentToolRunning = formatToolRunningStatus(params)
+    } else {
+      session.currentToolRunning = null
+      session.currentTurnSteps.push(formatToolDoneStep(params))
+    }
+    return
+  }
+  if ((method === 'item/completed' || method.includes('item/completed')) && codexTurnKey(params) && !itemIsUserMessage(params)) {
+    const item = asRecord(params.item)
+    session.currentTurnSteps.push(summarizeCodexItem(asString(item.type), item, extractAssistantText(params)))
+  }
 }
 
 /**
@@ -466,30 +562,82 @@ function sendToChatWindow(chatId: string, channel: string, payload: Record<strin
  * toolTrust) para que el panel arranque en el estado de conexion correcto
  * antes de aplicar el replay.
  */
-export function attachPanelToChat(panelId: string, chatId: string): {
-  activeRuntime: SessionRuntimeState['activeRuntime']
-  toolTrustSession: boolean
-  events: Array<{ channel: string; payload: Record<string, unknown> }>
-} {
+/** E1.1 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.7): quien espera a que un panel quede mostrando
+ *  un chat (send_to_window abriendo un destino que ya estaba conectado en segundo plano). Por evento, sin sondeo:
+ *  attachPanelToChat() los despierta. */
+const chatVisibleWaiters = new Map<string, Set<() => void>>()
+
+function notifyChatVisible(chatId: string): void {
+  const waiters = chatVisibleWaiters.get(chatId)
+  if (!waiters) return
+  chatVisibleWaiters.delete(chatId)
+  for (const wake of waiters) wake()
+}
+
+/** Resuelve true apenas un panel muestra `chatId` (inmediato si ya lo muestra), o false al vencer `timeoutMs`. */
+export function waitForChatVisible(chatId: string, timeoutMs: number): Promise<boolean> {
+  if (sessionRegistry.get(chatId)?.visiblePanelId) return Promise.resolve(true)
+  return new Promise(resolve => {
+    const waiters = chatVisibleWaiters.get(chatId) ?? new Set<() => void>()
+    const wake = (): void => {
+      clearTimeout(timer)
+      resolve(true)
+    }
+    const timer = setTimeout(() => {
+      waiters.delete(wake)
+      if (waiters.size === 0 && chatVisibleWaiters.get(chatId) === waiters) chatVisibleWaiters.delete(chatId)
+      resolve(false)
+    }, timeoutMs)
+    waiters.add(wake)
+    chatVisibleWaiters.set(chatId, waiters)
+  })
+}
+
+export function attachPanelToChat(panelId: string, chatId: string): ChatAttachSnapshot {
   const previousChatId = panelToChatId.get(panelId)
   if (previousChatId && previousChatId !== chatId) detachPanelFromChat(panelId)
 
   const session = getSession(chatId)
   panelToChatId.set(panelId, chatId)
   session.visiblePanelId = panelId
+  notifyChatVisible(chatId)
 
-  const events = session.eventLog
+  // E1.5 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.3): antes se devolvian los eventos acumulados
+  // y se vaciaba el eventLog; si el panel ya habia cambiado de chat al recibirlos, el renderer los descartaba y se
+  // perdian (App.tsx). Ahora el texto sale de la BASE (main lo guarda, E1.4; se fuerza el guardado de lo que este en
+  // curso) y el estado vivo, de una foto armada aca. El eventLog se sigue vaciando: el acceso remoto lo usa como
+  // "lo que todavia no vio la PC", y todo lo que contenia ya esta reflejado en la base o en esta foto.
+  session.currentOutput?.flush()
   session.eventLog = []
-  if (session.turnInFlight && !events.some(ev => ev.payload.method === 'turn/started')) {
-    events.unshift({ channel: 'agent:event', payload: { kind: 'notification', method: 'turn/started', chatId } })
-  }
 
   broadcastBackgroundActivity()
 
+  let messages: ChatAttachSnapshot['messages'] = []
+  try {
+    messages = loadChatMessages(chatId)
+  } catch (error) {
+    console.error('[amatista] no se pudieron leer los mensajes del chat al mostrarlo', error)
+  }
+  const serverRequests = [...session.pendingServerRequests.values()]
   return {
     activeRuntime: session.activeRuntime,
     toolTrustSession: session.toolTrustSession,
-    events
+    seq: session.eventSeq,
+    messages,
+    turn: session.turnInFlight
+      ? {
+          runId: session.currentRunId,
+          startedAt: session.turnStartedAt,
+          steps: [...session.currentTurnSteps],
+          outputMessageId: session.currentOutput?.savedMessageId ?? null,
+          activeTool: session.currentToolRunning
+        }
+      : null,
+    pendingApprovals: [...session.pendingToolApprovals.entries()].map(([id, pending]) => ({
+      id, title: pending.title, detail: pending.detail, allowTrust: pending.allowTrust, kind: pending.kind
+    })),
+    pendingServerRequest: serverRequests.length > 0 ? serverRequests[serverRequests.length - 1] : null,
+    planMode: { active: session.planModeActive, enforced: session.planModeEnforced }
   }
 }
 
@@ -611,8 +759,7 @@ export function cancelSessionTurn(chatId: string): boolean {
   // canceló de verdad -- puramente observacional, no reemplaza a
   // currentTurnAbort/cancelCurrentTurn como mecanismo real de cancelacion.
   session.turnAbortSignal?.abort()
-  for (const resolve of session.pendingToolApprovals.values()) resolve(false)
-  session.pendingToolApprovals.clear()
+  rejectAllPendingApprovals(session, chatId)
   return true
 }
 
@@ -971,19 +1118,73 @@ export function disablePlanMode(chatId: string): void {
  * en una llamada FUTURA por culpa de un checkbox tildado en la MISMA
  * llamada (ver App.tsx, visibleToolApproval.allowTrust).
  */
-function requestToolApproval(chatId: string, title: string, detail: string, allowTrust: boolean): Promise<boolean> {
+function requestToolApproval(chatId: string, title: string, detail: string, kind: ToolApprovalKind): Promise<boolean> {
   const session = getSession(chatId)
+  const allowTrust = kind === 'session'
   if (allowTrust && session.toolTrustSession) return Promise.resolve(true)
 
   return new Promise(resolve => {
     const id = randomUUID()
-    session.pendingToolApprovals.set(id, resolve)
-    sendToChatWindow(chatId, 'agent:toolApproval', { id, title, detail, allowTrust })
+    session.pendingToolApprovals.set(id, { resolve, kind, allowTrust, title, detail, requestedAt: new Date().toISOString() })
+    recordApprovalRequested(chatId, id, title) // E1.6: diario de la ejecucion
+    sendToChatWindow(chatId, 'agent:toolApproval', { id, title, detail, allowTrust, kind })
   })
 }
 
+/** E5.0: respuesta a una aprobacion pendiente. La confianza de sesion se activa SOLO si la aprobacion era de tipo
+ *  'session' (allowTrust); un `trust` en cualquier otra (dura, de receta) se ignora en main, venga de donde venga --
+ *  antes solo lo impedia el renderer escondiendo el checkbox. Devuelve null si el id ya no esta pendiente. */
+export function resolveToolApproval(
+  chatId: string,
+  id: string,
+  approved: boolean,
+  trustRequested: boolean
+): { kind: ToolApprovalKind; trustIgnored: boolean } | null {
+  const session = getSession(chatId)
+  const pending = session.pendingToolApprovals.get(id)
+  if (!pending) return null
+  session.pendingToolApprovals.delete(id)
+  const wantsTrust = approved && trustRequested
+  if (wantsTrust && pending.allowTrust) setSessionToolTrust(chatId, true)
+  pending.resolve(approved)
+  recordApprovalResolved(chatId, id, approved) // E1.6: diario de la ejecucion
+  return { kind: pending.kind, trustIgnored: wantsTrust && !pending.allowTrust }
+}
+
+/** Resuelve como rechazadas todas las aprobaciones pendientes de la sesion (cancelacion/desconexion). */
+function rejectAllPendingApprovals(session: SessionRuntimeState, chatId: string): void {
+  for (const [id, pending] of session.pendingToolApprovals) {
+    pending.resolve(false)
+    recordApprovalResolved(chatId, id, false) // E1.6: diario de la ejecucion
+  }
+  session.pendingToolApprovals.clear()
+}
+
+/** E1.6: chats con un turno corriendo ahora. */
+export function chatsWithTurnInFlight(): string[] {
+  return [...sessionRegistry.entries()].filter(([, session]) => session.turnInFlight).map(([chatId]) => chatId)
+}
+
+/**
+ * E1.6: cancela el turno en curso de `chatId` y ESPERA a que termine del todo (texto parcial guardado, ejecucion
+ * cerrada como `cancelado`), como mucho `timeoutMs`. true si termino (o no habia turno); false si sigue corriendo
+ * al vencer el tiempo. La usan el cierre de la app (app-shutdown.ts) y editar/regenerar (ipc-chats.ts).
+ */
+export async function cancelTurnAndWait(chatId: string, timeoutMs: number): Promise<boolean> {
+  const session = sessionRegistry.get(chatId)
+  if (!session?.turnInFlight) return true
+  const settled = session.turnSettled
+  cancelSessionTurn(chatId)
+  if (!settled) return !session.turnInFlight
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const timedOut = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs) })
+  const finished = await Promise.race([settled.then(() => true as const), timedOut])
+  if (timer) clearTimeout(timer)
+  return finished
+}
+
 export function requestSessionToolApproval(chatId: string, title: string, detail: string): Promise<boolean> {
-  return requestToolApproval(chatId, title, detail, true)
+  return requestToolApproval(chatId, title, detail, 'session')
 }
 
 /**
@@ -998,7 +1199,7 @@ export function requestSessionToolApproval(chatId: string, title: string, detail
  */
 export function requestRecipeRunApproval(chatId: string, title: string, detail: string): Promise<boolean> {
   if (getSession(chatId).toolTrustSession) return Promise.resolve(true)
-  return requestToolApproval(chatId, title, detail, false)
+  return requestToolApproval(chatId, title, detail, 'recipe-run')
 }
 
 /**
@@ -1015,7 +1216,7 @@ export function requestRecipeRunApproval(chatId: string, title: string, detail: 
  * exige para una accion irreversible o destructiva real.
  */
 export function requestHardToolApproval(chatId: string, title: string, detail: string): Promise<boolean> {
-  return requestToolApproval(chatId, title, detail, false)
+  return requestToolApproval(chatId, title, detail, 'hard')
 }
 
 /** Reemplaza al disconnectAgent() singular de antes de Fase 22b -- hace
@@ -1081,8 +1282,8 @@ export function disconnectSession(chatId: string): void {
     session.turnInFlight = false
     session.cancelCurrentTurn = null
     session.turnAbortSignal = null
-    for (const resolve of session.pendingToolApprovals.values()) resolve(false)
-    session.pendingToolApprovals.clear()
+    rejectAllPendingApprovals(session, chatId)
+    session.pendingServerRequests.clear()
     if (session.toolTrustSession) setSessionToolTrust(chatId, false)
     // Fix estructural (docs/_arch/verify_session_flags_survive_disconnect_design.md,
     // ya aprobado): computerUseActive/browserControlActive DEJAN de
@@ -1194,7 +1395,18 @@ export function isWithinFolder(parent: string, candidate: string): boolean {
 export function wireCodex(panelId: string, client: CodexClient): void {
   client.on('raw', message => sendSessionEvent(panelId, { kind: 'raw', message }))
   client.on('notification', message => sendSessionEvent(panelId, { kind: 'notification', ...message }))
-  client.on('serverRequest', message => sendSessionEvent(panelId, { kind: 'serverRequest', ...message }))
+  client.on('serverRequest', message => {
+    // E1.5: el pedido queda registrado hasta que se responde (agent:reply) o termina el turno.
+    const record = message as { id?: string | number; method?: string; params?: unknown }
+    if (record.id !== undefined) {
+      getSession(panelId).pendingServerRequests.set(String(record.id), {
+        requestId: record.id,
+        method: typeof record.method === 'string' ? record.method : 'server/request',
+        params: asRecord(record.params)
+      })
+    }
+    sendSessionEvent(panelId, { kind: 'serverRequest', ...message })
+  })
   client.on('log', message => sendSessionEvent(panelId, { kind: 'log', ...message }))
   client.on('exit', message => sendSessionEvent(panelId, { kind: 'exit', ...message }))
 }

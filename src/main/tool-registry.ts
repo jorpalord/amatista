@@ -19,6 +19,7 @@ import {
   evaluateCondition,
   fingerprintCall,
   loadStoredRecipe,
+  EFFECT_TOOL_NAMES,
   MAX_DISCOVERY_CALLS,
   MAX_EFFECT_CALLS,
   MAX_RECIPE_NESTING,
@@ -49,6 +50,7 @@ import type { LspManager, LspSymbolsResult } from './lsp-manager'
 import type { WebFetchResult, WebSearchResult } from './web-search'
 import type { TerminalCommandResult } from './terminal-manager'
 import { getSkillBody } from './skill-manager'
+import { beginAction, finishAction } from './run-store'
 // Orquestador paralelo (docs/_arch/verify_parallel_orchestrator_design.md):
 // SOLO tipos -- `import type` se erasa por completo en la compilacion, cero
 // require() real en el bundle final. Mismo criterio exacto ya documentado
@@ -2690,8 +2692,23 @@ export class ToolRegistry {
     return { ok: true, calls: deepFreeze(calls) }
   }
 
+  /** E1.6 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.4): toda herramienta con efectos queda en el
+   *  diario de la ejecucion en curso del chat -- inicio antes de ejecutarla, resultado despues (tambien si lanza).
+   *  Un unico punto para los 4 caminos (API, DeepSeek PWA, el pipe de los CLI y los pasos de una receta). */
   async execute(name: string, rawArgs: unknown, ctx: ExecuteContext): Promise<ToolExecutionResult> {
     const args = typeof rawArgs === 'object' && rawArgs !== null ? rawArgs as Record<string, unknown> : {}
+    const action = EFFECT_TOOL_NAMES.has(name) ? beginAction(ctx.sessionId, name, args) : null
+    try {
+      const result = await this.executeTool(name, args, ctx)
+      finishAction(action, result.ok)
+      return result
+    } catch (error) {
+      finishAction(action, false, error instanceof Error ? error.message : String(error))
+      throw error
+    }
+  }
+
+  private async executeTool(name: string, args: Record<string, unknown>, ctx: ExecuteContext): Promise<ToolExecutionResult> {
 
     if (process.env.AMATISTA_DEBUG_TOOLS === '1') {
       console.log(`[toolRegistry.execute] tool=${name} workspace="${ctx.workspace}" args=${JSON.stringify(args).slice(0, 500)}`)

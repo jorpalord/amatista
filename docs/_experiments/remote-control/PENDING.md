@@ -2,7 +2,7 @@
 
 ## HECHO — Parte 2: la app nativa de Android (verificada en emulador)
 
-`android/remote-viewer/`, ver `CONTRACT.md` §9: emparejamiento real de punta a punta, pinning contra un impostor, reconexión con `Last-Event-ID` sin pérdida, e interfaz con datos reales. Sin commit.
+`android/remote-viewer/`, ver `CONTRACT.md` §9: emparejamiento real de punta a punta, pinning contra un impostor, reconexión con `Last-Event-ID` sin pérdida, e interfaz con datos reales. Commits `5a1430c` y `634a52e` (v0.16.0).
 
 ## ABIERTO — Prueba con un teléfono físico
 
@@ -25,13 +25,17 @@ Ver `CONTRACT.md` §6 (revisado con §1.4). Estado tras la Parte 2:
 6. **Adjuntos en F0:** sin miniaturas (solo nombre, tipo y tamaño).
 7. **Historial "en vuelo":** **resuelto**, copia del `eventLog` + anillo con secuencia. Mover el guardado al motor sigue fuera de alcance.
 
-## ABIERTO — `safeStorage` y `Local State`: una instalación nueva que se cierra de golpe pierde la clave maestra
+## RESUELTO — `safeStorage` y `Local State`: una instalación nueva que se cierra de golpe pierde la clave maestra
+
+> **Resuelto (2026-11-11), `E1.8` de la ruta de evolución:** antes de cifrar la clave del certificado (y cualquier API key nueva), dentro de la ventana del primer arranque se espera a que la clave maestra esté en `Local State`; verificado con el código real dentro de Electron y DPAPI (perfil nuevo muerto a los 300 ms de cifrar: 3/3 se descifra). Si aun así la clave guardada no se puede leer, el estado del acceso remoto lo informa (`identityReplaced`) y la interfaz pide revocar y volver a emparejar. Ver `docs/_arch/CONTRACT.md` → "E1.8".
 
 Encontrado en el E2E de la Parte 1 (`CONTRACT.md` §8.2). Chromium guarda la clave maestra de `safeStorage` en `Local State` recién al cerrar ordenadamente. Si un perfil **nuevo** se mata antes (`taskkill /F`, un corte de luz), lo cifrado en esa sesión ya no se puede descifrar:
 - la clave del certificado del acceso remoto, que **falla cerrado**: identidad nueva y hay que volver a emparejar;
 - **y, desde antes de este experimento, las API keys**.
 
 Posible mitigación: forzar la escritura de `Local State` apenas se cifra algo por primera vez. Hay que investigarlo aparte.
+
+> **Investigado (2026-11-11, `E1.7` de la ruta de evolución, contrato E1 §3.8):** la clave se crea **al arrancar** y Chromium la escribe sola en `Local State` a los ~10 s; pasada esa ventana del primer arranque, un cierre abrupto no pierde nada (por eso el E2E, que mataba un perfil recién creado, lo encontró). Forzar la escritura de la sesión no sirve; un reinicio ordenado sí, pero no hace falta. Mitigación decidida: guardia del primer cifrado + detectar sin destruir y avisar (incremento `E1.8`, pendiente de aprobación). Para el acceso remoto, el código ya falla cerrado (aparta el archivo como `.ilegible`); `E1.8` agrega el aviso de volver a emparejar.
 
 ## ABIERTO — Hueco de historial: los mensajes los guarda la interfaz, no el motor
 

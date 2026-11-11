@@ -49,6 +49,9 @@ export interface ParallelSubtaskAssignment {
    *  identidad distinta de la aprobada. */
   approvedChatId: string
   approvedWorkspace: string | null
+  /** E1.4: titulo del chat que reparte las sub-tareas; main guarda cada pedido en el chat destino con esta marca.
+   *  Opcional: un plan reenviado por el pipe CLI sin este campo usa 'parallel_ask'. */
+  originLabel?: string
 }
 
 export type ParallelPlanResult =
@@ -57,7 +60,7 @@ export type ParallelPlanResult =
 
 /**
  * Tarea 2 (verify_parallel_orchestrator_design.md): generalizacion real de
- * findConnectedPanelForChat() (cross-window-messaging.ts) -- un panel
+ * findConnectedVisibleChat() (cross-window-messaging.ts) -- un panel
  * "disponible para repartir" cumple LAS 4 condiciones:
  *  1. activeRuntime seteado (conectado de verdad, no una entrada vacia que
  *     getSession() crea perezosamente para cualquier panelId consultado).
@@ -137,7 +140,8 @@ export function planParallelAsk(originPanelId: string, subtasks: string[]): Para
       // session.provider!.id/session.model!.id de arriba, no-null real,
       // no una suposicion nueva.
       approvedChatId: session.activeChatId!,
-      approvedWorkspace: session.activeWorkspace
+      approvedWorkspace: session.activeWorkspace,
+      originLabel: getChatTitle(originPanelId) ?? 'parallel_ask'
     }
   })
   return { ok: true, assignments }
@@ -263,7 +267,9 @@ export async function runParallelAsk(assignments: ParallelSubtaskAssignment[], o
             // tipo RunTurnPayload pero sin consumidor real dentro de esa
             // funcion) -- el sandbox real que aplica es session.sandbox del
             // panel DESTINO, ya vivo desde que ese panel se conecto.
-            sandbox: 'workspace-write'
+            sandbox: 'workspace-write',
+            // E1.4: main guarda la sub-tarea como pedido en el chat destino, marcado con el chat de origen.
+            injectedBy: { fromLabel: assignment.originLabel ?? 'parallel_ask' }
           }
           const result = await runTurnForWindow(panelId, payload)
           results.set(assignment, {

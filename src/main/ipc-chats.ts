@@ -4,6 +4,7 @@ import {
   deleteChatMessagesFrom,
   deleteChatSession,
   ensureChatSession,
+  getChatMessageCreatedAt,
   listDeletedChatSessions,
   loadChatSnapshot,
   purgeChatSession,
@@ -11,7 +12,38 @@ import {
   restoreChatSession,
   saveChatMessage
 } from './chat-store'
+import { cancelTurnAndWait, sessionRegistry } from './runtime-state'
+import { discardRunsSince } from './run-store'
 import type { ChatAttachment, ConversationRole } from '../shared/types'
+
+/** E1.6: cuanto se espera a que termine el turno cancelado antes de borrar (despues se descarta igual). */
+const REWRITE_TURN_WAIT_MS = 10_000
+
+/**
+ * E1.6 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.2, regla 6): editar o regenerar. Antes se borraba
+ * en el acto: si el chat tenia un turno en curso, su texto parcial (que guarda main) podia llegar DESPUES del borrado
+ * y volver a insertar un mensaje pasado el punto de edicion. Ahora: se cancela el turno de ese chat y se espera a que
+ * termine (como mucho `waitMs`); si no termina, se lo descarta (lo que intente guardar despues se ignora). Recien
+ * entonces se borra, y las ejecuciones que pudieron escribir desde ese punto quedan marcadas `run_discarded`.
+ */
+export async function deleteMessagesFromStoppingTurn(
+  chatId: string,
+  fromMessageId: string,
+  waitMs: number = REWRITE_TURN_WAIT_MS
+): Promise<{ success: boolean; turnStillRunning: boolean }> {
+  const cutoff = getChatMessageCreatedAt(chatId, fromMessageId)
+  const settled = await cancelTurnAndWait(chatId, waitMs)
+  if (!settled) {
+    const session = sessionRegistry.get(chatId)
+    if (session) {
+      session.currentRunDiscarded = true
+      session.currentOutput?.discard()
+    }
+  }
+  deleteChatMessagesFrom(chatId, fromMessageId)
+  if (cutoff) discardRunsSince(chatId, cutoff, fromMessageId)
+  return { success: true, turnStillRunning: !settled }
+}
 
 export function registerChatsIpc(): void {
   ipcMain.handle('chats:load', () => loadChatSnapshot())
@@ -65,8 +97,6 @@ export function registerChatsIpc(): void {
     toolSteps?: string[]
   }) => saveChatMessage(payload))
 
-  ipcMain.handle('chats:deleteMessagesFrom', (_event, payload: { chatId: string; fromMessageId: string }) => {
-    deleteChatMessagesFrom(payload.chatId, payload.fromMessageId)
-    return { success: true }
-  })
+  ipcMain.handle('chats:deleteMessagesFrom', (_event, payload: { chatId: string; fromMessageId: string }) =>
+    deleteMessagesFromStoppingTurn(payload.chatId, payload.fromMessageId))
 }

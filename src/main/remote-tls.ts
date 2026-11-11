@@ -112,6 +112,9 @@ export interface RemoteIdentity {
   /** true = clave persistida cifrada (safeStorage); false = clave solo en memoria (sin cifrado disponible en esta
    *  plataforma): vale mientras la app siga abierta, los dispositivos tendran que volver a emparejarse al reiniciar. */
   persistent: boolean
+  /** E1.8: habia una clave guardada que no se pudo descifrar (apartada como `.ilegible-*`) y esta es nueva: los
+   *  telefonos emparejados tienen que volver a emparejarse. */
+  replacedUnreadable?: boolean
 }
 
 interface IdentityFile { version: 1; createdAt: string; encryptedKey: string }
@@ -128,6 +131,7 @@ export function loadOrCreateRemoteIdentity(): RemoteIdentity {
   if (cached) return cached
   const file = identityFile()
   const canEncrypt = safeStorage.isEncryptionAvailable()
+  let replacedUnreadable = false
   if (canEncrypt && existsSync(file)) {
     try {
       const stored = JSON.parse(readFileSync(file, 'utf8')) as IdentityFile
@@ -138,6 +142,7 @@ export function loadOrCreateRemoteIdentity(): RemoteIdentity {
     } catch {
       // Archivo ilegible o de otra cuenta de Windows (DPAPI): se aparta con fecha, nunca se pisa en silencio.
       try { renameSync(file, `${file}.ilegible-${Date.now()}`) } catch { /* sin permiso: se sigue igual */ }
+      replacedUnreadable = true
     }
   }
   const { privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
@@ -148,7 +153,7 @@ export function loadOrCreateRemoteIdentity(): RemoteIdentity {
     writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
     renameSync(tmp, file)
   }
-  cached = { privateKey, keyPem, pin: spkiPin(createPublicKey(privateKey)), persistent: canEncrypt }
+  cached = { privateKey, keyPem, pin: spkiPin(createPublicKey(privateKey)), persistent: canEncrypt, ...(replacedUnreadable ? { replacedUnreadable } : {}) }
   return cached
 }
 

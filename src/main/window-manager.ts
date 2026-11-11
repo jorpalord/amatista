@@ -10,6 +10,7 @@
 import { BrowserWindow } from 'electron'
 import path from 'node:path'
 import { setMainWindow } from './runtime-state'
+import { guardWindowClose } from './app-shutdown'
 
 export interface CreateAppWindowOptions {
   /** Chat a mostrar al arrancar esta ventana -- ver Tarea 2. Viaja como
@@ -37,6 +38,8 @@ export function createAppWindow(options: CreateAppWindowOptions = {}): BrowserWi
     }
   })
   setMainWindow(window)
+  // E1.6 (contrato E1 §3.5): con turnos trabajando, preguntar antes de cerrar (ver app-shutdown.ts).
+  guardWindowClose(window)
 
   window.on('enter-full-screen', () => {
     window.webContents.send('window:fullscreenChanged', true)

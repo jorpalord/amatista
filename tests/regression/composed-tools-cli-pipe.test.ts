@@ -68,12 +68,12 @@ async function answeringApprovals<T>(pending: Promise<T>, answer: boolean): Prom
   let settled = false
   const done = pending.finally(() => { settled = true })
   while (!settled) {
-    for (const [id, resolve] of [...session.pendingToolApprovals]) {
+    for (const [id, pending] of [...session.pendingToolApprovals]) {
       const event = session.eventLog.find(ev => ev.channel === 'agent:toolApproval' && ev.payload.id === id)
       assert.ok(event, 'un pedido de aprobacion tiene que haberse emitido al panel (buffer de eventos)')
       approvals.push({ title: String(event.payload.title), detail: String(event.payload.detail), allowTrust: event.payload.allowTrust === true })
       session.pendingToolApprovals.delete(id)
-      resolve(answer)
+      pending.resolve(answer)
     }
     await new Promise(r => setTimeout(r, 10))
   }

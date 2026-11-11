@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProp
 import { createPortal } from 'react-dom'
 import type {
   AppSettings,
+  ChatAttachSnapshot,
   AuthMode,
   ChatAttachment,
   CliStatus,
@@ -20,6 +21,8 @@ import type {
 import { CONTEXT_TOKEN_BUDGET } from '../../shared/context-budget'
 import { DEEPSEEK_PWA_DEEPTHINK_EFFORT, DEEPSEEK_PWA_EFFORT_LEVELS, isApiCapableModel, isLikelyImageModel } from '../../shared/model-capabilities'
 import { runtimeFor } from '../../shared/runtime-for'
+import { SessionEventGate } from '../../shared/session-event-gate'
+import { asRecord, asString, extractAssistantText, extractCodexError, extractText, formatToolDoneStep, formatToolRunningStatus, itemIsUserMessage, summarizeCodexItem } from '../../shared/agent-event-text'
 import amatistaLogo from './assets/logoamatista.png'
 
 /**
@@ -425,40 +428,7 @@ interface GeminiCatalogModel {
 
 type AgentState = 'idle' | 'connecting' | 'connected' | 'error'
 
-function asRecord(value: unknown): Record<string, unknown> {
-  return typeof value === 'object' && value !== null ? value as Record<string, unknown> : {}
-}
 
-function asString(value: unknown): string {
-  return typeof value === 'string' ? value : ''
-}
-
-function asNumber(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : 0
-}
-
-/** Fase 19: "src/App.tsx", "\"tools\" en src/main" (search_files), o el
- *  comando de run_command -- el argumento especifico que antes NO viajaba
- *  en el evento item/toolCall/status (name/phase pelado, indistinguible
- *  entre 2 llamadas seguidas a la misma tool). '' si la tool no tiene
- *  argumento relevante (list_file_history, git_status, etc.). */
-function toolCallTargetLabel(params: Record<string, unknown>): string {
-  const command = asString(params.command)
-  if (command) return command
-  const pattern = asString(params.pattern)
-  const path = asString(params.path)
-  if (pattern && path) return `"${pattern}" en ${path}`
-  if (pattern) return `"${pattern}"`
-  return path
-}
-
-/** Fase 19: "+X -Y" a partir de params.lineDiff (solo presente en
- *  write_file/apply_patch exitosos) -- '' si no aplica. */
-function lineDiffLabel(params: Record<string, unknown>): string {
-  const lineDiff = asRecord(params.lineDiff)
-  if (lineDiff.added === undefined && lineDiff.removed === undefined) return ''
-  return `+${asNumber(lineDiff.added)} -${asNumber(lineDiff.removed)}`
-}
 
 
 const TOOL_STEP_LABELS: Record<string, { one: string; many: string }> = {
@@ -488,139 +458,11 @@ function summarizeToolSteps(steps: string[]): string {
   return joined.charAt(0).toUpperCase() + joined.slice(1)
 }
 
-/** Resumen de un item intermedio de un turno de Codex (item/completed que
- *  NO es el mensaje final) para el log de pasos (Pieza 1) — mismo rol que
- *  las lineas "write_file completado" que ya genera apiRuntime. */
-function summarizeCodexItem(itemType: string, item: Record<string, unknown>, fallbackText: string): string {
-  if (itemType === 'agentMessage') {
-    const trimmed = fallbackText.trim()
-    return trimmed ? trimmed.slice(0, 140) : 'Mensaje del agente'
-  }
-  const command = asString(item.command) || asString(item.cmd)
-  if (command) return `Ejecutó: ${command}`.slice(0, 160)
-  // Fase 19 (Tarea 0, confirmado en vivo contra el transporte real de
-  // codex app-server): el item.type real de escritura/edicion de archivos
-  // es "fileChange", con la ruta en item.changes[].path -- NUNCA en
-  // item.path/item.file (lo que este codigo chequeaba antes de este fix,
-  // sin verificar, y nunca matcheaba). kind.type solo confirmado en vivo
-  // para 'add'; 'modify'/'delete' se etiquetan por el nombre que Codex les
-  // da, sin inventar un verbo para un kind no verificado.
-  if (itemType === 'fileChange') {
-    const changes = Array.isArray(item.changes) ? item.changes : []
-    const paths = changes.map(change => asString(asRecord(change).path)).filter(Boolean)
-    if (paths.length > 0) {
-      const firstKind = asString(asRecord(asRecord(changes[0]).kind).type)
-      const verb = firstKind === 'add' ? 'Creando' : firstKind === 'delete' ? 'Borrando' : firstKind === 'modify' ? 'Editando' : 'Modificando'
-      return `${verb}: ${paths.join(', ')}`
-    }
-  }
-  const path = asString(item.path) || asString(item.file)
-  if (path) return `${itemType || 'Item'}: ${path}`
-  return `${itemType || 'Item'} completado`
-}
 
-function extractText(value: unknown): string {
-  if (typeof value === 'string') return value
 
-  if (Array.isArray(value)) {
-    return value
-      .map(extractText)
-      .filter(Boolean)
-      .join('')
-  }
 
-  const record = asRecord(value)
 
-  const direct =
-    asString(record.delta) ||
-    asString(record.text) ||
-    asString(record.content) ||
-    asString(record.message) ||
-    asString(record.output_text) ||
-    asString(record.final_output) ||
-    asString(record.response)
 
-  if (direct) return direct
-
-  const nestedKeys = [
-    'item',
-    'turn',
-    'result',
-    'output',
-    'params',
-    'content',
-    'message'
-  ]
-
-  for (const key of nestedKeys) {
-    const nested = record[key]
-    if (nested) {
-      const text = extractText(nested)
-      if (text) return text
-    }
-  }
-
-  return ''
-}
-
-function extractAssistantText(value: unknown): string {
-  if (typeof value === 'string') return value
-
-  if (itemIsUserMessage(value)) return ''
-
-  if (Array.isArray(value)) {
-    return value
-      .map(extractAssistantText)
-      .filter(Boolean)
-      .join('\n')
-  }
-
-  const record = asRecord(value)
-  const type = asString(record.type)
-  const role = asString(record.role)
-
-  if (
-    type === 'agentMessage' ||
-    role === 'assistant' ||
-    type === 'assistant'
-  ) {
-    const text =
-      asString(record.text) ||
-      asString(record.delta) ||
-      asString(record.content) ||
-      asString(record.message) ||
-      extractText(record.content)
-
-    if (text) return text
-  }
-
-  if (record.item) {
-    const text = extractAssistantText(record.item)
-    if (text) return text
-  }
-
-  if (record.items) {
-    const text = extractAssistantText(record.items)
-    if (text) return text
-  }
-
-  if (record.turn) {
-    const text = extractAssistantText(record.turn)
-    if (text) return text
-  }
-
-  if (record.result) {
-    const text = extractAssistantText(record.result)
-    if (text) return text
-  }
-
-  if (record.output) {
-    const text = extractAssistantText(record.output)
-    if (text) return text
-  }
-
-  return ''
-}
 
 
 
@@ -630,28 +472,7 @@ function eventMethod(raw: unknown): string {
 }
 
 
-function itemIsUserMessage(value: unknown): boolean {
-  const record = asRecord(value)
-  const item = asRecord(record.item ?? value)
-  const type = asString(item.type)
-  const role = asString(item.role)
-  return type === 'userMessage' || role === 'user'
-}
 
-function extractCodexError(value: unknown): string {
-  const record = asRecord(value)
-  const error = asRecord(record.error)
-  const turn = asRecord(record.turn)
-  const turnError = asRecord(turn.error)
-  const nestedError = asRecord(asRecord(record.params).error)
-
-  return (
-    asString(error.message) ||
-    asString(turnError.message) ||
-    asString(nestedError.message) ||
-    asString(record.message)
-  )
-}
 
 function providerName(type: ProviderType): string {
   switch (type) {
@@ -1937,6 +1758,17 @@ function ChatPanel(props: ChatPanelProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   const activeChatIdRef = useRef(chatId)
   const assistantOutputSeenRef = useRef(false)
+  // E1.2 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.1): id de respaldo del mensaje del asistente
+  // cuando un evento no trae ninguno -- uno por TURNO, nunca reutilizado. Reemplaza la constante 'assistant-current'
+  // (el mismo id en todos los turnos y en todos los chats: con la clave global de chat_messages, un turno pisaba
+  // el mensaje de otro) y `assistant-turn-${Date.now()}`.
+  const fallbackMessageIdRef = useRef<string | null>(null)
+  const fallbackMessageId = (): string => (fallbackMessageIdRef.current ??= `msg_${crypto.randomUUID()}`)
+  // E1.5 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.3): deduplicacion por `eventSeq` y cola de los
+  // eventos que llegan mientras se espera la foto de un attach (src/shared/session-event-gate.ts). Una sola instancia
+  // por panel: los listeners se registran una vez (efecto de [panelId]) y la usan siempre.
+  const eventGateRef = useRef<SessionEventGate | null>(null)
+  const eventGate = (): SessionEventGate => (eventGateRef.current ??= new SessionEventGate())
   const pendingTurnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // Fix 1 real (docs/_arch/verify_watchdog_and_reconnect_ux_design.md):
   // timer SEPARADO del watchdog normal (pendingTurnTimerRef) -- nunca se
@@ -2094,7 +1926,8 @@ function ChatPanel(props: ChatPanelProps) {
       text: typeof record?.text === 'string' ? record.text : '',
       crossWindow: record?.crossWindow as CrossWindowMeta | undefined
     })
-    setMessagesFor(incomingChatId, current => [...current, message])
+    // E1.5: el mismo mensaje puede estar ya en la foto del attach (se lee de la base); nunca se agrega dos veces.
+    setMessagesFor(incomingChatId, current => current.some(item => item.id === id) ? current : [...current, message])
     const updatedAt = new Date().toISOString()
     setChatSessions(current => current.map(item => item.id === incomingChatId ? { ...item, updatedAt } : item))
   }
@@ -2110,6 +1943,9 @@ function ChatPanel(props: ChatPanelProps) {
       modelId: activeModel?.id,
       runtime: agentRuntime,
       toolSteps: message.toolSteps
+    }).catch(error => {
+      // E1.2: main rechaza un id que ya pertenece a otro chat (antes lo pisaba en silencio); queda registrado.
+      console.error('[amatista] no se pudo guardar el mensaje', message.id, error)
     })
   }
 
@@ -2145,6 +1981,7 @@ function ChatPanel(props: ChatPanelProps) {
       const index = current.findIndex(message => message.id === itemId)
 
       if (index < 0) {
+        // E1.5: la salida del turno la guarda main (turn-output.ts, mismo id); la interfaz solo la muestra.
         const created: ChatMessage = {
           id: itemId,
           role: 'assistant',
@@ -2152,7 +1989,6 @@ function ChatPanel(props: ChatPanelProps) {
           toolSteps,
           attachments
         }
-        persistChatMessage(workspace, created)
         return [...current, created]
       }
 
@@ -2171,7 +2007,6 @@ function ChatPanel(props: ChatPanelProps) {
         // undefined.
         attachments: attachments ?? copy[index].attachments
       }
-      persistChatMessage(workspace, copy[index])
 
       return copy
     })
@@ -2179,18 +2014,23 @@ function ChatPanel(props: ChatPanelProps) {
 
   function appendSystemMessage(
     workspace: string,
-    text: string
+    text: string,
+    // E1.4/E1.5: id que manda main cuando el aviso ya lo guardo el (eventos del agente): solo se muestra. Sin id, el
+    // aviso es de la propia interfaz (vigilancia del turno, avisos al conectar) y lo guarda ella.
+    id?: string
   ): void {
     const message: ChatMessage = {
-      id: crypto.randomUUID(),
+      id: id || crypto.randomUUID(),
       role: 'system',
       text
     }
-    persistChatMessage(workspace, message)
-    setMessagesFor(workspace, current => [
-      ...current,
-      message
-    ])
+    if (!id) persistChatMessage(workspace, message)
+    setMessagesFor(workspace, current => current.some(item => item.id === message.id) ? current : [...current, message])
+  }
+
+  /** E1.5: todo evento de sesion pasa por la puerta (descarta lo ya aplicado, encola durante un attach). */
+  function gateSessionEvent(raw: unknown, apply: () => void): void {
+    eventGate().offer(raw, apply)
   }
 
   function clearTurnWatch(): void {
@@ -2305,7 +2145,10 @@ function ChatPanel(props: ChatPanelProps) {
     }
     setTurnActive(true)
     // La bandera vive lo que el TURNO, no cada rearmado: el delta de texto rearma el watchdog justo despues de marcarla, y turn/completed (vacio en API/CLI) la lee.
-    if (startsNewTurn) assistantOutputSeenRef.current = false
+    if (startsNewTurn) {
+      assistantOutputSeenRef.current = false
+      fallbackMessageIdRef.current = null
+    }
     // Este timer no consulta la bandera: un silencio posterior al texto (streaming colgado) tiene que seguir disparando.
     pendingTurnTimerRef.current = setTimeout(() => {
       const message = `ERROR AGENTE: no llego respuesta del modelo ni actividad de herramientas en ${turnWatchdogMsRef.current / 1000}s. El turno se cerro; podes intentar de nuevo.`
@@ -2340,6 +2183,8 @@ function ChatPanel(props: ChatPanelProps) {
     const params = asRecord(event.params)
     const rawMessage = event.message ?? raw
     const workspace = asString(event.chatId) || asString(event.workspace) || activeChatIdRef.current
+    // E1.5: ids de los avisos de sistema que main ya guardo para este evento (eventSystemNotices, shared/agent-event-text).
+    const noticeIds = asRecord(event.noticeIds)
     // F0 del rediseño de sesiones en segundo plano: defensa en profundidad
     // contra contaminacion cross-chat -- el rekey de main (sessionRegistry
     // por chatId + sendToChatWindow() solo entrega en vivo al panel que
@@ -2364,7 +2209,7 @@ function ChatPanel(props: ChatPanelProps) {
 
     if (codexError && workspace) {
       if (isOwnChat) setAgentState('error')
-      appendSystemMessage(workspace, `ERROR CODEX: ${codexError}`)
+      appendSystemMessage(workspace, `ERROR CODEX: ${codexError}`, asString(noticeIds.codexError))
     }
 
     if (isOwnChat) {
@@ -2407,7 +2252,8 @@ function ChatPanel(props: ChatPanelProps) {
         })
         appendSystemMessage(
           workspace,
-          `El agente requiere aprobacion: ${method || 'server/request'}`
+          `El agente requiere aprobacion: ${method || 'server/request'}`,
+          asString(noticeIds.approval)
         )
       }
       return
@@ -2456,7 +2302,7 @@ function ChatPanel(props: ChatPanelProps) {
         setAgentState('error')
         setAgentError(errorText)
       }
-      appendSystemMessage(workspace, `ERROR AGENTE: ${errorText}`)
+      appendSystemMessage(workspace, `ERROR AGENTE: ${errorText}`, asString(params.messageId) || asString(noticeIds.agentError))
       return
     }
 
@@ -2464,7 +2310,7 @@ function ChatPanel(props: ChatPanelProps) {
     if (method === 'deepseek-pwa/needsHuman') {
       const message = asString(params.message)
       if (isOwnChat) { setDeepseekViewShown(true); setToolStatus(message) }
-      appendSystemMessage(workspace, message)
+      appendSystemMessage(workspace, message, asString(params.messageId))
       return
     }
     if (method === 'deepseek-pwa/humanResolved') {
@@ -2474,15 +2320,13 @@ function ChatPanel(props: ChatPanelProps) {
     // Termometro del limite de longitud (aproximado, ver deepseek-pwa-thermometer.ts): aviso como mensaje de sistema.
     if (method === 'deepseek-pwa/contextNotice') {
       const message = asString(params.message)
-      if (message) appendSystemMessage(workspace, message)
+      if (message) appendSystemMessage(workspace, message, asString(params.messageId))
       return
     }
 
     if (method === 'item/toolCall/status') {
       if (!isOwnChat) return
-      const toolName = asString(params.name) || 'tool'
       const phase = asString(params.phase)
-      const target = toolCallTargetLabel(params)
       if (phase === 'start') {
         // Fix 1 real (docs/_arch/verify_watchdog_and_reconnect_ux_design.md):
         // PAUSA (no resetea) mientras esta tool call especifica sigue en
@@ -2495,20 +2339,14 @@ function ChatPanel(props: ChatPanelProps) {
         // sigue corriendo sin pausarse -- red de seguridad si este 'done'
         // nunca llega.
         pauseTurnWatch()
-        setToolStatus(
-          target ? `Ejecutando: ${toolName} (${target})` : `Ejecutando: ${toolName}`
-        )
+        // E1.5: mismo texto que guarda main para la foto al reconectar (src/shared/agent-event-text.ts).
+        setToolStatus(formatToolRunningStatus(params))
       } else {
         // El resultado real ya volvio -- reanuda con una ventana fresca
         // completa, mismo call que ya se usaba antes de este fix.
         startTurnWatch(workspace)
-        const ok = params.ok !== false
-        const errorDetail = asString(params.detail).trim()
-        const diff = ok ? lineDiffLabel(params) : ''
-        const suffix = [target, diff].filter(Boolean).join(', ')
-        const doneText = ok
-          ? (suffix ? `${toolName} completado (${suffix})` : `${toolName} completado`)
-          : errorDetail ? `${toolName} fallo: ${errorDetail}` : `${toolName} fallo`
+        // E1.5: mismo formato que usa main para guardar los pasos (src/shared/agent-event-text.ts).
+        const doneText = formatToolDoneStep(params)
         setToolStatus(doneText)
         pushTurnStep(doneText)
       }
@@ -2523,7 +2361,7 @@ function ChatPanel(props: ChatPanelProps) {
       asString(params.id) ||
       asString(item.id) ||
       asString(event.id) ||
-      'assistant-current'
+      fallbackMessageId()
     const turnKey =
       asString(params.turnId) ||
       asString(params.turn_id) ||
@@ -2599,15 +2437,18 @@ function ChatPanel(props: ChatPanelProps) {
       if (partialText) {
         appendAssistantMessage(
           workspace,
-          turnKey || `assistant-turn-${Date.now()}`,
+          itemMessageKey,
           `${partialText}\n\n_[Detenido por el usuario]_`,
           'replace',
           stepsSoFar
         )
       } else {
-        appendSystemMessage(workspace, 'Turno detenido por el usuario.')
+        appendSystemMessage(workspace, 'Turno detenido por el usuario.', asString(noticeIds.stopped))
       }
-      if (isOwnChat) assistantOutputSeenRef.current = false
+      if (isOwnChat) {
+        assistantOutputSeenRef.current = false
+        fallbackMessageIdRef.current = null
+      }
       if (isOwnChat) setAgentState('connected')
       return
     }
@@ -2628,7 +2469,7 @@ function ChatPanel(props: ChatPanelProps) {
       if (assistantText) {
         appendAssistantMessage(
           workspace,
-          turnKey || `assistant-turn-${Date.now()}`,
+          itemMessageKey,
           assistantText,
           'replace',
           stepsSoFar
@@ -2639,7 +2480,10 @@ function ChatPanel(props: ChatPanelProps) {
       }
 
       // Turno ya evaluado: el proximo (inyectado o reproducido, sin runTurn ni turn/started) no hereda su marca.
-      if (isOwnChat) assistantOutputSeenRef.current = false
+      if (isOwnChat) {
+        assistantOutputSeenRef.current = false
+        fallbackMessageIdRef.current = null
+      }
       if (isOwnChat) setAgentState('connected')
       return
     }
@@ -2686,7 +2530,10 @@ function ChatPanel(props: ChatPanelProps) {
     ) return 'Conecta tu cuenta ChatGPT para usar Codex.'
 
     if (activeProvider.authMode === 'api-key' && !activeProvider.apiKey?.trim()) {
-      return 'Falta la API key.'
+      // E1.8 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.8): la clave existe pero no se pudo descifrar.
+      return activeProvider.apiKeyUnreadable
+        ? 'La API key guardada de esta conexión no se pudo descifrar (la clave de cifrado de este perfil cambió). Volvé a cargarla en Configuración → Conexiones.'
+        : 'Falta la API key.'
     }
 
     if (
@@ -2752,53 +2599,72 @@ function ChatPanel(props: ChatPanelProps) {
    *  corromperia el chat que se esta mostrando AHORA (el mismo tipo de bug
    *  que motivo isOwnChat en handleAgentEvent). Se descarta en silencio: el
    *  efecto de cambio de chat que SI gano la carrera ya disparo su propio
-   *  attachToChat() con el chatId correcto. */
+   *  attachToChat() con el chatId correcto.
+   *
+   *  E1.5 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.3): main ya no devuelve eventos para reproducir
+   *  sino una FOTO -- los mensajes del chat leidos de la base (main guarda la salida de los turnos) y el estado vivo
+   *  (turno en curso con sus pasos, aprobaciones pendientes, plan). Antes, descartar la respuesta por la carrera de
+   *  arriba perdia los eventos (main ya habia vaciado su eventLog); ahora no se pierde nada: todo esta en la base y
+   *  la proxima foto lo trae. Los eventos que llegan mientras se espera la foto se encolan (gateSessionEvent) y se
+   *  aplican despues, solo los posteriores a ella (`eventSeq` > `seq`). */
   async function attachToChat(targetChatId: string): Promise<void> {
     setToolStatus('')
     resetTurnSteps()
     setApproval(null)
+    setToolApproval(null)
     setComputerUseActive(false)
     setBrowserControlActive(false)
 
-    const snapshot = await api.attachToChat(targetChatId)
-    if (activeChatIdRef.current !== targetChatId) return
+    const ticket = eventGate().beginAttach(targetChatId)
+    let snapshot: ChatAttachSnapshot
+    try {
+      snapshot = await api.attachToChat(targetChatId)
+    } catch (error) {
+      eventGate().failAttach(ticket) // sin foto: lo encolado se aplica tal cual (mejor esfuerzo, como antes de E1.5)
+      throw error
+    }
+    if (activeChatIdRef.current !== targetChatId) {
+      eventGate().abandonAttach(ticket) // nada se pierde: esta en la base y la proxima foto lo trae
+      return
+    }
 
+    setMessagesFor(targetChatId, () => snapshot.messages.map(toChatMessage))
     setAgentRuntime(snapshot.activeRuntime ?? '')
     setAgentState(snapshot.activeRuntime ? 'connected' : 'idle')
     setAgentError('')
     setToolTrustActive(snapshot.toolTrustSession)
+    setPlanModeActive(snapshot.planMode.active)
+    setPlanModeEnforced(snapshot.planMode.enforced)
 
-    for (const event of snapshot.events) {
-      switch (event.channel) {
-        case 'agent:event':
-          handleAgentEvent(event.payload)
-          break
-        case 'agent:toolApproval':
-          setToolApprovalTrust(false)
-          setToolApproval(event.payload as unknown as ToolApprovalRequest)
-          break
-        case 'agent:toolTrust':
-          setToolTrustActive(Boolean(event.payload.active))
-          break
-        case 'agent:computerUse':
-          // Familia A nunca se activa en segundo plano (detachPanelFromChat()
-          // la fuerza a false apenas este panel deja de mostrar el chat) --
-          // este case queda por completitud/simetria con los otros 4
-          // canales de sesion, nunca deberia reproducir active:true en la
-          // practica.
-          setComputerUseActive(Boolean(event.payload.active))
-          break
-        case 'agent:browserControl':
-          setBrowserControlActive(Boolean(event.payload.active))
-          break
-        case 'agent:planMode':
-          setPlanModeActive(Boolean(event.payload.active))
-          setPlanModeEnforced(Boolean(event.payload.enforced))
-          break
-        default:
-          break
+    // La vigilancia del turno es de ESTE chat: la del chat anterior (sus temporizadores apuntan a el) se apaga siempre.
+    clearTurnWatch()
+    if (snapshot.turn) {
+      startTurnWatch(targetChatId, true)
+      if (snapshot.turn.startedAt !== null) turnStartRef.current = snapshot.turn.startedAt
+      turnStepsRef.current = [...snapshot.turn.steps]
+      setTurnSteps(turnStepsRef.current)
+      assistantOutputSeenRef.current = snapshot.turn.outputMessageId !== null
+      // Herramienta en curso: misma pausa de la vigilancia que con el evento 'start' (el backstop absoluto sigue).
+      if (snapshot.turn.activeTool) {
+        pauseTurnWatch()
+        setToolStatus(snapshot.turn.activeTool)
       }
     }
+    const approvalRequest = snapshot.pendingApprovals[snapshot.pendingApprovals.length - 1]
+    if (approvalRequest) {
+      setToolApprovalTrust(false)
+      setToolApproval(approvalRequest)
+    }
+    if (snapshot.pendingServerRequest) {
+      setApproval({
+        requestId: snapshot.pendingServerRequest.requestId,
+        method: snapshot.pendingServerRequest.method,
+        params: snapshot.pendingServerRequest.params
+      })
+    }
+
+    // Recien con la foto aplicada: los eventos encolados posteriores a ella se aplican encima, en orden.
+    eventGate().completeAttach(ticket, snapshot.seq)
   }
 
   async function connectAgent(): Promise<boolean> {
@@ -2881,10 +2747,8 @@ function ChatPanel(props: ChatPanelProps) {
       const message = String(error)
       setAgentState('error')
       setAgentError(message)
-      setMessagesFor(activeChat.id, current => [
-        ...current,
-        { id: crypto.randomUUID(), role: 'system', text: `ERROR: ${message}` }
-      ])
+      // E1.5: guardado (antes solo en memoria): el attach relee los mensajes de la base.
+      appendSystemMessage(activeChat.id, `ERROR: ${message}`)
     }
   }
 
@@ -3022,9 +2886,22 @@ function ChatPanel(props: ChatPanelProps) {
     if (index < 0) return
     const truncated = currentMessages.slice(0, index)
     setMessagesFor(chatIdForEdit, () => truncated)
-    void window.universalAgent.deleteChatMessagesFrom(chatIdForEdit, message.id)
     setPrompt(message.text)
     textareaRef.current?.focus()
+    await rewriteChatFrom(chatIdForEdit, message.id)
+  }
+
+  /** E1.6 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.2, regla 6): main cancela el turno en curso de
+   *  ese chat, espera a que termine y recien borra (antes el borrado no esperaba y el parcial del turno cancelado
+   *  podia volver a aparecer). Despues se relee la base (la foto de attachToChat): nada de lo que el turno cancelado
+   *  haya agregado mientras tanto queda en pantalla. */
+  async function rewriteChatFrom(chatIdToRewrite: string, fromMessageId: string): Promise<void> {
+    try {
+      await window.universalAgent.deleteChatMessagesFrom(chatIdToRewrite, fromMessageId)
+    } catch (error) {
+      setAgentError(String(error))
+    }
+    if (activeChatIdRef.current === chatIdToRewrite) await attachToChat(chatIdToRewrite)
   }
 
   async function regenerateFrom(message: ChatMessage): Promise<void> {
@@ -3042,7 +2919,7 @@ function ChatPanel(props: ChatPanelProps) {
     const keptWithUser = currentMessages.slice(0, userIndex + 1)
 
     setMessagesFor(chatIdForRegen, () => keptWithUser)
-    void window.universalAgent.deleteChatMessagesFrom(chatIdForRegen, message.id)
+    await rewriteChatFrom(chatIdForRegen, message.id)
 
     const lightweightAttachments = runtimeAttachments(userMessage.attachments ?? [])
     const outboundText = [userMessage.text, attachmentSummary(lightweightAttachments)].filter(Boolean).join('\n\n')
@@ -3230,19 +3107,20 @@ function ChatPanel(props: ChatPanelProps) {
   // Registro de listeners de esta sesion -- una sola vez por instancia
   // (panelId estable durante toda la vida del panel).
   useEffect(() => {
-    const stopAgent = api.onAgentEvent(handleAgentEvent)
-    const stopIncomingMessage = api.onIncomingMessage(handleIncomingMessage)
-    const stopToolApproval = api.onToolApprovalRequest(request => {
+    // E1.5: todos los canales de sesion pasan por gateSessionEvent() (deduplicacion por eventSeq + cola del attach).
+    const stopAgent = api.onAgentEvent(event => gateSessionEvent(event, () => handleAgentEvent(event)))
+    const stopIncomingMessage = api.onIncomingMessage(message => gateSessionEvent(message, () => handleIncomingMessage(message)))
+    const stopToolApproval = api.onToolApprovalRequest(request => gateSessionEvent(request, () => {
       setToolApprovalTrust(false)
       setToolApproval(request)
-    })
-    const stopToolTrust = api.onToolTrustChanged(state => setToolTrustActive(state.active))
-    const stopComputerUse = api.onComputerUseChanged(state => setComputerUseActive(state.active))
-    const stopBrowserControl = api.onBrowserControlChanged(state => setBrowserControlActive(state.active))
-    const stopPlanMode = api.onPlanModeChanged(state => {
+    }))
+    const stopToolTrust = api.onToolTrustChanged(state => gateSessionEvent(state, () => setToolTrustActive(state.active)))
+    const stopComputerUse = api.onComputerUseChanged(state => gateSessionEvent(state, () => setComputerUseActive(state.active)))
+    const stopBrowserControl = api.onBrowserControlChanged(state => gateSessionEvent(state, () => setBrowserControlActive(state.active)))
+    const stopPlanMode = api.onPlanModeChanged(state => gateSessionEvent(state, () => {
       setPlanModeActive(state.active)
       setPlanModeEnforced(state.enforced)
-    })
+    }))
 
     return () => {
       stopAgent()
@@ -4530,8 +4408,8 @@ export default function App() {
   // directo del closure (openChatInPanel()/setPendingAutoConnect() usan
   // siempre la forma funcional de setState).
   useEffect(() => {
-    const stop = window.universalAgent.onPanelOpenAndConnectRequest(({ requestId, chatId }) => {
-      handlePanelOpenAndConnectRequest(requestId, chatId)
+    const stop = window.universalAgent.onPanelOpenAndConnectRequest(({ requestId, chatId, connect }) => {
+      handlePanelOpenAndConnectRequest(requestId, chatId, connect !== false)
     })
     return () => stop()
   }, [])
@@ -4549,6 +4427,12 @@ export default function App() {
   // Acceso remoto F0 (docs/_experiments/remote-control/CONTRACT.md): estado del puente de red, empujado por main en
   // cada cambio (dispositivo conectado, solicitud de emparejamiento, revocacion). Mismo patron de listener de SHELL.
   const [remoteStatus, setRemoteStatus] = useState<RemoteAccessStatus | null>(null)
+  // E1.8: claves guardadas que main no pudo descifrar (se conservan; ver settings-store.ts).
+  const [secretWarningDismissed, setSecretWarningDismissed] = useState(false)
+  const unreadableSecretLabels = [
+    ...settings.providers.filter(provider => provider.apiKeyUnreadable && !provider.apiKey).map(provider => `API key de «${provider.name}»`),
+    ...(settings.integrations?.tavily?.apiKeyUnreadable && !settings.integrations.tavily.apiKey ? ['API key de Tavily'] : [])
+  ]
   const [remotePairing, setRemotePairing] = useState<{ url: string; svg: string; expiresAt: number } | null>(null)
   useEffect(() => {
     let alive = true
@@ -4885,8 +4769,15 @@ export default function App() {
    *  limpio de una -- no hay paso 2 que esperar. Paso 2: le pide a ESE
    *  panel especifico que se conecte solo (autoConnectRequestId), y la
    *  propia ChatPanel reporta el resultado real via
-   *  handleAutoConnectResult() cuando termina. */
-  function handlePanelOpenAndConnectRequest(requestId: string, chatId: string): void {
+   *  handleAutoConnectResult() cuando termina.
+   *
+   *  E1.1 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.7): con
+   *  `connect === false` el chat ya tiene una sesion conectada en segundo
+   *  plano -- solo se abre el panel (su agent:attach lo muestra conectado),
+   *  sin connectAgent(), que empieza con disconnectSession() y le borraria
+   *  hilo, confianza y modo plan. Se responde apenas se abre; main espera
+   *  por su cuenta a que el panel quede mostrando el chat. */
+  function handlePanelOpenAndConnectRequest(requestId: string, chatId: string, connect = true): void {
     const panelId = openChatInPanel(chatId)
     if (!panelId) {
       void window.universalAgent.respondPanelOpenAndConnect({
@@ -4894,6 +4785,10 @@ export default function App() {
         success: false,
         error: `Ya hay ${MAX_PANELS} paneles abiertos -- el maximo. No se pudo auto-abrir uno mas.`
       })
+      return
+    }
+    if (!connect) {
+      void window.universalAgent.respondPanelOpenAndConnect({ requestId, success: true, panelId })
       return
     }
     setPendingAutoConnect(current => ({ ...current, [panelId]: requestId }))
@@ -6043,6 +5938,21 @@ export default function App() {
             app (presets/effortOptions arriba) de nunca mostrar un control
             vacio. Poblada por backgroundActivity (ver el useEffect de
             onBackgroundActivityChanged mas arriba). */}
+        {/* E1.8 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.8): claves guardadas que no se pudieron
+            descifrar al arrancar. Antes se borraban en silencio y solo aparecia "Falta la API key"; ahora se conservan
+            y se avisa una vez, visible aunque Configuracion este cerrada. */}
+        {unreadableSecretLabels.length > 0 && !secretWarningDismissed && (
+          <div className="secret-warning" role="alert">
+            <strong>No se pudieron descifrar {unreadableSecretLabels.length === 1 ? 'una clave guardada' : `${unreadableSecretLabels.length} claves guardadas`}</strong>
+            <span>{unreadableSecretLabels.join(', ')}.</span>
+            <span>La clave de cifrado de este perfil cambió (un cierre abrupto en el primer arranque, o el perfil vino de otra cuenta o PC). No se borraron: volvé a cargarlas.</span>
+            <div className="settings-actions-row">
+              <button onClick={() => { setSettingsOpen(true); setSecretWarningDismissed(true) }}>Abrir Configuración</button>
+              <button onClick={() => setSecretWarningDismissed(true)}>Cerrar</button>
+            </div>
+          </div>
+        )}
+
         {/* Acceso remoto F0: position:fixed a proposito (fuera del flujo de la grilla del sidebar, y visible aunque
             el sidebar este contraido o Configuracion cerrada). La confirmacion del emparejamiento vive en la PC: solo
             se acepta si los 6 digitos coinciden con los que muestra el telefono. */}
@@ -6523,6 +6433,9 @@ export default function App() {
                           <span>{identity.name}</span>
                           <MethodPill provider={provider} />
                           <small>{providerConnectionSubtitle(provider)}</small>
+                          {provider.apiKeyUnreadable && !provider.apiKey && (
+                            <small className="secret-unreadable">⚠ API key ilegible: editá la conexión y volvé a cargarla.</small>
+                          )}
                         </div>
                         <div className="connection-actions">
                           <button
@@ -6676,6 +6589,9 @@ export default function App() {
                                   onChange={event => setEditForm(current => current && { ...current, apiKey: event.target.value })}
                                 />
                               </label>
+                              {provider.apiKeyUnreadable && !editForm.apiKey && (
+                                <p className="settings-hint computer-use-warning">La API key guardada no se pudo descifrar: la clave de cifrado de este perfil cambió (un cierre abrupto en el primer arranque, o el perfil vino de otra cuenta o PC). No se borró; volvé a cargarla para usar esta conexión.</p>
+                              )}
                             </>
                           )}
 
@@ -6891,7 +6807,9 @@ export default function App() {
                     <p className="settings-hint">
                       {settings.integrations?.tavily?.apiKey
                         ? 'Configurada -- web_search/web_fetch estan disponibles.'
-                        : 'Sin configurar -- web_search/web_fetch no aparecen en el catalogo de tools hasta que agregues una API key real de Tavily (tavily.com).'}
+                        : settings.integrations?.tavily?.apiKeyUnreadable
+                          ? 'La API key guardada no se pudo descifrar: la clave de cifrado de este perfil cambió (un cierre abrupto en el primer arranque, o el perfil vino de otra cuenta o PC). No se borró; volvé a cargarla para usar esta conexión.'
+                          : 'Sin configurar -- web_search/web_fetch no aparecen en el catalogo de tools hasta que agregues una API key real de Tavily (tavily.com).'}
                     </p>
                     <div className="settings-actions-row">
                       <input
@@ -7050,6 +6968,9 @@ export default function App() {
                           ? <>Encendido en <code>https://{remoteStatus.bindAddress}:{remoteStatus.port}</code> — huella del certificado <code>{remoteStatus.pin?.slice(0, 16)}…</code></>
                           : 'Apagado. Se enciende a mano y se apaga solo al cerrar Amatista.'}
                       </p>
+                      {remoteStatus.running && remoteStatus.identityReplaced && (
+                        <p className="settings-hint computer-use-warning">La clave guardada del certificado no se pudo descifrar (la clave de cifrado de este perfil cambió): se generó una nueva. Los teléfonos emparejados ya no la reconocen: revocalos y volvé a emparejarlos.</p>
+                      )}
                       {remoteStatus.running && remoteStatus.identityPersistent === false && (
                         <p className="settings-hint">Este sistema no ofrece cifrado para guardar la clave del certificado: vale hasta cerrar Amatista y los teléfonos tendrán que volver a emparejarse.</p>
                       )}

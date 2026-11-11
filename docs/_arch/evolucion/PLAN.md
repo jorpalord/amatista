@@ -1,0 +1,81 @@
+# PLAN — Implementación de la ruta de evolución de Amatista
+
+> **Estado:** propuesta de implementación, pendiente de que el usuario resuelva las decisiones de §4; **nada implementado**. Base: Amatista 0.16.0, `master` @ `6a06a35`.
+> **Ruta (qué y por qué):** [`RUTA_EVOLUCION_AMATISTA.md`](../RUTA_EVOLUCION_AMATISTA.md).
+> **Contratos (cómo):** uno por etapa, en esta carpeta. Cada contrato parte del código real, citado por archivo y línea.
+
+## 1. Contratos
+
+| Etapa | Contrato | Entrega principal |
+|---|---|---|
+| 1 | [`CONTRACT_E1_EJECUCION_CONFIABLE.md`](CONTRACT_E1_EJECUCION_CONFIABLE.md) | El motor guarda lo que produce un turno; identidad de ejecución; reproducción sin pérdida; recuperación tras un cierre; arreglo de `send_to_window` |
+| 2 | [`CONTRACT_E2_TAREAS_CON_EVIDENCIA.md`](CONTRACT_E2_TAREAS_CON_EVIDENCIA.md) | Tarea → ejecuciones → cambios → comprobaciones → aceptación humana |
+| 3 | [`CONTRACT_E3_PARALELISMO_AISLADO.md`](CONTRACT_E3_PARALELISMO_AISLADO.md) | Plan con dependencias, sesiones de sub-tarea, worktrees, integración revisable |
+| 4 | [`CONTRACT_E4_EFICIENCIA_MEDIBLE.md`](CONTRACT_E4_EFICIENCIA_MEDIBLE.md) | Consumo con procedencia, métricas para suscripciones, presupuestos, contexto con manifiesto, experimento |
+| 5 | [`CONTRACT_E5_ASISTENTE_REMOTO.md`](CONTRACT_E5_ASISTENTE_REMOTO.md) | Control desde el teléfono con scopes y firma; procedimientos de Windows verificables |
+
+## 2. Hallazgos que ajustan la ruta
+
+Encontrados al revisar el código para escribir los contratos. No cambian el orden de la ruta; agregan trabajo o condiciones.
+
+1. **Costo con suscripciones.** Las 4 conexiones que se usan hoy son por suscripción y no cobran por token; no hay tabla de precios en el código. El objetivo "menor costo por tarea aceptada" se mide con métricas sustitutas (tiempo hasta aceptar, ejecuciones, correcciones, intervenciones, límites) y tokens cuando se informan (E4 §3.2).
+2. **Evidencia según el runtime.** Amatista no ve las herramientas que usan los CLI ni Codex; por eso los cambios los mide Amatista con instantáneas del workspace y las comprobaciones las corre Amatista (E2 §2.1, §4.3, §4.4).
+3. **Ids de mensaje por hora.** `` `${runtime}-${Date.now()}` `` + un upsert que no comprueba el chat pueden hacer que un turno pise el mensaje de otro chat (E1 §2.2).
+4. **Pérdidas en la reproducción.** El `eventLog` se vacía al reconectar aunque el renderer descarte los eventos, y el texto parcial se pierde al cerrar (E1 §2.3, §2.4).
+5. **`trust` no se valida en main.** Una respuesta con `trust` activa la confianza de sesión aunque la aprobación no lo permitiera (E5 R1). Es un arreglo de seguridad que conviene hacer ya, independiente del acceso remoto.
+6. **El paralelismo depende de F2.** Repartir trabajo sin un panel visible por destino es la orquestación hacia sesiones en segundo plano, todavía sin diseñar (E3 §3.2).
+
+## 3. Incrementos y orden
+
+Disciplina de cada incremento (de la ruta): **hallazgo o necesidad → contrato → cambio acotado → prueba específica → no regresión → nueva auditoría.** Cada uno cierra con la suite completa en verde con storage aislado, `npm run typecheck` y `npm run build` limpios, y su registro en `HISTORY.md`/`CONTRACT.md`. Sin fechas ni versiones hasta dimensionar cada uno.
+
+### Bloque 0 — chicos e independientes (se pueden empezar ya)
+
+| Id | Qué | Contrato | Estado |
+|---|---|---|---|
+| E1.1 | `send_to_window`: clave de sesión correcta tras la autoapertura; no cortar un destino en segundo plano | E1 §3.7 | **hecho** (2026-11-11) |
+| E1.2 | Ids de mensaje únicos desde main; upsert atado al chat; transacción | E1 §3.1 | **hecho** (2026-11-11) |
+| E5.0 | Tipo y `allowTrust` por aprobación en main; rechazar `trust` no permitido; clasificar aprobaciones de Codex | E5 §3.4 | **hecho** (2026-11-11) |
+| E3.0a | Descripción MCP de `parallel_ask` desactualizada sobre la cancelación | E3 H4 | **hecho** (2026-11-11) |
+| E5.1 | Prueba con teléfono físico (la ejecuta el usuario) | E5 §4 | pendiente |
+
+### Bloque 1 — ejecución confiable
+
+`E1.3` (ejecuciones y `run/started`/`run/finished` para todos; **hecho**, 2026-11-11) → `E1.4` (main guarda la salida, doble escritura; **hecho**, 2026-11-11) → `E1.5` (el renderer deja de escribir; eventos con secuencia; foto al conectar; **hecho**, 2026-11-11) → `E1.6` (recuperación y cierre; **hecho**, 2026-11-11). `E1.7` (investigación de `safeStorage`/`Local State`; **hecho**, 2026-11-11) → `E1.8` (guardia del primer cifrado y detección sin destrucción de claves ilegibles; **hecho**, 2026-11-11). **Bloque 1 completo.**
+
+### Bloque 2 — tareas con evidencia
+
+`E2.1` → `E2.2` → `E2.3` (consumo; comparte trabajo con `E4.1`) → `E2.4` (decisiones humanas; necesita `E5.0`) → `E2.5` → `E2.6` → `E2.7`.
+
+### Bloque 3 — paralelismo aislado
+
+`E3.0` (resto de correcciones previas) → **decisión F2** → `E3.1` → `E3.2` → `E3.3` → `E3.4` → `E3.5`.
+
+### Bloque 4 — eficiencia medible
+
+`E4.1` y `E4.2` pueden empezar después de `E2.2`. `E4.3` → `E4.4` → `E4.5`. `E4.6` (experimento) al final; la estrategia en paralelo necesita el bloque 3.
+
+### Bloque 5 — control remoto y procedimientos
+
+Después de los bloques 1 y 2 y de `E5.1`: `E5.2` → `E5.3` → `E5.4` → `E5.5` → `E5.6`.
+
+## 4. Decisiones abiertas del usuario (consolidadas)
+
+| # | Decisión | Contrato | Recomendación |
+|---|---|---|---|
+| 1 | Diálogo al cerrar con turnos trabajando | E1 §6.1 | Sí — **decidido: sí** (2026-11-11) |
+| 2 | Frecuencia de guardado del texto en streaming | E1 §6.2 | Como mucho cada 2 s y al terminar cada ítem |
+| 3 | Cómo nace una tarea | E2 §7.1 | El humano la crea; el modelo puede proponerla — **decidido: así** (2026-11-11) |
+| 4 | Registrar ejecuciones de turnos sin tarea | E2 §7.2 | Sí — **decidido: sí**, con retención de 30 días + purga manual para sus eventos (E2 §7.3) (2026-11-11) |
+| 5 | F2: aprobaciones, entrega de resultados y tope de sub-tareas | E3 §6.1 | Aprobaciones en el chat de origen, entrega por persistencia, tope propio de 4 |
+| 6 | Cambios sin commitear al crear worktrees | E3 §6.2 | Exigir árbol limpio por defecto |
+| 7 | Sandbox de implementadores CLI en worktrees | E3 §6.3 | Forzar `workspace-write` |
+| 8 | Tareas del experimento | E4 §5.1 | 5 tareas reales en copias temporales |
+| 9 | Política al alcanzar un presupuesto | E4 §5.2 | Pausar |
+| 10 | `run_command` desde el teléfono | E5 §5.1 | Tratarlo como aprobación dura |
+| 11 | Rechazar aprobaciones duras desde el teléfono | E5 §5.2 | Permitido |
+| 12 | Pánico remoto | E5 §5.4 | Sí |
+
+## 5. Primer paso recomendado
+
+Bloque 0, empezando por `E1.1` (`send_to_window`) y `E5.0` (validación de `trust` en main): son chicos, cada uno tiene una prueba en rojo clara y no dependen de ninguna decisión abierta. **Hechos el 2026-11-11.** `E1.2` y `E3.0a` también hechos. Del bloque 0 solo queda `E5.1` (prueba con teléfono físico, la hace el usuario). `E1.3` a `E1.6` hechos; la decisión 1 de §4 la tomó el usuario (sí al diálogo). `E1.7` hecho: la decisión con evidencia está en el contrato E1 §3.8. `E1.8` (la mitigación que propuso E1.7) también hecho: el bloque 1 está completo. Las decisiones 3 y 4 (y la retención, E2 §7.3) las tomó el usuario: el bloque 2 puede empezar por `E2.1`.

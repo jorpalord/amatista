@@ -2,6 +2,38 @@
 
 > Tareas identificadas pero no ejecutadas todavía. El arquitecto las prioriza.
 
+## ABIERTO — Ruta de evolución de Amatista: contratos escritos, implementación por incrementos (2026-11-11)
+
+La ruta ([`RUTA_EVOLUCION_AMATISTA.md`](RUTA_EVOLUCION_AMATISTA.md)) ya tiene un contrato por etapa y un plan de incrementos en [`evolucion/PLAN.md`](evolucion/PLAN.md). **Implementado:** bloque 0 (salvo `E5.1`, la prueba con teléfono físico) y el bloque 1 completo (`E1.1` a `E1.8`). Decisiones 3 y 4 de `PLAN.md` §4 (y la retención de E2 §7.3) tomadas por el usuario el 2026-11-11: lo siguiente es el bloque 2, empezando por `E2.1`. Sin verificar todavía en la app real: la interfaz de E1.5 a E1.8.
+
+**Defectos reales encontrados al escribir los contratos** (y los primeros resueltos) (comprobados en el código; cada uno tiene su incremento):
+- ~~**Ids de mensaje por hora (E1.2)**~~ **Resuelto (2026-11-11):** ids `msg_<uuid>` desde main, upsert atado al chat (un id ajeno da error en vez de pisar) y guardado en una transacción. Ver `CONTRACT.md` → "E1.2 + E3.0a".
+- ~~**`trust` sin validar en main (E5.0)**~~ **Resuelto (2026-11-11):** main guarda el tipo de cada aprobación y solo una de tipo `session` puede activar la confianza (`resolveToolApproval`, `runtime-state.ts`). Ver `CONTRACT.md` → "E1.1 + E5.0".
+- ~~**Pérdida en la reproducción (E1.5)**~~ **Resuelto (2026-11-11):** al conectar, main devuelve una foto (mensajes de la base + estado vivo) en vez de eventos para reproducir; descartarla por un cambio de chat ya no pierde nada. Eventos numerados y deduplicados; los avisos derivados de eventos, los pasos de herramientas y los pedidos pendientes los guarda main. Ver `CONTRACT.md` → "E1.5".
+- ~~**Texto parcial perdido al cerrar (E1.4, E1.6)**~~ **Resuelto (2026-11-11):** E1.4 hizo que main guarde la salida; E1.6 pregunta al cerrar con turnos trabajando y, al confirmar, los detiene esperando a que guarden el parcial; lo que quede a medias por un cierre abrupto se marca `interrumpido` al arrancar, con su aviso. Ver `CONTRACT.md` → "E1.6".
+- ~~**Editar o regenerar con un turno en curso (E1.6)**~~ **Resuelto (2026-11-11):** el borrado cancela el turno y espera a que termine (o lo descarta: lo que intente guardar después se ignora) antes de borrar; la interfaz relee la base después. Reproducido en prueba: antes, el parcial reaparecía después del punto de edición. Ver `CONTRACT.md` → "E1.6".
+- ~~**`turn/started` solo para Codex (E1.3)**~~ **Resuelto (2026-11-11):** main emite `run/started`/`run/finished` para todos los runtimes (también al terminar con error) y la actividad del acceso remoto los usa. Ver `CONTRACT.md` → "E1.3".
+- **Timeout de Codex (E3.0):** al vencer los 120 s, el turno se da por terminado pero el app-server sigue trabajando (`ipc-agent.ts:462-564`).
+- **"Solo el chat principal orquesta" en el camino API (E3.0):** se cumple escondiendo la herramienta del catálogo; el ejecutor no lo vuelve a comprobar (`api-agent-runtime.ts:1269-1306`).
+- **Plan de `parallel_ask` sin atar a la aprobación en el camino CLI (E3.2):** el pipe acepta las asignaciones que reenvía el proceso MCP (`mcp-approval-pipe.ts:344-348`).
+- ~~**Descripción MCP desactualizada (E3.0a)**~~ **Resuelto (2026-11-11):** la descripción ya dice que cancelar el origen cancela las sub-tareas, con una prueba nueva de la cascada.
+- **`scopes` del acceso remoto sin comprobar (E5.2):** se guardan pero el servidor no los mira (`remote-devices.ts:20`).
+- ~~**Documentación de F0 desactualizada (E5.0)**~~ **Resuelto (2026-11-11):** `docs/_experiments/remote-control/` cita los commits.
+
+## RESUELTO — Una API key que no se puede descifrar se borra en silencio al arrancar (encontrado en E1.7, 2026-11-11)
+
+> **Resuelto (2026-11-11), E1.8:** el cifrado ilegible se conserva en cada guardado hasta que el usuario cargue otra clave (o vacíe Tavily, o borre la conexión); la conexión queda marcada y la interfaz avisa (aviso al arrancar, tarjeta de la conexión, formulario, Tavily, motivo claro al intentar usarla). Además, dentro de la ventana del primer arranque se espera a que la clave maestra esté en `Local State` antes de cifrar. Ver `CONTRACT.md` → "E1.8".
+
+`decryptSecret` (`settings-store.ts`) devuelve `undefined` si `safeStorage` no puede descifrar, sin avisar; y el arranque (`index.ts`) hace `saveSettings(settings)` enseguida, que escribe el proveedor **sin** `encryptedApiKey`: el cifrado original desaparece del `settings.json` (igual con la clave de Tavily). El usuario solo ve "Falta la API key". Causas posibles: un perfil nuevo muerto en los primeros ~10 s del primer arranque (medido en E1.7), un perfil copiado a otra cuenta o PC, `Local State` borrado o dañado. Hoy no afecta a la instalación del usuario (sus claves se descifran). Mitigación decidida en E1.7 (contrato E1 §3.8): incremento **`E1.8`** — guardia del primer cifrado + conservar el cifrado, marcar la conexión y avisar. Pendiente de aprobación.
+
+## ABIERTO — Intermitencias en la suite de regresión (vistas el 2026-11-11: 2 de 6 corridas en E1.3, 1 de 4 en E1.4, 2 de 4 en E1.5)
+
+Encontradas al verificar E1.3; ninguna pasa por el código de E1.3 y ambos archivos pasan aislados.
+- **`remote-access.test.ts`, "turno sin panel en la PC…":** espera los eventos con pausas fijas de 300 ms sobre HTTPS (la reanudación, la copia del `eventLog` y el `resync`); con la suite cargada no alcanzan. En E1.5 falló 2 veces en 4 corridas completas y 1 en 5 corridas del archivo solo (las otras 4 seguidas, 10/10); en una corrida falló en cambio "lista blanca…" con `ECONNRESET` del TLS. Arreglo propuesto: esperar el evento (con tiempo máximo) en vez de una pausa fija.
+- **`git-atomic-queue.test.ts` (visto en E1.5):** una vez, con la máquina cargada (70 s en vez de 16 s), un `git commit` falló y dejó `.git/HEAD.lock`, y las escrituras siguientes fallaron por el lock. Aislado pasa. No toca código de la ruta de evolución.
+- **`workspace-junction-confinement.test.ts` (visto en E1.4):** murió de golpe (falla a nivel de archivo a los 333 ms, ninguna prueba ejecutada) y dejó su carpeta temporal con junctions; aislado pasa 3/3. Mismo patrón que el caso siguiente.
+- **`toctou-write-file.test.ts`:** el proceso terminó con error **sin ninguna salida** y sin borrar su carpeta temporal (`amatista-regression-toctou-ws-*`), lo que es consistente con un proceso matado desde afuera. **Hipótesis sin confirmar:** `cleanupFixture()` (`tests/regression/_support/orphan-fixture.ts`) mata por PID a los nietos "que sobrevivieron" y solo comprueba que el PID exista; si el nieto ya había muerto y Windows reasignó ese PID a otro proceso de la suite (que corre en paralelo), lo mata. Arreglo propuesto: comprobar que el PID siga siendo el mismo proceso (hora de creación o línea de comando) antes de matarlo.
+
 ## RESUELTO — Procesos huérfanos en Windows: cortar un CLI, Codex, un servidor MCP o la terminal dejaba vivos a sus hijos
 
 **Resuelto (2026-09-24):** `killProcessTree()` (`src/main/process-tree.ts`, nuevo) corta el árbol completo con `taskkill /T /F` en los 4 puntos de corte con hijos (`CliAgentRuntime`, `RpcStdioClient`, `TerminalManager`, respaldo de `LspClient.shutdown()`), y el cierre de la app espera a que terminen antes de `app.quit()`. Encontrado en uso real: 2 vigilantes `tail -F | grep` de un Claude CLI seguían vivos 2 días después (matados a mano). Verificado con reproducción, tests en rojo y después en verde, y una simulación del cierre. Detalle en `CONTRACT.md` → "Fix real — cortar un proceso hijo con TODO su árbol…".
@@ -83,7 +115,9 @@ Queda, no bloqueante:
 2. ¿Qué mecanismo de revisión y aprobación tendría antes de que algo llegue a producción?
 3. ¿Qué diferencia real tendría con seguir usando Claude Code (o esta misma forma de trabajo) como se viene haciendo?
 
-## ABIERTO — `send_to_window` falla con "Agente no conectado" cuando el chat destino no está abierto en un panel (bug previo, desde F0)
+## RESUELTO — `send_to_window` falla con "Agente no conectado" cuando el chat destino no está abierto en un panel (bug previo, desde F0)
+
+> **Resuelto (2026-11-11, incremento E1.1):** causa confirmada y reproducida en una prueba (con el código anterior falla con "Agente no conectado."). La clave de sesión tras la auto-apertura es el chatId; un destino en segundo plano ocupado ya no se reconecta (cortaba su turno) y uno libre se abre sin reconectar. Ver `CONTRACT.md` → "E1.1 + E5.0" y `tests/regression/send-to-window-auto-open.test.ts`.
 
 Encontrado en la verificación de "Herramientas compuestas para CLI" (2026-09-23), como no-regresión de las tools ya proxeadas. Desde Claude Code, `send_to_window` hacia un chat que no está abierto muestra el diálogo, se aprueba, y devuelve `Fallo el turno en la ventana destino: Agente no conectado.` **No es una regresión:** el build de `HEAD` sin ese cambio (stash reversible) da exactamente el mismo error.
 
@@ -862,6 +896,8 @@ No investigado, no diseñado en detalle, no implementado — prioridad baja, par
 
 ## Sin priorizar, prioridad a definir — `wireCli()` no reenvía actividad real de tool calls (pausa del watchdog, Fix 1, no cubre runtimes CLI)
 
+> **Actualización (2026-11-11):** la pregunta 1 tiene respuesta parcial: en el camino `stream-json` (Claude con imágenes) llegan las líneas `assistant` y `rate_limit_event`, pero el código las descarta (`cli-agent-runtime.ts:842-852`). La evidencia de la etapa 2 no depende de esto: Amatista mide los cambios y corre las comprobaciones por su cuenta ([`evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md`](evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md) §2.1, §4.3).
+
 Alcance explícitamente dejado afuera del fix real de pausa/backstop del watchdog (`docs/_arch/verify_watchdog_and_reconnect_ux_design.md`, `docs/_arch/CONTRACT.md` → "Fix real — pausa/backstop del watchdog..."), por pedido explícito del usuario ("ESCOPE: solo runtimes API por ahora").
 
 **El gap real, confirmado con código durante la investigación de diseño**: `wireApi()` (`runtime-state.ts`) escucha `runtime.on('toolStatus', ...)` de `ApiAgentRuntime` y lo reenvía como el evento real `item/toolCall/status` que el renderer usa para pausar/reanudar el watchdog (Fix 1). `wireCli()` (mismo archivo) **solo** escucha `runtime.on('log', ...)` — confirmado con grep que `CliAgentRuntime` (`cli-agent-runtime.ts`) nunca emite `'toolStatus'`, únicamente `'log'` (stdout/stderr crudo del proceso `claude`/`agy`). Consecuencia real: un turno CLI (Claude Code/Antigravity por suscripción) no genera **ningún** evento real entre `turn/started` y el resultado final — todo el trabajo interno de tools que el binario CLI hace por su cuenta (invisibles para Amatista, son tools nativas del CLI, no las de `tool-registry.ts`) queda opaco. El watchdog normal (sin pausar, ya que nunca hay nada que pausar) sigue siendo la única protección real para estos runtimes — funcionalmente equivalente a como se comportaba ANTES del Fix 1 para todos los runtimes, sin regresión, pero también sin la mejora real que sí tienen los runtimes API ahora.
@@ -879,11 +915,17 @@ Dejado fuera a propósito en `docs/_arch/verify_subscription_orchestrator_design
 
 > **Actualización (orquestación por suscripción, `docs/_arch/CONTRACT.md` → "Orquestación por suscripción...")**: esta fase cerró UN caso puntual dentro de este mismo gap — mientras un turno CLI espera a que `send_to_window`/`parallel_ask` terminen de correr en otro panel, el handler del puente (`mcp-approval-pipe.ts`) emite `item/toolCall/status` DIRECTO vía `sendSessionEvent()`, sin pasar por `wireCli()`/`CliAgentRuntime` en absoluto (el origen del evento es el propio proceso `main`, que ya conoce el `panelId` de origen por el request del pipe — no depende de que el binario `claude`/`agy` exponga nada nuevo). Confirmado real en la verificación en vivo (Caso 5): `turnWatchdogSeconds:20` con un destino que tardó ~40s reales, `agentState` nunca salió de `'connected'` durante la espera. **Esto NO resuelve el gap general de este ítem** — la actividad interna del propio CLI (sus tools nativas Read/Bash/etc., invisibles para Amatista) sigue sin ningún evento intermedio real, cubierta solo por el watchdog normal + backstop, exactamente como este ítem ya documentaba antes de esta fase. `wireCli()`/`CliAgentRuntime` siguen sin tocar.
 
-## Sin priorizar — qué pasa visualmente si se cierra la app con turnos de fondo corriendo
+## RESUELTO — qué pasa visualmente si se cierra la app con turnos de fondo corriendo
+
+> **Resuelto (2026-11-11), E1.6:** con turnos trabajando, cerrar la ventana pregunta "Hay N turnos trabajando. ¿Cerrar igual?" (decisión del usuario: sí); "Cerrar igual" los detiene esperando a que guarden el parcial y cierren su ejecución como `cancelado`. Ver `CONTRACT.md` → "E1.6".
+
+> **Propuesta (2026-11-11):** diálogo "Hay N turnos trabajando. ¿Cerrar igual?" y guardado del texto parcial por main al cancelar; [`evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md`](evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md) §3.5, incremento **E1.6**. Pendiente de decisión del usuario (`evolucion/PLAN.md` §4, decisión 1).
 
 Hallazgo lateral, NO resuelto por F1 del rediseño de sesiones (`docs/_arch/CONTRACT.md` → "F1 del rediseño de sesiones en segundo plano", ya implementado y verificado real: badge/notificación OS/vista agregada para chats trabajando sin panel visible). Hoy `disconnectAllSessions()` mata todos los turnos de fondo sin ningún aviso al cerrar la app (comportamiento pre-existente, sin cambios en F0 ni en F1) — no evaluado si merece un diálogo de confirmación real ("hay N chats trabajando en segundo plano, ¿cerrar igual?") o si el fail-safe silencioso actual es aceptable. No pedido todavía.
 
 ## F2 del rediseño de sesiones en segundo plano — orquestación cross-chat hacia sesiones en background
+
+> **Propuesta de respuesta a las 3 preguntas (2026-11-11):** [`evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md`](evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md) §3.2 (aprobaciones en el chat de origen, entrega por persistencia desde el motor, tope propio de sub-tareas). Es requisito de la etapa 3. Pendiente de decisión del usuario (`evolucion/PLAN.md` §4, decisión 5).
 
 `send_to_window`/`parallel_ask` (`parallel-orchestrator.ts`/`cross-window-messaging.ts`) siguen exigiendo, a propósito, que el destino tenga un panel VISIBLE ahora mismo (guard `session.visiblePanelId` agregado en F0 para no adelantar esto sin diseñarlo) — con el rekey de F0 ya hecho, técnicamente sería alcanzable repartir sub-tareas/mensajes a un chat corriendo puramente en segundo plano, pero eso trae preguntas de diseño reales sin resolver:
 

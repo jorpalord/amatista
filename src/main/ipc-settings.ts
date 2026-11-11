@@ -13,9 +13,15 @@ import { unlinkSync } from 'node:fs'
 import path from 'node:path'
 import { getAppDataSubdir } from './app-paths'
 import { saveSettings } from './settings-store'
+import { waitForSafeStorageKeyOnDisk } from './safe-storage-guard'
 import { sanitizeSettings } from './settings-provisioning'
 import { disconnectAllSessions, sessionRegistry, settings, setSettings } from './runtime-state'
 import type { AppSettings } from '../shared/types'
+
+/** E1.8: el guardado lleva alguna clave para cifrar (API key de una conexion o de Tavily). */
+function hasSecretsToEncrypt(next: AppSettings): boolean {
+  return next.providers.some(provider => Boolean(provider.apiKey?.trim())) || Boolean(next.integrations?.tavily?.apiKey?.trim())
+}
 
 export function registerSettingsIpc(): void {
   ipcMain.handle('settings:resetLocalState', () => {
@@ -123,7 +129,10 @@ export function registerSettingsIpc(): void {
     target[key] = source[key]
   }
 
-  ipcMain.handle('settings:save', (_event, nextSettings: AppSettings) => {
+  ipcMain.handle('settings:save', async (_event, nextSettings: AppSettings) => {
+    // E1.8 (contrato E1 §3.8): una clave nueva cifrada antes de que la clave maestra este en `Local State` se pierde
+    // si la app muere en los primeros ~10 s de un perfil nuevo. Dentro de esa ventana se espera; fuera, no espera.
+    if (hasSecretsToEncrypt(nextSettings)) await waitForSafeStorageKeyOnDisk()
     const sanitized = sanitizeSettings(nextSettings)
     const merged: AppSettings = { ...settings }
     for (const key of Object.keys(SETTINGS_FIELD_OWNER) as Array<keyof AppSettings>) {

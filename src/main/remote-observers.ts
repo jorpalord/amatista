@@ -63,9 +63,22 @@ function sanitize(value: unknown, depth: number): unknown {
   }
   return value
 }
-/** Aprobacion pendiente: SOLO el titulo completo (decision del usuario), sin id de respuesta ni detalle. */
+/** Aprobacion pendiente: SOLO el titulo completo (decision del usuario), sin id de respuesta ni detalle.
+ *  E5.0: los pedidos de Codex (`serverRequest`: aprobaciones de comandos/cambios, elicitaciones) viajan como
+ *  `agent:event` y antes pasaban con su `id` y sus `params` (el comando, por ejemplo) -- se reducen al mismo
+ *  criterio: que existe un pedido pendiente y de que tipo, sin id ni detalle. Se responden solo en la PC. */
 export function projectForRemote(channel: string, payload: Record<string, unknown>): unknown {
   if (channel === 'agent:toolApproval') return { title: typeof payload.title === 'string' ? payload.title : '' }
+  if (channel === 'agent:event' && payload.kind === 'serverRequest') {
+    const method = typeof payload.method === 'string' ? payload.method : 'server/request'
+    return {
+      kind: 'serverRequest',
+      method,
+      approvalKind: 'codex-server-request',
+      title: `Codex pide aprobacion en la PC (${method})`,
+      ...(typeof payload.chatId === 'string' ? { chatId: payload.chatId } : {})
+    }
+  }
   return sanitize(payload, 0)
 }
 
@@ -91,10 +104,13 @@ function updateActivity(chatId: string, payload: Record<string, unknown>): void 
   if (payload.kind !== 'notification') return
   const method = payload.method
   let changed = false
-  if (method === 'turn/started' && !activity.has(chatId)) {
+  // E1.3: `run/started`/`run/finished` los emite main para TODOS los runtimes (runTurnForWindow) e incluyen los
+  // turnos que terminan con error; antes solo Codex mandaba turn/started y la actividad del telefono no veia el resto.
+  // turn/* se sigue aceptando (Codex lo manda ademas; un inicio repetido no duplica nada).
+  if ((method === 'run/started' || method === 'turn/started') && !activity.has(chatId)) {
     activity.set(chatId, { chatTitle: getChatTitle(chatId) ?? chatId, startedAt: Date.now() })
     changed = true
-  } else if ((method === 'turn/completed' || method === 'turn/cancelled') && activity.has(chatId)) {
+  } else if ((method === 'run/finished' || method === 'turn/completed' || method === 'turn/cancelled') && activity.has(chatId)) {
     activity.delete(chatId)
     changed = true
   }

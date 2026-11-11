@@ -6276,3 +6276,318 @@ En `ipc-agent.ts`, el separador entre el texto de una ronda y el de la siguiente
 **No verificado:** una corrida contra la PWA real de DeepSeek, para no gastar mensajes de la cuenta del usuario ni tocar su storage real. El arreglo llega a la app instalada recién con un instalador nuevo (la 0.15.2 instalada sigue con el parser viejo).
 
 Archivos: `src/main/deepseek-pwa-tool-call.ts`, `src/main/deepseek-pwa-runtime.ts` (`toolResultMessage`), `src/main/ipc-agent.ts`, `tests/regression/deepseek-pwa-tool-call-parser.test.ts`, `tests/regression/deepseek-pwa-loop.test.ts`. Sin commit.
+
+## E1.1 + E5.0 — `send_to_window` entrega al chat correcto tras la auto-apertura, y la confianza de sesión la controla main
+
+Primeros incrementos de la ruta de evolución (`docs/_arch/evolucion/PLAN.md`, bloque 0). Contratos: `evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md` §2.5 y §3.7; `evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md` §2.2 (R1, R2, R3, R11) y §3.4.
+
+### E1.1 — `send_to_window` hacia un chat sin panel abierto
+
+**Causa (confirmada, reproducida en una prueba):** desde F0 `sessionRegistry` se indexa por `chatId`. El camino feliz (`findConnectedPanelForChat`) devolvía la clave del registro, es decir un chatId, aunque la variable se llamara `panelId`. Pero tras la auto-apertura se usaba `autoOpen.panelId`, el id del panel **físico** que devuelve el renderer: `getSession(panelId)` creaba una sesión vacía y `runTurnForWindow` fallaba con "Agente no conectado.".
+
+**Riesgo adicional encontrado al diseñar el arreglo:** si el chat destino ya estaba conectado en segundo plano (sin panel), la auto-apertura le pedía al renderer conectar, y `connectSessionForWindow` empieza con `disconnectSession()`: cortaba un turno en curso y borraba hilo, confianza y modo plan.
+
+**Cambio (`src/main/cross-window-messaging.ts`):**
+- La clave de la sesión destino es siempre el chatId (`targetChatId`); `findConnectedPanelForChat` pasa a llamarse `findConnectedVisibleChat` y documenta que devuelve un chatId.
+- Destino conectado en segundo plano **con un turno en curso** → error "está trabajando en segundo plano", sin pedir nada al renderer.
+- Destino conectado en segundo plano y **libre** → se pide abrir el panel con `connect: false`: el renderer solo abre el panel (sin `connectAgent()`) y main espera a que quede mostrando el chat.
+- Tras abrir, main espera por evento a que el panel muestre el chat (`waitForChatVisible`, nuevo en `runtime-state.ts`, despertado por `attachPanelToChat`) y comprueba que la sesión quedó conectada; si no, error limpio sin sesión fantasma.
+- El guard "nunca se usó" no aplica cuando ya hay una sesión conectada.
+- Renderer y preload: `panel:openAndConnectRequest` lleva `connect`; `handlePanelOpenAndConnectRequest(requestId, chatId, connect)` responde enseguida cuando `connect === false` (`App.tsx`).
+
+### E5.0 — aprobaciones con tipo; `trust` controlado por main
+
+**Defecto (confirmado, reproducido en una prueba):** `agent:toolApproval:respond` activaba la confianza de sesión con cualquier `trust: true`, sin comprobar que esa aprobación la permitiera. En una aprobación dura (Familia A/B, navegador, crear recetas) o de corrida de receta, lo único que lo impedía era que el renderer escondiera el checkbox.
+
+**Cambio:**
+- `shared/types.ts`: `ToolApprovalKind = 'session' | 'recipe-run' | 'hard'`; `ToolApprovalRequest.kind` (opcional, informativo).
+- `runtime-state.ts`: `pendingToolApprovals` guarda `PendingToolApproval { resolve, kind, allowTrust, title, requestedAt }` en vez de solo el resolver; `allowTrust` sale del tipo (solo `'session'`). Nueva `resolveToolApproval(chatId, id, approved, trustRequested)`: activa la confianza solo si `allowTrust`, y devuelve `trustIgnored`. Cancelar y desconectar usan `rejectAllPendingApprovals()`.
+- `ipc-agent.ts`: el handler delega en `resolveToolApproval` y devuelve `{ success, trustIgnored }`.
+- `remote-observers.ts` (R3): los pedidos de Codex (`serverRequest`) llegaban al teléfono con su `id` y sus `params` (el comando, por ejemplo); ahora viajan reducidos a `{ kind, method, approvalKind: 'codex-server-request', title, chatId }`, mismo criterio que "aprobación pendiente: solo el título".
+- R11: la documentación del experimento de acceso remoto decía "sin commit"; ahora cita los commits (`4f84f91`, `5a1430c`, `634a52e`).
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas nuevas en rojo con el código anterior | ✅ Con los archivos de `HEAD` restaurados temporalmente (respaldo con hash, restaurado 10/10): **8 de las 10 pruebas nuevas fallan**. La de auto-apertura falla con el error real del defecto: `'Fallo el turno en la ventana destino: Agente no conectado.'`. Las 2 de control (confianza en una aprobación de sesión, rechazo) pasan en ambas versiones, como corresponde |
+| 2 | Pruebas nuevas en verde | ✅ `tests/regression/send-to-window-auto-open.test.ts` (4): auto-apertura entrega a la sesión del chat y no deja sesión fantasma; destino ocupado en segundo plano no se reconecta ni se corta; destino libre en segundo plano se abre con `connect: false` y el turno corre en la misma sesión; panel abierto sin agente conectado falla limpio. `tests/regression/approval-trust.test.ts` (6): dura y de receta con `trust` no activan la confianza; sesión con `trust` sí (control) y una dura posterior sigue preguntando; rechazar no activa nada; tipo en el pedido y en el evento; proyección de Codex al teléfono |
+| 3 | No-regresión | ✅ Suite completa **152/152** (142 + 10). `composed-tools-cli-pipe.test.ts` se adaptó al nuevo formato de aprobación pendiente (`pending.resolve`). `npm run typecheck` y `npm run build` limpios; los cambios están en `out/main/index.js`, en el chunk `cross-window-messaging-*.js` y en el renderer |
+
+**No verificado:** el camino del renderer con `connect: false` en la app real (requiere un turno real de un modelo que llame a `send_to_window`, con consumo de una cuenta); está cubierto por typecheck y por las pruebas de main que simulan su respuesta.
+
+Archivos: `src/main/cross-window-messaging.ts`, `src/main/runtime-state.ts`, `src/main/ipc-agent.ts`, `src/main/remote-observers.ts`, `src/main/parallel-orchestrator.ts` (comentario), `src/shared/types.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/renderer/src/App.tsx`, `tests/regression/send-to-window-auto-open.test.ts` (nuevo), `tests/regression/approval-trust.test.ts` (nuevo), `tests/regression/composed-tools-cli-pipe.test.ts`, `docs/_experiments/remote-control/{CONTRACT,HISTORY,PENDING}.md`.
+
+## E1.2 + E3.0a — ids de mensaje únicos, guardado atado al chat y atómico; descripción de `parallel_ask` corregida
+
+Incrementos del bloque 0 de la ruta de evolución (`docs/_arch/evolucion/PLAN.md`). Contratos: `evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md` §2.2 y §3.1; `evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md` hallazgos H4 y H8.
+
+### E1.2 — integridad de los mensajes guardados
+
+**Defectos (confirmados y reproducidos en pruebas):**
+1. **Ids por hora:** main armaba el id del mensaje del asistente como `` `${session.activeRuntime}-${Date.now()}` `` (API y CLI) y `` `deepseek-pwa-${Date.now()}` ``. Dos turnos del mismo runtime que terminan en el mismo milisegundo (`parallel_ask`) generan el mismo id.
+2. **Upsert sin chat:** `chat_messages.id` es clave global y `saveChatMessage` hacía `ON CONFLICT(id) DO UPDATE SET text = …` sin mirar el chat: el segundo guardado le pisaba el texto al primer chat y el segundo chat se quedaba sin mensaje.
+3. **Sin transacción:** mensaje, borrado de adjuntos, alta de adjuntos y `updated_at` eran 4 sentencias sueltas; un adjunto rechazado dejaba el mensaje guardado a medias.
+4. **Ids constantes en el renderer:** si un evento no traía id se usaba `'assistant-current'` (el mismo id en todos los turnos y todos los chats), y para el texto al cancelar o terminar, `` `assistant-turn-${Date.now()}` ``.
+
+**Cambio:**
+- `ipc-agent.ts`: `newAssistantMessageId()` = `` `msg_${randomUUID()}` ``, usado en los 3 caminos (DeepSeek PWA, API, CLI). Codex sigue usando el id de turno de su protocolo.
+- `chat-store.ts`: `saveChatMessage` corre en `BEGIN IMMEDIATE … COMMIT` (con `ROLLBACK` ante cualquier error). El upsert agrega `WHERE chat_messages.chat_id = excluded.chat_id`; si no actualiza ninguna fila (el id es de otro chat), lanza "ya pertenece a otro chat" en vez de pisarlo. Comentario desactualizado de `getLastMessageId` corregido.
+- `App.tsx`: un id de respaldo **por turno** (`fallbackMessageIdRef`, `msg_<uuid>`), que se reinicia al empezar y al terminar o cancelar un turno, en lugar de `'assistant-current'` y `assistant-turn-${Date.now()}`. `persistChatMessage` registra en la consola un guardado rechazado en lugar de dejar un rechazo de promesa sin manejar.
+
+### E3.0a — descripción MCP de `parallel_ask`
+
+La descripción que reciben los runtimes CLI decía "Cancelar este turno desde Amatista NO cancela sub-tareas ya despachadas a otros paneles". El código ya las cancela: el pipe le pasa a `runParallelAsk()` el `turnAbortSignal` del origen (`mcp-approval-pipe.ts:567-568`), igual que el camino API. Ahora dice que cancelar el origen también cancela las sub-tareas en curso y que las que no arrancaron quedan canceladas sin ejecutarse (`mcp-lsp-server.ts`). Se agregó la prueba que faltaba de ese comportamiento (H8).
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo con el código anterior | ✅ Con `chat-store.ts` de `HEAD` y los ids por hora restaurados en `ipc-agent.ts` (respaldo con hash, restaurado OK): **fallan 3 de las 4 pruebas de E1.2**: el id repetido en otro chat no se rechaza ("Missing expected exception"), el adjunto rechazado deja el mensaje a medias, y el id del turno sale `'anthropic-api-1794378845825'` en vez de `msg_<uuid>`. La de control (mismo id en el mismo chat se actualiza) pasa en ambas versiones |
+| 2 | Pruebas en verde | ✅ `tests/regression/chat-message-integrity.test.ts` (4) y `tests/regression/parallel-ask-cancel-cascade.test.ts` (1: cancelar el origen cancela la sub-tarea en curso, la de la cola no llega al destino y el destino queda libre; esta última pasa también con el código anterior, porque lo que estaba mal era la descripción) |
+| 3 | No-regresión | ✅ Suite completa **157/157**. `npm run typecheck` y `npm run build` limpios; los cambios están en `out/main/index.js`, en `mcp-lsp-server.cjs` y en el renderer (sin rastros de `'assistant-current'`) |
+
+**No verificado:** los ids de respaldo del renderer en la app real (solo se usan si un evento llega sin id; ningún runtime actual lo hace en el camino normal). La descripción MCP contiene además una afirmación imprecisa sobre la protección contra escrituras concurrentes (solo cubre runtimes API y DeepSeek PWA); queda en el hallazgo H7 de la etapa 3.
+
+Archivos: `src/main/ipc-agent.ts`, `src/main/chat-store.ts`, `src/main/mcp-lsp-server.ts`, `src/renderer/src/App.tsx`, `tests/regression/chat-message-integrity.test.ts` (nuevo), `tests/regression/parallel-ask-cancel-cascade.test.ts` (nuevo).
+
+## E1.3 — cada turno es una ejecución registrada, con eventos `run/started` y `run/finished` para todos los runtimes
+
+Primer incremento del bloque 1 de la ruta de evolución (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md` §2.3 y §3.2; además resuelve el hallazgo R4 de `evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md`.
+
+**Antes:** un turno no tenía identidad ni registro: nada guardaba cuándo empezó, cuándo terminó, con qué motor ni cómo terminó. Main no emitía ningún evento de inicio para los turnos API, CLI ni DeepSeek PWA (solo llegaba `turn/started` desde el protocolo de Codex), y los turnos que terminaban con error no emitían ningún cierre. Consecuencia visible: la actividad del acceso remoto ("este chat está trabajando") no veía esos turnos.
+
+**Cambio:**
+- **Base (`chat-store.ts`):** tablas `task_runs` (id, chat, identidad del motor, ciclo, inicio, fin) y `run_events` (registro append-only con secuencia por ejecución), en el mismo bloque de esquema, sin FK a `chat_sessions` a propósito: registrar nunca puede hacer fallar un turno. `purgeChatSession` las borra junto con el chat, ahora dentro de una transacción. `getChatDatabase()` expone la misma conexión a módulos hermanos.
+- **`run-store.ts` (nuevo):** `beginRun`, `appendRunEvent`, `endRun`, `listRunsForChat`, `listRunEvents`. Cualquier error de la base se registra en la consola y la ejecución sigue sin fila (`persisted: false`).
+- **`runTurnForWindow` (`ipc-agent.ts`):** después de los guards (un turno rechazado no deja fila) abre la ejecución con la identidad del motor tomada de la **sesión** (`engineIdentityOf`: proveedor, tipo, modelo, runtime, sandbox, esfuerzo, modo plan), guarda `session.currentRunId` y emite `run/started`. En el `finally` la cierra con el ciclo real (`terminado`, `cancelado`, `fallido`; `fallido` también si disparó el respaldo de tiempo de main, con el motivo) y emite `run/finished`.
+- **Ajuste respecto del contrato:** el contrato decía `turn/started`/`turn/completed`/`turn/failed`. Se usan eventos propios `run/*` porque el renderer usa los `turn/*` de cada runtime para su estado de turno: un `turn/completed` extra emitido por main dispararía "El turno termino sin texto de assistant" (la bandera de salida se reinicia con el primero). Se comprobó que el renderer ignora los métodos que no conoce sin efectos (ningún comparador coincide y `extractAssistantText` no encuentra texto en esos parámetros). El contrato E1 quedó actualizado.
+- **Actividad remota (`remote-observers.ts`):** `updateActivity` acepta `run/started`/`run/finished` además de los `turn/*` (Codex los sigue mandando; un inicio repetido no duplica nada).
+- **Tipos (`shared/types.ts`):** `RunLifecycle`, `EngineIdentity`, `StoredRun`. **Sesión:** `currentRunId`.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo sin el cambio | ✅ Con los cambios de E1.3 de `ipc-agent.ts` y `remote-observers.ts` deshechos temporalmente (respaldo con hash, restaurado OK): fallan **5**: las 4 de ejecuciones (funcionalidad nueva) y **"un turno de un runtime API aparece como actividad mientras corre"**, el defecto real. La de "un turno con error deja de figurar" pasa también sin el cambio, porque sin él ese turno nunca llegaba a figurar como activo |
+| 2 | Pruebas en verde | ✅ `tests/regression/run-lifecycle.test.ts` (5): turno exitoso → una ejecución `terminado` con la identidad del motor de la sesión, eventos `run_started`/`run_finished` y `run/started` primero y `run/finished` último en el panel (los `turn/*` intactos); turno con error → `fallido` con el motivo real; turno cancelado → `cancelado`, con `currentRunId` conocido mientras corre; turno rechazado por ocupado → ninguna ejecución; purgar el chat borra ejecuciones y eventos. `tests/regression/remote-activity-all-runtimes.test.ts` (2) |
+| 3 | No-regresión | ✅ Suite completa **164/164**; `npm run typecheck` y `npm run build` limpios; los cambios están en `out/main/index.js` |
+
+**Hallazgos durante la verificación:**
+- **Pruebas que se colgaban:** la primera versión de las pruebas nuevas, si una aserción fallaba antes de liberar el runtime falso, dejaba el proceso vivo hasta el respaldo de tiempo del turno (15 min). Pasó en la primera corrida en rojo: se detuvo y se mataron solo esos procesos. Las pruebas (y la de cascada de E3.0a, con el mismo riesgo) ahora liberan o cancelan siempre en un `finally`.
+- **Intermitencias en pruebas existentes** (2 de 6 corridas completas, en archivos que no pasan por E1.3): `remote-access` esperó un `resync` con una pausa fija de 300 ms que no alcanzó, y `toctou-write-file` terminó sin ninguna salida y sin limpiar su carpeta temporal (consistente con un proceso matado desde afuera). Ambos archivos pasan aislados. Registrados en `PENDING.md`.
+
+**No verificado:** la app real (los eventos `run/*` no cambian nada visible en la interfaz de escritorio; la actividad remota con un teléfono es parte de E5.1).
+
+Archivos: `src/main/run-store.ts` (nuevo), `src/main/chat-store.ts`, `src/main/ipc-agent.ts`, `src/main/remote-observers.ts`, `src/main/runtime-state.ts`, `src/shared/types.ts`, `tests/regression/run-lifecycle.test.ts` (nuevo), `tests/regression/remote-activity-all-runtimes.test.ts` (nuevo), `tests/regression/parallel-ask-cancel-cascade.test.ts`.
+
+## E1.4 — main guarda lo que produce cada turno (doble escritura con el mismo id)
+
+Segundo incremento del bloque 1 de la ruta de evolución (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md` §2.1, §2.4 y §3.2 (reglas 2 a 5).
+
+**Antes:** el texto del asistente lo guardaba solo el renderer, al recibir los eventos. Un turno en segundo plano vivía en el `eventLog` (en memoria) hasta que un panel mostrara el chat; si la app se cerraba antes, se perdía. El pedido de un `send_to_window` o de una sub-tarea de `parallel_ask` no se guardaba en ningún lado. Los avisos que emite main (respaldo de tiempo, avisos de DeepSeek) también los guardaba solo el renderer.
+
+**Cambio:**
+- **`turn-output.ts` (nuevo):**
+  - `AssistantOutputWriter`, uno por ejecución, creado en `runTurnForWindow` y cerrado en su `finally` (`close()`). Expone `messageId`, que viaja como `itemId` en los eventos.
+  - Métodos: `append` (streaming, guarda como mucho cada 2 s; `AMATISTA_TURN_OUTPUT_CHECKPOINT_MS` solo para pruebas), `finish` (texto final, recortado igual que en el renderer, con adjuntos), `cancelled` (parcial con la marca `_[Detenido por el usuario]_`) y `close` (guarda lo que haya quedado en streaming si el turno cortó a mitad).
+  - `persistSystemNotice` (avisos de main, con el texto exacto que muestra el renderer), `persistInjectedUserMessage` (pedido de otro chat, con `crossWindow: received`) y `codexMessageKey` (mismo criterio que el renderer para el id de Codex: turno, después ítem).
+  - Guardar nunca hace fallar un turno.
+- **`ipc-agent.ts`:**
+  - API y CLI: `finish(result.text, result.attachments)`; al cancelar, `cancelled(partial)` y `turn/cancelled` lleva `itemId`.
+  - DeepSeek PWA: cada delta que sale del coalescedor va también a `append`; el parcial al detener, el aviso de tope de rondas y la respuesta final, a `finish`.
+  - Codex: los deltas van a `append` con `adoptMessageId(codexMessageKey(params))`; al terminar, `finish`; al cancelar, `cancelled` + `itemId`.
+  - Respaldo de tiempo, `deepseek-pwa/contextNotice` y `deepseek-pwa/needsHuman`: main guarda el aviso y manda su `messageId`.
+  - `RunTurnPayload.injectedBy`: si está, main guarda el pedido como mensaje de usuario del chat destino y, si ese chat se ve en un panel, se lo muestra (`chat:incomingMessage`).
+  - Se retiró `newAssistantMessageId()` de E1.2: el id lo genera el escritor (mismo formato `msg_<uuid>`).
+- **`cross-window-messaging.ts` y `parallel-orchestrator.ts`:** marcan sus turnos con `injectedBy` (título del chat de origen; `ParallelSubtaskAssignment.originLabel`, opcional para planes reenviados por el pipe CLI).
+- **Renderer (`App.tsx`):** `appendSystemMessage(workspace, text, id?)` reutiliza el `messageId` que manda main; el parcial al cancelar y el texto de `turn/completed` usan `itemMessageKey` (que toma el `itemId` de main), en lugar de un id de respaldo propio. Así cada mensaje que guardan main y renderer es **el mismo upsert**.
+
+**Lo que esta etapa deja para E1.5:** el renderer sigue guardando la salida (doble escritura, idempotente por id); un mensaje que solo está en la base (por ejemplo, el pedido recibido por un chat en segundo plano) aparece en la interfaz al reiniciar, porque el renderer todavía no relee la base; los avisos que nacen solo en la interfaz ("Turno detenido por el usuario.") los sigue guardando el renderer (decisión 3 del contrato E1).
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo sin el cambio | ✅ Con el `ipc-agent.ts` de `HEAD` (donde main todavía no guardaba la salida), respaldo con hash y restaurado OK: **fallan las 8 pruebas nuevas** |
+| 2 | Pruebas en verde | ✅ `tests/regression/turn-output-persistence.test.ts` (8), todas con turnos **sin panel**: API (texto con el mismo id que el evento, motor de la sesión, y un guardado del renderer con ese id no duplica), adjuntos generados, API cancelada (parcial con la marca bajo el `itemId` de `turn/cancelled`), DeepSeek en streaming (el parcial ya está en la base con el turno en curso y el final lo reemplaza: un solo mensaje), DeepSeek con error a mitad (lo recibido no se pierde), Codex (id de turno del protocolo), pedido de otro chat (mensaje de usuario antes de la respuesta, con la marca), aviso del respaldo de tiempo (mismo id y mismo texto que el renderer) |
+| 3 | No-regresión | ✅ Suite completa **172/172 en 3 corridas seguidas**; `npm run typecheck` y `npm run build` limpios; los cambios están en `out/main/index.js`, en el chunk de `cross-window-messaging` y en el renderer |
+
+**Intermitencia vista:** en una corrida, `workspace-junction-confinement.test.ts` murió de golpe (falla a nivel de archivo a los 333 ms, sin ninguna prueba ejecutada, y dejó su carpeta temporal). Aislado pasa 3/3. Es el mismo patrón que `toctou-write-file` en E1.3; se agregó a esa entrada de `PENDING.md`.
+
+**No verificado:** la app real (requiere turnos reales de un modelo). La forma en que el renderer arma el texto final de Codex (une los ítems de `turn.items` con salto de línea) puede diferir levemente del texto acumulado por main; gana el último que guarda, y E1.5 deja a main como único escritor.
+
+Archivos: `src/main/turn-output.ts` (nuevo), `src/main/ipc-agent.ts`, `src/main/cross-window-messaging.ts`, `src/main/parallel-orchestrator.ts`, `src/renderer/src/App.tsx`, `tests/regression/turn-output-persistence.test.ts` (nuevo).
+
+## E1.5 — el renderer deja de escribir la salida de los turnos; foto al conectar; eventos numerados y deduplicados
+
+Tercer incremento del bloque 1 de la ruta de evolución (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md` §3.2 (reglas 4 y 5) y §3.3 (ajustado, ver abajo).
+
+**Antes:** al conectar un panel, `attachPanelToChat` devolvía los eventos acumulados en el `eventLog` y lo vaciaba; el renderer los reproducía por `handleAgentEvent`. Si el usuario ya había cambiado de chat cuando llegaba la respuesta, el renderer la descartaba (`App.tsx`, el `return` del guard anti-carrera) y esos eventos se perdían: el texto quedaba en la base desde E1.4, pero no se mostraba hasta reiniciar; los pasos de herramientas, los avisos derivados de eventos ("Turno detenido por el usuario.", `ERROR CODEX`, "El agente requiere aprobacion") y el pedido de aprobación de Codex se perdían del todo. Una aprobación entregada en vivo a un chat que después se dejaba de ver tampoco volvía al regresar. Los eventos no tenían número, así que nada impedía aplicar dos veces el mismo.
+
+**Cambio:**
+- **Foto al conectar (`attachPanelToChat`, `runtime-state.ts`):** devuelve `ChatAttachSnapshot` (`shared/types.ts`):
+  - `messages`: los mensajes del chat leídos de la base (`loadChatMessages`, `chat-store.ts`, nuevo; mismo armado que `loadChatSnapshot`), después de forzar el guardado del texto en streaming del turno en curso (`AssistantOutputWriter.flush()`).
+  - `turn`: si hay turno en curso, `runId`, `startedAt`, `steps` (pasos de herramientas), `outputMessageId` (mensaje que ya tiene texto guardado) y `activeTool` (herramienta corriendo: la interfaz pausa su vigilancia igual que con el evento `start`).
+  - `pendingApprovals` (con `detail`, que ahora guarda `PendingToolApproval`), `pendingServerRequest` (pedido de Codex sin responder, registrado en `wireCodex` y borrado en `agent:reply` o al terminar el turno), `planMode`, `activeRuntime`, `toolTrustSession`.
+  - `seq`: último evento de ese chat reflejado en la foto.
+  - El `eventLog` se sigue vaciando: el acceso remoto lo usa como "lo que todavía no vio la PC".
+- **Eventos numerados (`sendToChatWindow`):** todo evento de sesión lleva `chatId` y `eventSeq` (contador único del proceso, `lastEventSeq`: una sesión recreada nunca repite números). Ahí mismo main junta los pasos del turno (`collectTurnStep`, mismo formato que la interfaz) y guarda los avisos que el evento agrega al chat (`eventSystemNotices` → `persistSystemNotice`), mandando sus ids en `noticeIds`.
+- **Helpers compartidos (`src/shared/agent-event-text.ts`, nuevo):** funciones puras movidas tal cual desde `App.tsx` (`extractAssistantText`, `summarizeCodexItem`, `extractCodexError`, etc.) más `formatToolDoneStep`, `formatToolRunningStatus`, `codexTurnKey` y `eventSystemNotices`. Main y renderer usan exactamente la misma regla para el texto, los pasos y los avisos.
+- **`ipc-agent.ts`:** reinicia los pasos y la herramienta corriendo al abrir la ejecución; el escritor recibe los pasos (`AssistantOutputWriter(chatId, identity, { steps })`) y los guarda con el mensaje; Codex guarda como texto final `extractAssistantText(turn/completed)` (el mismo criterio que la interfaz; si viene vacío, lo acumulado de los deltas) y adopta el id de turno también en `turn/completed`; el pedido inyectado sale por `sendToChatWindow`.
+- **`cross-window-messaging.ts`:** el resultado de `send_to_window` (`deliverResultToOriginWindow`) sale por `sendToChatWindow` (numerado; si el chat de origen no se ve, queda en su `eventLog`). `chat:incomingMessage` no está en la lista blanca del acceso remoto: no sale al teléfono.
+- **Renderer (`App.tsx`):**
+  - `attachToChat` reemplaza los mensajes del chat por los de la foto y restaura el estado vivo; si la foto llega cuando el panel ya muestra otro chat, se abandona sin perder nada (la próxima foto lo trae). Apaga siempre la vigilancia del turno del chat anterior.
+  - Todos los listeners de sesión pasan por `SessionEventGate` (`src/shared/session-event-gate.ts`, nuevo, puro): descarta lo ya aplicado, encola durante el attach y, con la foto aplicada, aplica en orden solo lo posterior a `seq`.
+  - Deja de guardar el texto del asistente (`appendAssistantMessage`) y los avisos que traen id de main. Sigue guardando los mensajes del usuario y sus propios avisos (vigilancia del turno, avisos al conectar, y el error al enviar, que antes quedaba solo en memoria).
+  - `appendSystemMessage` y `handleIncomingMessage` no agregan dos veces el mismo id.
+
+**Ajuste al contrato (§3.3):** el contrato pedía que el `eventLog` dejara de vaciarse y que el renderer pidiera "lo posterior" a un anillo. Con el texto ya guardado por main (E1.4), la base es la única fuente de verdad del texto; la foto + la cola con `eventSeq` cubren lo mismo sin depender del tamaño de un anillo, y el `eventLog` del acceso remoto queda igual. Contrato E1 actualizado.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo sin el cambio | ✅ Prueba de comportamiento con solo APIs que existen antes y después (5 afirmaciones: cambiar de chat durante el attach no pierde el texto; los pasos quedan guardados; el aviso de un turno detenido queda guardado; los eventos van numerados; un pedido de Codex sobrevive a una reproducción descartada). En una **copia temporal** del código (sin tocar el árbol real) con `runtime-state.ts` del respaldo previo a E1.5 y `ipc-agent.ts`/`cross-window-messaging.ts` con las ediciones de E1.5 revertidas: **fallan las 5**, todas por aserción. Con el código nuevo: pasan las 5 |
+| 2 | Pruebas en verde | ✅ `tests/regression/attach-snapshot.test.ts` (9): la puerta (reconectar no duplica; cambiar de chat durante el attach no aplica lo viejo al chat nuevo; sin número pasa directo y un attach fallido aplica lo encolado), turno en segundo plano (foto con texto y pasos desde la base; cambiar de chat y volver trae exactamente lo mismo, sin duplicados), attach a mitad de turno (herramienta corriendo, después parcial + pasos + `outputMessageId`; lo posterior llega numerado, en orden y, aplicado por la puerta dos veces, deja la pantalla igual a la base), todos los canales llevan `chatId` y número, avisos guardados por main con su id (`stopped`, `codexError`, `agentError`), pedido de Codex en la foto hasta responder por el `agent:reply` real, aprobación de herramienta en la foto con su detalle hasta responder |
+| 3 | No-regresión | ✅ Suite completa **181/181** en una corrida; en las otras, fallas solo en `remote-access.test.ts` (pausas fijas de 300 ms, ya registrada) y una vez `git-atomic-queue.test.ts` (lock de git con la máquina cargada); ambos pasan aislados. `npm run typecheck` y `npm run build` limpios; los cambios están en `out/main/index.js`, en el renderer y en el preload |
+
+**No verificado:** la app real. La parte del renderer (aplicar la foto en React, la cola y la vigilancia del turno al reconectar) está cubierta por el chequeo de tipos y por las pruebas de la puerta, no por una prueba con la interfaz real.
+
+**Lo que queda:** la regla 6 de §3.2 (editar o regenerar con un turno en curso; ver `PENDING.md`), la recuperación al arrancar y el diálogo al cerrar (E1.6).
+
+Archivos: `src/shared/session-event-gate.ts` (nuevo), `src/shared/agent-event-text.ts` (nuevo), `src/shared/types.ts`, `src/main/runtime-state.ts`, `src/main/ipc-agent.ts`, `src/main/turn-output.ts`, `src/main/chat-store.ts`, `src/main/cross-window-messaging.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/renderer/src/App.tsx`, `tests/regression/attach-snapshot.test.ts` (nuevo).
+
+## E1.6 — recuperación tras un cierre, diálogo al cerrar con turnos trabajando, editar/regenerar sin pisar un turno
+
+Cuarto incremento del bloque 1 de la ruta de evolución (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md` §3.2 (regla 6), §3.4, §3.5 y §3.6. Decisión 1 del usuario: **sí** al diálogo.
+
+**Antes:**
+- Un cierre abrupto dejaba las ejecuciones en `ejecutando` para siempre, sin ningún aviso en el chat, y una acción a medias (un comando, una escritura) no quedaba registrada en ningún lado.
+- Cerrar la ventana con turnos trabajando no preguntaba: `disconnectAllSessions` los cortaba sin esperar a que guardaran lo que llevaban, y la app salía sin cerrar la base.
+- Editar o regenerar borraba en el acto: el parcial del turno cancelado (que guarda main desde E1.4) podía llegar después y volver a insertarse pasado el punto de edición (reproducido en prueba).
+- `busy_timeout` era 0 y `synchronous` quedaba en el valor por defecto sin estar fijado.
+
+**Cambio:**
+- **Recuperación al arrancar (`run-store.ts`, `recoverInterruptedRuns`; `index.ts`, antes de crear la ventana):**
+  - Toda ejecución sin cierre en `ejecutando`/`esperando_aprobacion` que no corre en este proceso pasa a `interrumpido` (con `ended_at`).
+  - Main guarda en su chat el aviso exacto "Este turno se interrumpió por un cierre de la app; no se completó." y uno por cada acción sin `action_finished`:
+    - si ya corría: "Pendiente de revisar: `herramienta` (destino) empezó y la app se cerró antes de saber el resultado…";
+    - si esperaba una aprobación sin responder: "No se ejecutó `herramienta` (destino): esperaba tu aprobación cuando se cerró la app."
+  - Registra `action_unreconciled` y `run_interrupted`. Nada se repite. Es idempotente.
+- **Diario de acciones:**
+  - `ToolRegistry.execute` envuelve la ejecución: `action_started` (`actionId`, herramienta, destino) antes y `action_finished` (`ok`, error recortado) después, también si lanza. Un único punto para los 4 caminos: API, DeepSeek PWA, el pipe de los CLI y los pasos de una receta.
+  - Solo herramientas con efectos (`EFFECT_TOOL_NAMES`, `composed-tools.ts`). El destino nunca incluye contenido sensible: `actionTargetLabel` toma comando, ruta, URL, destino o nombre; nunca el texto de `keyboard_type`/`clipboard_set`, el contenido de un archivo ni el mensaje a otro chat.
+  - `requestToolApproval`/`resolveToolApproval`/`rejectAllPendingApprovals` registran `approval_requested`/`approval_resolved`.
+  - `beginRun`/`endRun` llevan la ejecución activa de cada chat (`activeRunFor`), sin depender de la sesión.
+- **Cierre con turnos trabajando (`app-shutdown.ts`, nuevo; `window-manager.ts`):**
+  - Al cerrar la ventana con turnos en curso pregunta "Hay N turnos trabajando. ¿Cerrar igual?" ("Seguir trabajando" por defecto). Mientras la pregunta está abierta no se abre otra.
+  - "Cerrar igual" cancela todos y **espera** a que terminen (`cancelTurnAndWait`, hasta 8 s): cada uno guarda su parcial y cierra como `cancelado`. Recién después cierra la ventana.
+  - Lo que no termine a tiempo queda `ejecutando` y el próximo arranque lo marca `interrumpido`.
+  - `runTurnForWindow` expone `session.turnSettled` (se resuelve al final de su `finally`).
+- **Editar/regenerar (`ipc-chats.ts`, `deleteMessagesFromStoppingTurn`):**
+  - Cancela el turno del chat y espera hasta 10 s. Si no termina, lo descarta (`AssistantOutputWriter.discard()` y `session.currentRunDiscarded`): su texto y sus avisos ya no se guardan.
+  - Después borra y marca `run_discarded` en las ejecuciones que pudieron escribir desde ese punto (en curso o cerradas después del primer mensaje borrado).
+  - El renderer (`rewriteChatFrom`) espera ese borrado y relee la base (`attachToChat`). En regenerar, recién después manda el turno nuevo, así no choca con el anterior.
+- **Base (`chat-store.ts`):** `busy_timeout = 5000`, `synchronous = FULL` (medido, ver el contrato §3.6), `closeChatDatabase()` en `will-quit` y `getChatMessageCreatedAt()`.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo sin el cambio | ✅ Prueba de comportamiento con solo APIs que existen antes y después, en una **copia temporal** con los archivos previos a E1.6 (copias exactas tomadas antes de empezar; el árbol real no se tocó): **fallan las 4**: la ejecución queda `ejecutando` tras matar el proceso y "arrancar"; no hay diario de acciones; al editar con un turno en curso **reaparece el parcial** (`parcial\n\n_[Detenido por el usuario]_`) después del punto de edición; `busy_timeout` 0. Con el código nuevo pasan las 4 |
+| 2 | Pruebas en verde | ✅ `tests/regression/run-recovery.test.ts` (6). Proceso hijo **real** (este mismo archivo con `AMATISTA_E16_CHILD=1`) con 2 turnos: uno a mitad de un `run_command` largo y otro esperando aprobación; se mata con `taskkill /T /F`. Al recuperar, ambos quedan `interrumpido` con el aviso, la acción a medias "Pendiente de revisar" y la otra "No se ejecutó…"; un segundo arranque no repite nada y no quedan procesos `ping` huérfanos. Las otras 5: diario (solo `write_file`, sin su contenido; `read_file` no), cierre con diálogo (preguntar, seguir, cerrar igual con el parcial guardado antes de cerrar; sin turnos no pregunta), editar con un turno que se detiene tarde (nada reaparece; `run_discarded`), editar con un turno que no se detiene a tiempo (se borra igual y lo que guarda después se ignora; el turno siguiente guarda normal), base (pragmas y escritura tardía tras cerrar) |
+| 3 | No-regresión | ✅ Suite completa **187/187 en 3 corridas seguidas**; `npm run typecheck` y `npm run build` limpios; los cambios están en `out/main/index.js` y en el renderer |
+
+**Medición de `synchronous`:** se hizo en una carpeta temporal en `D:\AMATISTA` (al lado de `data`, sin tocarla; borrada al terminar), para medir en el mismo disco que la base real.
+
+**No verificado:** la app real (el diálogo nativo de Electron y el cierre completo con `will-quit` se probaron con una ventana falsa y por partes). Las herramientas internas de los CLI (Claude Code, Codex) no pasan por main: para ellas solo queda registrado que la ejecución se interrumpió (contrato §3.4).
+
+Archivos: `src/main/app-shutdown.ts` (nuevo), `src/main/run-store.ts`, `src/main/chat-store.ts`, `src/main/tool-registry.ts`, `src/main/composed-tools.ts`, `src/main/runtime-state.ts`, `src/main/ipc-agent.ts`, `src/main/ipc-chats.ts`, `src/main/turn-output.ts`, `src/main/window-manager.ts`, `src/main/index.ts`, `src/renderer/src/App.tsx`, `tests/regression/run-recovery.test.ts` (nuevo).
+
+## E1.7 — investigación: `safeStorage`, `Local State` y el cierre abrupto
+
+Quinto incremento del bloque 1 de la ruta de evolución (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md` §3.8 (investigación, sin código; cierre = decisión documentada con evidencia). Origen: el hallazgo del E2E de la Parte 1 del acceso remoto (`docs/_experiments/remote-control/CONTRACT.md` §8.2): tras matar con `taskkill /F` un perfil recién creado, la clave del certificado no se pudo descifrar.
+
+**Método:**
+- Arnés mínimo de Electron (el binario del proyecto, 43.2.0), sin ninguna ventana: [`evolucion/experimentos/e17-safestorage/`](evolucion/experimentos/e17-safestorage/run.cjs).
+- Cada escenario usa un perfil nuevo en `%TEMP%`. Un orquestador lo lanza, lo mata de golpe con `taskkill /T /F` (solo los PID que lanzó, nunca por nombre: hay otra app Electron en la máquina) y vuelve a arrancar para intentar descifrar.
+- Cada instancia anota sus eventos en un archivo del perfil: así también se sigue la instancia que nace de `app.relaunch()`.
+- 4 repeticiones por escenario (3 en el L); los perfiles se borran al terminar.
+
+**Evidencia:**
+
+| Escenario (perfil nuevo en cada corrida) | Qué hace | Resultado |
+|---|---|---|
+| P — sondeo | Arranca y **no cifra nada**; mira `Local State` cada 50 ms | La clave (`os_crypt.encrypted_key`) aparece sola a los **9,94–10,07 s** del arranque (4/4): se crea al arrancar, no al cifrar |
+| S0 — cierre abrupto enseguida | Cifra y muere a los 300 ms (`taskkill /T /F`) | Se pierde: "Error while decrypting…" (4/4). Reproduce el hallazgo |
+| A — hipótesis (a) | Cifra, `session.flushStorageData()` + `cookies.flushStore()`, muere a los 300 ms | Se pierde (4/4): no escriben `Local State` |
+| B — hipótesis (b) | Cifra, `app.relaunch()` + `app.quit()` (cierre ordenado), la instancia nueva muere a los 300 ms | Se conserva (4/4; en 3 se verificó también desde la instancia relanzada) |
+| T — esperar la escritura | Cifra, espera a que la clave esté en disco (~10 s), muere | Se conserva (4/4) |
+| L — cifrar tarde | Cifra recién a los 12 s del primer arranque y muere a los 300 ms | Se conserva (3/3) |
+
+**Cómo funciona (conclusión de las mediciones):**
+- Chromium crea la clave maestra al inicializar el cifrado, al arrancar. Queda en memoria y se guarda en `Local State` con la escritura diferida de las preferencias, unos 10 s después; un cierre ordenado la guarda antes.
+- Si el proceso muere antes, el próximo arranque crea **otra** clave, y lo cifrado con la primera ya no se puede descifrar.
+- Una vez escrita, la clave se reutiliza en todos los arranques siguientes.
+
+**Decisión (E1.7):**
+- **(a) descartada:** forzar la escritura del almacenamiento de la sesión no toca `Local State`.
+- **(b) funciona pero no hace falta:** un reinicio ordenado escribe la clave, pero cuesta un reinicio visible en el primer arranque, y la medición muestra que Chromium la escribe solo a los ~10 s.
+- **La ventana de riesgo real es angosta:** los primeros ~10 s del **primer** arranque de un perfil nuevo. Lo cifrado en esa ventana se pierde si el proceso muere antes; pasada esa ventana, la clave ya está en disco para siempre y un cierre abrupto no pierde nada. Una instalación en uso (como la del usuario, cuyas API keys hoy se descifran) ya está fuera de la ventana.
+- **Se adopta, como incremento aparte (`E1.8`, propuesto, a implementar con aprobación):**
+  1. **Guardia del primer cifrado:** antes de cifrar, si `Local State` todavía no tiene la clave, esperar a que aparezca (como mucho 15 s). Solo puede pasar en esa ventana; en cualquier otro caso no espera nada. Si el archivo no se puede leer, se cifra igual: nunca bloquea, y lo cubre el punto 2.
+  2. **(c) Detectar sin destruir:** hoy, si un valor cifrado no se puede descifrar, `decryptSecret` devuelve `undefined` en silencio y el `saveSettings` del arranque (`index.ts`) **borra el cifrado del `settings.json`** (comprobado en el código; lo mismo con la clave de Tavily). Pasa a: conservar el cifrado, marcar la conexión como "clave ilegible" y avisar en la interfaz con la causa probable y qué hacer (volver a cargar la API key; para el acceso remoto, volver a emparejar). Cubre también las otras causas (perfil copiado a otra cuenta o PC, `Local State` borrado o dañado).
+
+**Corrección del propio experimento:** en una corrida el escenario B no llegó a arrancar la instancia relanzada (el cifrado se conservó igual, porque el cierre ordenado ya había escrito la clave). La causa fue la ruta **relativa** a `electron.exe`: con ella, `app.relaunch()` no llega a arrancar la instancia nueva. El orquestador ahora la resuelve a absoluta, y la corrida siguiente verificó la instancia relanzada.
+
+**No verificado:** otras plataformas (el experimento es solo Windows: DPAPI y `taskkill`). La instalación real del usuario no se tocó; que sus API keys se descifran hoy indica que su `Local State` ya tiene la clave.
+
+Archivos: `docs/_arch/evolucion/experimentos/e17-safestorage/run.cjs`, `harness/main.js`, `harness/package.json` (nuevos); documentación. Sin cambios de código de la app.
+
+## E1.8 — ninguna clave se pierde en silencio: guardia del primer cifrado y detección sin destrucción
+
+Sexto incremento del bloque 1 (el último) de la ruta de evolución (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md` §3.8, con la decisión de E1.7. Aprobado por el usuario.
+
+**Antes:**
+- La clave maestra de `safeStorage` se crea al arrancar y Chromium la escribe en `Local State` unos 10 s después (medido en E1.7). Lo que se cifraba en esa ventana del primer arranque de un perfil nuevo se perdía si la app moría antes.
+- Cuando un cifrado no se podía leer (por esa causa o por un perfil copiado a otra cuenta o PC), `decryptSecret` devolvía `undefined` en silencio y el `saveSettings` del arranque escribía la conexión **sin** `encryptedApiKey`. El cifrado desaparecía del `settings.json` (igual la clave de Tavily) y solo se veía "Falta la API key".
+- En el acceso remoto, la identidad ilegible se apartaba bien (`.ilegible-*`), pero la interfaz no decía que había que volver a emparejar.
+
+**Cambio:**
+- **Guardia del primer cifrado (`safe-storage-guard.ts`, nuevo):**
+  - `waitForSafeStorageKeyOnDisk()` espera a que `Local State` tenga `os_crypt.encrypted_key` (consulta cada 100 ms), pero solo si se dan las tres condiciones: el proceso está dentro de la ventana del primer arranque (`SAFE_STORAGE_WINDOW_MS` = 15 s de vida del proceso), es Windows y el cifrado está disponible.
+  - Nunca bloquea: fuera de la ventana, con el archivo ilegible o al vencer, devuelve y se cifra igual. Lo que quede ilegible lo cubre la detección.
+  - En una instalación en uso la clave ya está en disco y no espera nada.
+  - La usan `settings:save` (si el guardado trae alguna API key) y `startRemoteAccess` (antes de cifrar la clave del certificado).
+  - `AMATISTA_LOCAL_STATE_FILE` y `AMATISTA_SAFE_STORAGE_WINDOW_MS` sirven solo para pruebas, como `AMATISTA_MAIN_BACKSTOP_MS`.
+- **Detección sin destrucción (`settings-store.ts`):**
+  - `readStoredSecret` registra los cifrados ilegibles por clave (`provider:<id>`, `tavily`) y `secretToStore` los vuelve a escribir tal cual en cada guardado.
+  - Una clave ilegible se va solo si el usuario carga otra, si vacía Tavily y guarda, o si borra la conexión.
+  - Si la clave vieja vuelve a estar disponible (por ejemplo, se recupera el `Local State`), se lee de nuevo.
+  - `ProviderProfile.apiKeyUnreadable` e `integrations.tavily.apiKeyUnreadable` se calculan al cargar y nunca van al disco.
+- **Acceso remoto:** `RemoteIdentity.replacedUnreadable` pasa al estado como `RemoteAccessStatus.identityReplaced`.
+- **Interfaz (`App.tsx`, `main.css`):**
+  - aviso fijo al arrancar, visible aunque Configuración esté cerrada, que nombra las claves afectadas, explica la causa probable, dice que no se borraron y ofrece "Abrir Configuración";
+  - aviso en la tarjeta de la conexión y en su formulario de edición;
+  - texto propio en Tavily;
+  - aviso de "revocar y volver a emparejar" en el acceso remoto;
+  - `readiness()` explica por qué no se puede usar la conexión en vez de decir solo "Falta la API key".
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo sin el cambio | ✅ Prueba de comportamiento con solo APIs comunes, en una **copia temporal** con los archivos previos a E1.8 (copias exactas; el árbol real no se tocó): **fallan las 4**. La API key ilegible se borra al arrancar (el cifrado `ZzE6c2stdmllamE=` pasa a `undefined`), no queda marcada, `settings:save` no espera la clave maestra y el acceso remoto no informa la identidad reemplazada. Con el código nuevo pasan las 4 |
+| 2 | Pruebas en verde | ✅ `tests/regression/secret-preservation.test.ts` (5), con un `safeStorage` falso que imita el cambio de clave maestra: `settings:save` espera a que aparezca la clave y no espera si ya está; la espera nunca bloquea (fuera de la ventana, otro sistema, sin cifrado, archivo ilegible, vencida); la clave ilegible se conserva tras el flujo del arranque, queda marcada, la marca no va al disco y se vuelve a leer si la clave vieja vuelve; una clave nueva la reemplaza y vaciar Tavily la descarta; el acceso remoto aparta la identidad, genera otra (pin distinto) e informa `identityReplaced` |
+| 3 | La guardia real, con DPAPI | ✅ Escenario G agregado al experimento de E1.7 (`experimentos/e17-safestorage/run.cjs … guard`): compila `src/main/safe-storage-guard.ts` y lo usa dentro de Electron 43.2.0 antes de cifrar, en un perfil **nuevo** que se mata a los 300 ms de cifrar. **3/3 se descifra** (la guardia esperó hasta 10,04–10,23 s); sin la guardia, el mismo caso se pierde 4/4 (escenario S0) |
+| 4 | No-regresión | ✅ Suite completa **192/192 en 3 corridas seguidas**; `npm run typecheck` y `npm run build` limpios; los cambios están en `out/main/index.js` y en el renderer |
+
+**Corrección de la prueba de E1.6:** en una corrida con la máquina cargada, "proceso matado a la fuerza…" no encontró el aviso de "pendiente de revisar".
+- Causa: `taskkill /T` mata el árbol de a un proceso, y a veces moría primero el comando (`ping`, nieto). La app alcanzaba a registrar su `action_finished` (ok:false) antes de morir: un registro correcto, pero no el corte que se quiere probar.
+- Corrección: la prueba enumera los descendientes, mata primero solo el proceso de la app y recién después a sus descendientes.
+- Resultado: 5/5 aislada y 3 corridas completas de la suite en verde.
+
+**No verificado:** la interfaz en la app real (los avisos se probaron por tipos y por el estado que los alimenta, no mirándolos en pantalla).
+
+Archivos: `src/main/safe-storage-guard.ts` (nuevo), `src/main/settings-store.ts`, `src/main/ipc-settings.ts`, `src/main/remote-tls.ts`, `src/main/remote-server.ts`, `src/shared/types.ts`, `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`, `tests/regression/secret-preservation.test.ts` (nuevo), `tests/regression/run-recovery.test.ts`, `docs/_arch/evolucion/experimentos/e17-safestorage/run.cjs` y `harness/main.js` (escenario G).

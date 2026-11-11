@@ -14,15 +14,26 @@ import type {
 } from '../shared/types'
 
 let database: DatabaseSync | null = null
+/** E1.6: la base se cerro al salir de la app; no se vuelve a abrir en este proceso. */
+let closedForQuit = false
 
 function db(): DatabaseSync {
   if (database) return database
+  if (closedForQuit) throw new Error('La base de chats ya se cerro (la app esta saliendo).')
 
   const dir = getAppDataSubdir('config')
   database = new DatabaseSync(path.join(dir, 'amatista.db'))
+  // E1.6 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.6): durabilidad explicita.
+  // - busy_timeout: si otra conexion tiene la base tomada, espera hasta 5 s en vez de fallar en el acto.
+  // - synchronous = FULL: cada transaccion confirmada sobrevive a un corte de luz. Medido en el mismo disco que la
+  //   base real (WAL, guardado transaccional de ~1.5 KB): FULL ~0.6 ms por guardado (p99 <= 2 ms), NORMAL ~0.03 ms
+  //   pero puede perder las ultimas transacciones ante un corte. Con un guardado cada <= 2 s por turno, FULL no se
+  //   nota. Era ya el valor por defecto (2); ahora queda fijado.
   database.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
+    PRAGMA busy_timeout = 5000;
+    PRAGMA synchronous = FULL;
 
     CREATE TABLE IF NOT EXISTS chat_sessions (
       id TEXT PRIMARY KEY,
@@ -66,6 +77,31 @@ function db(): DatabaseSync {
 
     CREATE INDEX IF NOT EXISTS idx_chat_attachments_message
       ON chat_attachments(message_id);
+
+    -- E1.3 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.2): una fila por turno (ejecucion) y un
+    -- registro append-only de sus eventos. Sin FK a chat_sessions a proposito (mismo criterio que parent_chat_id):
+    -- registrar una ejecucion nunca puede hacer fallar un turno. purgeChatSession() las borra con el chat.
+    -- La etapa 2 agrega columnas (task_id, usage_json, error_json, workspace_*).
+    CREATE TABLE IF NOT EXISTS task_runs (
+      id TEXT PRIMARY KEY,
+      chat_id TEXT NOT NULL,
+      engine_json TEXT NOT NULL,
+      lifecycle TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      ended_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_task_runs_chat_started
+      ON task_runs(chat_id, started_at);
+
+    CREATE TABLE IF NOT EXISTS run_events (
+      run_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      at TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      PRIMARY KEY (run_id, seq)
+    );
   `)
 
   // Migracion: chat_messages preexistentes (de antes de v0.4.9+) no tienen
@@ -762,9 +798,10 @@ export function getMessagesAfter(chatId: string, afterMessageId: string | null):
  * borrado/editado via deleteChatMessagesFrom(), o un turno nuevo agregado)
  * MIENTRAS la llamada real al modelo de compactacion seguia en vuelo --
  * comparando esta firma capturada ANTES de esa llamada contra la misma
- * firma DESPUES, justo antes de persistir. Los ids de mensaje son
- * randomUUID() reales del renderer (nunca se reutilizan, confirmado en
- * App.tsx) -- una comparacion de igualdad simple alcanza: cualquier cambio
+ * firma DESPUES, justo antes de persistir. Los ids de mensaje son unicos
+ * (randomUUID() del renderer para el usuario y el sistema; `msg_<uuid>` de
+ * main para el asistente desde E1.2; ids de turno de Codex) -- una
+ * comparacion de igualdad simple alcanza: cualquier cambio
  * real en la cola del chat (agregar, o borrar+reemplazar desde cualquier
  * punto -- deleteChatMessagesFrom() siempre borra "desde X hasta el final")
  * produce un id de cola distinto.
@@ -799,7 +836,42 @@ export function restoreChatSession(chatId: string): void {
  *  chat_messages/chat_attachments. Solo se llama desde la vista de
  *  Papelera (un chat ya soft-deleted), nunca desde el flujo normal. */
 export function purgeChatSession(chatId: string): void {
-  db().prepare('DELETE FROM chat_sessions WHERE id = ?').run(chatId)
+  const current = db()
+  current.exec('BEGIN IMMEDIATE')
+  try {
+    // E1.3: las ejecuciones y sus eventos no tienen FK (ver el esquema): se borran aca, con el chat.
+    current.prepare('DELETE FROM run_events WHERE run_id IN (SELECT id FROM task_runs WHERE chat_id = ?)').run(chatId)
+    current.prepare('DELETE FROM task_runs WHERE chat_id = ?').run(chatId)
+    current.prepare('DELETE FROM chat_sessions WHERE id = ?').run(chatId)
+    current.exec('COMMIT')
+  } catch (error) {
+    current.exec('ROLLBACK')
+    throw error
+  }
+}
+
+/** E1.3: acceso a la MISMA base para modulos hermanos (run-store.ts), sin abrir una segunda conexion. */
+export function getChatDatabase(): DatabaseSync {
+  return db()
+}
+
+/** E1.6 (§3.6): cierra la base al salir de la app (index.ts, will-quit). Despues, cualquier escritura tardia falla
+ *  con un error claro (y cada modulo lo registra sin romper nada) en lugar de reabrirla. */
+export function closeChatDatabase(): void {
+  closedForQuit = true
+  if (!database) return
+  try {
+    database.close()
+  } catch (error) {
+    console.error('[amatista] no se pudo cerrar la base de chats', error)
+  }
+  database = null
+}
+
+/** E1.6: hora de creacion de un mensaje del chat (punto de corte al editar o regenerar), o null. */
+export function getChatMessageCreatedAt(chatId: string, messageId: string): string | null {
+  const row = db().prepare('SELECT created_at FROM chat_messages WHERE id = ? AND chat_id = ?').get(messageId, chatId) as { created_at?: string } | undefined
+  return row?.created_at ?? null
 }
 
 export function listDeletedChatSessions(): Array<{ id: string; title: string; deletedAt: string }> {
@@ -831,53 +903,69 @@ export function saveChatMessage(message: {
     : null
   const crossWindowJson = message.crossWindow ? JSON.stringify(message.crossWindow) : null
 
-  current.prepare(`
-    INSERT INTO chat_messages (
-      id, chat_id, role, text, created_at, provider_id, model_id, runtime, tool_steps, cross_window
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-      text = excluded.text,
-      provider_id = COALESCE(excluded.provider_id, chat_messages.provider_id),
-      model_id = COALESCE(excluded.model_id, chat_messages.model_id),
-      runtime = COALESCE(excluded.runtime, chat_messages.runtime),
-      tool_steps = COALESCE(excluded.tool_steps, chat_messages.tool_steps),
-      cross_window = COALESCE(excluded.cross_window, chat_messages.cross_window)
-  `).run(
-    message.id,
-    message.chatId,
-    message.role,
-    message.text,
-    timestamp,
-    cleanOptional(message.providerId),
-    cleanOptional(message.modelId),
-    cleanOptional(message.runtime),
-    toolStepsJson,
-    crossWindowJson
-  )
-
-  current.prepare('DELETE FROM chat_attachments WHERE message_id = ?').run(message.id)
-  for (const attachment of message.attachments ?? []) {
-    current.prepare(`
-      INSERT INTO chat_attachments (
-        id, message_id, name, path, mime_type, size, kind, preview, text, origin
+  // E1.2 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §2.2, §3.1): las 4 escrituras (mensaje, borrado
+  // y alta de adjuntos, updated_at del chat) van en UNA transaccion -- antes eran sentencias sueltas y un adjunto
+  // rechazado dejaba el mensaje guardado a medias.
+  current.exec('BEGIN IMMEDIATE')
+  try {
+    // E1.2: el upsert solo actualiza si el id ya es de ESTE chat. chat_messages.id es clave global: antes un id
+    // repetido en otro chat le pisaba el texto a ese otro chat (y este se quedaba sin mensaje).
+    const upsert = current.prepare(`
+      INSERT INTO chat_messages (
+        id, chat_id, role, text, created_at, provider_id, model_id, runtime, tool_steps, cross_window
       )
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        text = excluded.text,
+        provider_id = COALESCE(excluded.provider_id, chat_messages.provider_id),
+        model_id = COALESCE(excluded.model_id, chat_messages.model_id),
+        runtime = COALESCE(excluded.runtime, chat_messages.runtime),
+        tool_steps = COALESCE(excluded.tool_steps, chat_messages.tool_steps),
+        cross_window = COALESCE(excluded.cross_window, chat_messages.cross_window)
+      WHERE chat_messages.chat_id = excluded.chat_id
     `).run(
-      attachment.id,
       message.id,
-      attachment.name,
-      attachment.path,
-      attachment.mimeType,
-      attachment.size,
-      attachment.kind,
-      attachment.preview ?? null,
-      attachment.text ?? null,
-      attachment.origin ?? null
+      message.chatId,
+      message.role,
+      message.text,
+      timestamp,
+      cleanOptional(message.providerId),
+      cleanOptional(message.modelId),
+      cleanOptional(message.runtime),
+      toolStepsJson,
+      crossWindowJson
     )
-  }
+    if (Number(upsert.changes) === 0) {
+      throw new Error(`El id de mensaje "${message.id}" ya pertenece a otro chat: no se guardo para no pisarlo.`)
+    }
 
-  current.prepare('UPDATE chat_sessions SET updated_at = ? WHERE id = ?').run(timestamp, message.chatId)
+    current.prepare('DELETE FROM chat_attachments WHERE message_id = ?').run(message.id)
+    for (const attachment of message.attachments ?? []) {
+      current.prepare(`
+        INSERT INTO chat_attachments (
+          id, message_id, name, path, mime_type, size, kind, preview, text, origin
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        attachment.id,
+        message.id,
+        attachment.name,
+        attachment.path,
+        attachment.mimeType,
+        attachment.size,
+        attachment.kind,
+        attachment.preview ?? null,
+        attachment.text ?? null,
+        attachment.origin ?? null
+      )
+    }
+
+    current.prepare('UPDATE chat_sessions SET updated_at = ? WHERE id = ?').run(timestamp, message.chatId)
+    current.exec('COMMIT')
+  } catch (error) {
+    current.exec('ROLLBACK')
+    throw error
+  }
 
   return {
     id: message.id,
@@ -892,6 +980,67 @@ export function saveChatMessage(message: {
     toolSteps: message.toolSteps,
     crossWindow: message.crossWindow
   }
+}
+
+type AttachmentRow = Record<string, string | number | null>
+type MessageRow = Record<string, string | null>
+
+function groupAttachmentRows(rows: AttachmentRow[]): Map<string, ChatAttachment[]> {
+  const byMessage = new Map<string, ChatAttachment[]>()
+  for (const item of rows) {
+    const messageId = String(item.message_id)
+    const next = byMessage.get(messageId) ?? []
+    next.push({
+      id: String(item.id),
+      name: String(item.name),
+      path: String(item.path),
+      mimeType: String(item.mime_type),
+      size: Number(item.size),
+      kind: String(item.kind) as ChatAttachment['kind'],
+      preview: item.preview ? String(item.preview) : undefined,
+      text: item.text ? String(item.text) : undefined,
+      origin: item.origin === 'generated' ? 'generated' : undefined
+    })
+    byMessage.set(messageId, next)
+  }
+  return byMessage
+}
+
+function messageRowToStored(item: MessageRow, attachmentsByMessage: Map<string, ChatAttachment[]>): StoredChatMessage {
+  return {
+    id: String(item.id),
+    chatId: String(item.chat_id),
+    role: String(item.role) as ConversationRole,
+    text: String(item.text ?? ''),
+    createdAt: String(item.created_at),
+    providerId: item.provider_id ? String(item.provider_id) : undefined,
+    modelId: item.model_id ? String(item.model_id) : undefined,
+    runtime: item.runtime ? String(item.runtime) : undefined,
+    attachments: attachmentsByMessage.get(String(item.id)),
+    toolSteps: parseToolSteps(item.tool_steps),
+    crossWindow: parseCrossWindow(item.cross_window)
+  }
+}
+
+/** E1.5 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.3): los mensajes de UN chat, en el mismo orden y
+ *  con el mismo armado que loadChatSnapshot(). Es lo que la interfaz vuelve a leer al mostrar un chat: la base es la
+ *  fuente de verdad del texto (lo guarda main, E1.4). */
+export function loadChatMessages(chatId: string): StoredChatMessage[] {
+  const current = db()
+  const messages = current.prepare(`
+    SELECT id, chat_id, role, text, created_at, provider_id, model_id, runtime, tool_steps, cross_window
+    FROM chat_messages
+    WHERE chat_id = ?
+    ORDER BY created_at ASC, rowid ASC
+  `).all(chatId) as MessageRow[]
+  const attachments = current.prepare(`
+    SELECT a.id, a.message_id, a.name, a.path, a.mime_type, a.size, a.kind, a.preview, a.text, a.origin
+    FROM chat_attachments a JOIN chat_messages m ON m.id = a.message_id
+    WHERE m.chat_id = ?
+    ORDER BY a.rowid ASC
+  `).all(chatId) as AttachmentRow[]
+  const attachmentsByMessage = groupAttachmentRows(attachments)
+  return messages.map(item => messageRowToStored(item, attachmentsByMessage))
 }
 
 export function loadChatSnapshot(): ChatDatabaseSnapshot {
@@ -916,41 +1065,13 @@ export function loadChatSnapshot(): ChatDatabaseSnapshot {
     ORDER BY rowid ASC
   `).all() as Array<Record<string, string | number | null>>
 
-  const attachmentsByMessage = new Map<string, ChatAttachment[]>()
-  for (const item of attachments) {
-    const messageId = String(item.message_id)
-    const next = attachmentsByMessage.get(messageId) ?? []
-    next.push({
-      id: String(item.id),
-      name: String(item.name),
-      path: String(item.path),
-      mimeType: String(item.mime_type),
-      size: Number(item.size),
-      kind: String(item.kind) as ChatAttachment['kind'],
-      preview: item.preview ? String(item.preview) : undefined,
-      text: item.text ? String(item.text) : undefined,
-      origin: item.origin === 'generated' ? 'generated' : undefined
-    })
-    attachmentsByMessage.set(messageId, next)
-  }
+  const attachmentsByMessage = groupAttachmentRows(attachments)
 
   const groupedMessages: Record<string, StoredChatMessage[]> = {}
   for (const item of messages) {
     const chatId = String(item.chat_id)
     groupedMessages[chatId] = groupedMessages[chatId] ?? []
-    groupedMessages[chatId].push({
-      id: String(item.id),
-      chatId,
-      role: String(item.role) as ConversationRole,
-      text: String(item.text ?? ''),
-      createdAt: String(item.created_at),
-      providerId: item.provider_id ? String(item.provider_id) : undefined,
-      modelId: item.model_id ? String(item.model_id) : undefined,
-      runtime: item.runtime ? String(item.runtime) : undefined,
-      attachments: attachmentsByMessage.get(String(item.id)),
-      toolSteps: parseToolSteps(item.tool_steps),
-      crossWindow: parseCrossWindow(item.cross_window)
-    })
+    groupedMessages[chatId].push(messageRowToStored(item, attachmentsByMessage))
   }
 
   return {

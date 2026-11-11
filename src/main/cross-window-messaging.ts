@@ -9,8 +9,8 @@
 // (BrowserWindow.id) a `panelId: string` (crypto.randomUUID(), generado
 // por el renderer) -- mismo cambio de tipo que ipc-agent.ts/runtime-state.ts.
 import { randomUUID } from 'node:crypto'
-import { findChatSessionByPanelAlias, findChatSessionByTitle, saveChatMessage } from './chat-store'
-import { getSession, sendToShell, sendToWindow, sessionRegistry } from './runtime-state'
+import { findChatSessionByPanelAlias, findChatSessionByTitle, getChatTitle, saveChatMessage } from './chat-store'
+import { getSession, sendToChatWindow, sendToShell, sessionRegistry, waitForChatVisible } from './runtime-state'
 import { runTurnForWindow, type RunTurnPayload } from './ipc-agent'
 import type { CrossWindowMeta, ProviderType } from '../shared/types'
 
@@ -73,12 +73,14 @@ export function resolvePanelOpenAndConnectRequest(requestId: string, result: Pan
  *  proteccion de no-duplicados; este modulo no tiene forma de forzarlo,
  *  solo de pedirlo y confiar en que quien implemente el listener de
  *  App() lo use, ver docs/_arch/verify_panels_scope.md Paneles-3 Tarea 4). */
-function requestPanelOpenAndConnect(chatId: string): Promise<PanelOpenAndConnectResult> {
+function requestPanelOpenAndConnect(chatId: string, connect: boolean): Promise<PanelOpenAndConnectResult> {
   const requestId = randomUUID()
   return new Promise(resolve => {
     pendingPanelOpenRequests.set(requestId, resolve)
 
-    const sent = sendToShell('panel:openAndConnectRequest', { requestId, chatId })
+    // E1.1: `connect: false` = el chat ya tiene una sesion conectada en segundo plano; el renderer solo abre el
+    // panel (sin connectAgent(), que empieza con disconnectSession() y le borraria hilo, confianza y modo plan).
+    const sent = sendToShell('panel:openAndConnectRequest', { requestId, chatId, connect })
     if (!sent) {
       pendingPanelOpenRequests.delete(requestId)
       resolve({ success: false, error: 'No se pudo pedirle a la ventana que abra el panel (ventana no disponible).' })
@@ -152,10 +154,9 @@ export function deliverResultToOriginWindow(params: DeliverResultParams): Return
   // (cambio de chat mientras esperaba la respuesta cross-window), no hay
   // a quien entregarselo en vivo -- el mensaje ya quedo persistido arriba
   // igual, solo se pierde el aviso en tiempo real.
-  const originPanelId = sessionRegistry.get(params.originChatId)?.visiblePanelId
-  if (originPanelId) {
-    sendToWindow(originPanelId, INCOMING_MESSAGE_CHANNEL, message as unknown as Record<string, unknown>)
-  }
+  // E1.5: por sendToChatWindow -- lleva numero de secuencia y, si el chat de origen no se ve, queda en su eventLog
+  // (antes, sin panel visible, el aviso en vivo se perdia; el mensaje ya estaba guardado igual).
+  sendToChatWindow(params.originChatId, INCOMING_MESSAGE_CHANNEL, message as unknown as Record<string, unknown>)
   return message
 }
 
@@ -218,8 +219,10 @@ export async function sendMessageToWindow(params: SendMessageToWindowParams): Pr
  *  un panel EN VIVO conectado a ese chat ahora mismo -- un chat con
  *  provider/model persistidos de un turno viejo pero sin ningun panel
  *  conectado hoy es, de todas formas, inalcanzable. */
-function findConnectedPanelForChat(chatId: string): string | null {
-  for (const [panelId, session] of sessionRegistry) {
+function findConnectedVisibleChat(chatId: string): string | null {
+  // Desde F0 sessionRegistry se indexa por chatId: lo que devuelve es el chatId del destino (la clave con la que
+  // runTurnForWindow()/getSession() lo encuentran), no un panel fisico.
+  for (const [registryChatId, session] of sessionRegistry) {
     // F0 del rediseño de sesiones en segundo plano: se agrega el chequeo
     // de session.visiblePanelId a proposito -- sin el, esto encontraria
     // CUALQUIER chat con una sesion viva, incluidos los que corren en
@@ -228,7 +231,7 @@ function findConnectedPanelForChat(chatId: string): string | null {
     // explicitamente fuera de alcance de F0 todavia). send_to_window sigue
     // exigiendo un panel VISIBLE como destino, mismo criterio que antes de
     // este rediseño.
-    if (session.activeChatId === chatId && session.activeRuntime && session.visiblePanelId) return panelId
+    if (session.activeChatId === chatId && session.activeRuntime && session.visiblePanelId) return registryChatId
   }
   return null
 }
@@ -280,17 +283,34 @@ export async function sendToWindowByTitle(params: SendToWindowByTitleParams): Pr
 
   // Fase Paneles-3: reemplaza el CASO ESPECIAL de Paneles-1 (fallo limpio
   // incondicional cuando no hay panel conectado en vivo) por un intento
-  // real de auto-open+connect ANTES de rendirse. `findConnectedPanelForChat`
+  // real de auto-open+connect ANTES de rendirse. `findConnectedVisibleChat`
   // sigue siendo el camino feliz (destino ya conectado, cero espera).
-  let targetPanelId = findConnectedPanelForChat(match.id)
+  //
+  // E1.1 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §2.5, §3.7): la clave de la sesion destino es
+  // SIEMPRE el chatId. Antes, tras la auto-apertura se usaba el id del panel FISICO que devuelve el renderer:
+  // getSession(panelId) creaba una sesion vacia y el turno fallaba con "Agente no conectado.".
+  let targetChatId = findConnectedVisibleChat(match.id)
 
-  if (!targetPanelId) {
+  if (!targetChatId) {
+    // E1.1: un destino ya conectado en segundo plano (sin panel) no se reconecta. La conexion automatica del panel
+    // empieza con disconnectSession(), que cortaria un turno en curso y borraria hilo/confianza/modo plan.
+    const background = sessionRegistry.get(match.id)
+    const reuseBackground = Boolean(background?.activeRuntime)
+    if (reuseBackground && background!.turnInFlight) {
+      return {
+        ok: false,
+        error:
+          `El chat "${params.destinationTitle}" esta trabajando en segundo plano (tiene un turno en curso). ` +
+          'Espera a que termine antes de mandarle otro mensaje.'
+      }
+    }
+
     // El guard de "nunca usado" (Paso 3 original, subsumido por Paneles-1
     // -- restaurado aca explicito): si el chat destino no tiene provider/
     // modelo conocido, no hay CON QUE conectarlo -- fallar limpio de una,
     // sin gastar el timeout del handshake en un pedido que no puede tener
-    // exito nunca.
-    if (!match.providerId || !match.modelId) {
+    // exito nunca. No aplica si ya tiene una sesion conectada.
+    if (!reuseBackground && (!match.providerId || !match.modelId)) {
       return {
         ok: false,
         error:
@@ -299,7 +319,7 @@ export async function sendToWindowByTitle(params: SendToWindowByTitleParams): Pr
       }
     }
 
-    const autoOpen = await requestPanelOpenAndConnect(match.id)
+    const autoOpen = await requestPanelOpenAndConnect(match.id, !reuseBackground)
     if (!autoOpen.success || !autoOpen.panelId) {
       return {
         ok: false,
@@ -308,15 +328,23 @@ export async function sendToWindowByTitle(params: SendToWindowByTitleParams): Pr
           `y no se pudo abrir automaticamente: ${autoOpen.error ?? 'motivo desconocido'}.`
       }
     }
-    targetPanelId = autoOpen.panelId
+    // Con `connect: false` el renderer responde apenas abre el panel; el panel queda mostrando el chat recien
+    // cuando su agent:attach llega a main. Se espera ese momento (por evento) antes de despachar.
+    if (!(await waitForChatVisible(match.id, PANEL_OPEN_AND_CONNECT_TIMEOUT_MS))) {
+      return { ok: false, error: `Se abrio un panel para "${params.destinationTitle}", pero no llego a mostrar el chat a tiempo.` }
+    }
+    if (!sessionRegistry.get(match.id)?.activeRuntime) {
+      return { ok: false, error: `Se abrio el chat "${params.destinationTitle}", pero su agente no quedo conectado.` }
+    }
+    targetChatId = match.id
   }
 
-  const destinationSession = getSession(targetPanelId)
+  const destinationSession = getSession(targetChatId)
   const providerType: ProviderType | undefined = destinationSession.provider?.type
 
   try {
     const delivered = await sendMessageToWindow({
-      destinationPanelId: targetPanelId,
+      destinationPanelId: targetChatId,
       originPanelId: params.originPanelId,
       originChatId: originSession.activeChatId,
       message: {
@@ -324,7 +352,9 @@ export async function sendToWindowByTitle(params: SendToWindowByTitleParams): Pr
         chatId: match.id,
         providerId: destinationSession.provider?.id ?? '',
         modelId: destinationSession.model?.id ?? '',
-        sandbox: 'workspace-write'
+        sandbox: 'workspace-write',
+        // E1.4: main guarda el pedido en el chat destino, marcado con el chat que lo mando.
+        injectedBy: { fromLabel: getChatTitle(originSession.activeChatId) ?? 'otro chat' }
       },
       crossWindow: {
         direction: 'received',

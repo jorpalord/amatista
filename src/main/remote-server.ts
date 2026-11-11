@@ -23,6 +23,7 @@ import {
   remoteEventsSince, removeObserver, startRemoteRecording, stopRemoteRecording, type RemoteEvent
 } from './remote-observers'
 import { issueSelfSignedCertificate, loadOrCreateRemoteIdentity } from './remote-tls'
+import { waitForSafeStorageKeyOnDisk } from './safe-storage-guard'
 import { sessionRegistry, settings } from './runtime-state'
 import type { ChatDatabaseSnapshot, RemoteAccessStatus } from '../shared/types'
 
@@ -31,7 +32,7 @@ export const MAX_OBSERVERS_PER_DEVICE = 2
 const MAX_BODY_BYTES = 4096
 const HEARTBEAT_MS = 25_000
 
-interface Running { server: https.Server; bindAddress: string; port: number; bootId: string; pin: string; identityPersistent: boolean }
+interface Running { server: https.Server; bindAddress: string; port: number; bootId: string; pin: string; identityPersistent: boolean; identityReplaced: boolean }
 let running: Running | null = null
 let statusListener: ((status: RemoteAccessStatus) => void) | null = null
 let lastError: string | undefined
@@ -71,7 +72,7 @@ export function getRemoteAccessStatus(): RemoteAccessStatus {
   return {
     acknowledged: readRemoteAccessConfig().acknowledged,
     running: running !== null,
-    ...(running ? { bindAddress: running.bindAddress, port: running.port, pin: running.pin, identityPersistent: running.identityPersistent } : {}),
+    ...(running ? { bindAddress: running.bindAddress, port: running.port, pin: running.pin, identityPersistent: running.identityPersistent, ...(running.identityReplaced ? { identityReplaced: true } : {}) } : {}),
     devices,
     connectedCount: devices.filter(d => d.connected).length,
     pairing: running ? pairingWindowState() : { active: false },
@@ -95,6 +96,9 @@ export async function startRemoteAccess(options: { bindAddress?: string; port?: 
   const bindAddress = options.bindAddress ?? config.bindAddress ?? pickLanAddress()
   if (!bindAddress) throw new Error('No se encontro una IP de red local (Wi-Fi o Ethernet) en esta PC.')
   assertBindable(bindAddress)
+  // E1.8 (contrato E1 §3.8): la primera vez se cifra la clave del certificado; dentro de la ventana del primer arranque
+  // de un perfil nuevo, se espera a que la clave maestra este en `Local State` (si no, un corte la volveria ilegible).
+  await waitForSafeStorageKeyOnDisk()
   const identity = loadOrCreateRemoteIdentity()
   const cert = issueSelfSignedCertificate(identity.privateKey, [bindAddress])
   const bootId = randomBytes(6).toString('hex')
@@ -108,7 +112,7 @@ export async function startRemoteAccess(options: { bindAddress?: string; port?: 
   })
   // Puerto REAL (options.port 0 = el que asigne el sistema, usado por los tests): entra en el Host esperado y en el QR.
   const port = (server.address() as AddressInfo).port
-  const state: Running = { server, bindAddress, port, bootId, pin: identity.pin, identityPersistent: identity.persistent }
+  const state: Running = { server, bindAddress, port, bootId, pin: identity.pin, identityPersistent: identity.persistent, identityReplaced: identity.replacedUnreadable === true }
   server.on('request', (req, res) => {
     handleRequest(state, req, res).catch(() => { if (!res.headersSent) sendJson(res, 500, { error: 'internal' }); else res.end() })
   })

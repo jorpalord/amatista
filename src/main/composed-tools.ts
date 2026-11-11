@@ -37,6 +37,22 @@ export const HARD_CONFIRM_TOOLS: ReadonlySet<string> = new Set([
   'browser_navigate', 'browser_click', 'browser_type', 'browser_screenshot'
 ])
 
+/** E1.6 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.4): herramientas con efectos fuera de la
+ *  conversacion. Cada ejecucion queda en el diario de la ejecucion (`action_started`/`action_finished`); si la app se
+ *  corta en el medio, la accion queda pendiente de revisar y nunca se repite sola. Las de solo lectura no se registran.
+ *  Una herramienta nueva con efectos tiene que agregarse aca. */
+export const EFFECT_TOOL_NAMES: ReadonlySet<string> = new Set([
+  // archivos y comandos
+  'write_file', 'apply_patch', 'revert_file', 'run_command', 'terminal_exec', 'generate_image', PROPOSE_COMPOSED_TOOL,
+  // Familia A (control del equipo) y Familia B (sistema)
+  'mouse_move', 'mouse_click', 'keyboard_type', 'clipboard_set',
+  'open_app', 'close_app', 'lock_screen', 'power', 'volume', 'notify', 'open_folder', 'open_url',
+  // navegador embebido
+  'browser_navigate', 'browser_click', 'browser_type',
+  // otros chats
+  'send_to_window', 'parallel_ask'
+])
+
 /** Nunca dentro de una receta: una receta no puede extender el catalogo, orquestar turnos en otros paneles ni
  *  salir del modo plan. */
 export const RECIPE_EXCLUDED_TOOLS: ReadonlySet<string> = new Set([

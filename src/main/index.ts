@@ -22,6 +22,8 @@ import { registerModel3DProtocolScheme } from './model-3d-reader'
 import { waitForProcessTreeKills } from './process-tree'
 import { registerRemoteAccessIpc } from './ipc-remote-access'
 import { stopRemoteAccess } from './remote-server'
+import { closeChatDatabase } from './chat-store'
+import { recoverInterruptedRuns } from './run-store'
 
 // Storage centralizado: TODO lo que Amatista (y Electron internamente:
 // cache, cookies, local storage) escribe en disco vive bajo D:\AMATISTA\data.
@@ -80,6 +82,15 @@ app.whenReady().then(() => {
   // nunca debe forzar el cambio de proveedor activo por su cuenta.
   setSettings(sanitizeSettings(loadSettings(), true))
   saveSettings(settings)
+  // E1.6 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.4): antes de mostrar nada, las ejecuciones que
+  // quedaron a medias por un cierre anterior pasan a `interrumpido`, con su aviso en el chat (y uno por cada accion
+  // sin resultado conocido). Nunca bloquea el arranque.
+  try {
+    const recovered = recoverInterruptedRuns()
+    if (recovered.length > 0) console.log(`[amatista] ${recovered.length} ejecucion(es) interrumpida(s) por un cierre anterior`)
+  } catch (error) {
+    console.error('[amatista] no se pudieron recuperar las ejecuciones interrumpidas', error)
+  }
   createAppWindow()
   // Fase Paneles-1: windowRegistry (Fase 22a) se retiro por completo -- la
   // pregunta "hay alguna ventana abierta" ahora se responde con la API
@@ -105,6 +116,11 @@ app.on('before-quit', () => {
     // Best-effort: si falla (carpeta bloqueada, etc.) no bloquea el cierre.
     // El proximo arranque la limpia igual via el mecanismo garantizado.
   }
+})
+
+// E1.6 (§3.6): la base se cierra al final, cuando ya no queda ninguna ventana ni turno que escriba.
+app.on('will-quit', () => {
+  closeChatDatabase()
 })
 
 app.on('window-all-closed', () => {

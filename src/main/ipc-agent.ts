@@ -59,11 +59,13 @@ import {
   MAX_CONCURRENT_SESSIONS,
   panelToChatId,
   resolveChatIdForPanel,
+  resolveToolApproval,
   requestHardToolApproval,
   requestRecipeRunApproval,
   requestSessionToolApproval,
   resolvedWorkspace,
   sendSessionEvent,
+  sendToChatWindow,
   sessionRegistry,
   setBrowserControlActive,
   setComputerUseActive,
@@ -85,7 +87,10 @@ import { runtimeAttachmentView } from './attachments'
 import type { ParallelSubtaskAssignment } from './parallel-orchestrator'
 import type { ExecuteContext } from './tool-registry'
 import { listComposedToolDefinitions } from './composed-tools'
-import type { ChatAttachment, ConversationMessage, SandboxMode, TodoList } from '../shared/types'
+import type { ChatAttachment, ConversationMessage, EngineIdentity, RunLifecycle, SandboxMode, TodoList } from '../shared/types'
+import { beginRun, endRun } from './run-store'
+import { AssistantOutputWriter, STOPPED_MARK, codexMessageKey, persistInjectedUserMessage, persistSystemNotice } from './turn-output'
+import { extractAssistantText } from '../shared/agent-event-text'
 
 const DEBUG_TOOLS = process.env.AMATISTA_DEBUG_TOOLS === '1'
 
@@ -220,6 +225,10 @@ export function buildSessionToolContext(chatId: string, session: SessionRuntimeS
 export interface RunTurnPayload {
   text: string
   chatId?: string
+  /** E1.4: presente solo cuando el turno lo inicia main (send_to_window, parallel_ask): main guarda `text` como
+   *  mensaje de usuario del chat destino, con la marca del chat que lo mando. Sin esto, ese pedido no quedaba
+   *  guardado en ningun lado. */
+  injectedBy?: { fromLabel: string }
   attachments?: ChatAttachment[]
   history?: ConversationMessage[]
   modelId: string
@@ -327,6 +336,11 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
   // queda intacto como handle de cancel de API (desconflaciado: turnInFlight
   // es la SEÑAL de ocupacion, currentTurnAbort el HANDLE de cancel de API).
   session.turnInFlight = true
+  // E1.6: promesa que se resuelve al final del `finally` de abajo (el turno termino del todo). cancelTurnAndWait()
+  // (runtime-state.ts) la usa para cerrar la app, editar o regenerar sin pisar un turno a medio terminar.
+  let markTurnSettled!: () => void
+  session.turnSettled = new Promise<void>(resolve => { markTurnSettled = resolve })
+  session.currentRunDiscarded = false
   // F1 del rediseño de sesiones en segundo plano: "desde cuando" corre este
   // turno -- unico dato que le faltaba a turnInFlight para poder anunciar
   // actividad en segundo plano (badge/vista agregada, ver broadcastBackgroundActivity()
@@ -341,21 +355,72 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
   // runParallelAsk() para cascadear la cancelacion del origen a las
   // sub-tareas hijas sin importar que runtime corria el origen.
   session.turnAbortSignal = new AbortController()
+  // E1.3 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.2): la ejecucion se abre aca -- despues de los
+  // guards (un turno rechazado no deja fila) y antes de llamar al runtime -- con la identidad del motor de la SESION.
+  // `run/started`/`run/finished` son eventos propios de main, para TODOS los runtimes; los `turn/*` de cada runtime
+  // siguen intactos (el renderer los usa para su estado de turno, y un turn/completed extra lo romperia).
+  const run = beginRun(chatId, engineIdentityOf(session, payload))
+  session.currentRunId = run.runId
+  session.currentTurnSteps = [] // E1.5: pasos de herramientas de ESTE turno
+  session.currentToolRunning = null
+  sendSessionEvent(chatId, {
+    kind: 'notification',
+    method: 'run/started',
+    params: { runId: run.runId, startedAt: run.startedAt, runtime: session.activeRuntime, providerId: session.provider?.id ?? payload.providerId, modelId: session.model?.id ?? payload.modelId }
+  })
+  // E1.4 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.2): el texto del asistente lo guarda main, con
+  // el mismo id que viaja como `itemId` y que el renderer usa para ese mensaje (doble escritura idempotente).
+  const output = new AssistantOutputWriter(payload.chatId?.trim() || session.activeChatId, {
+    providerId: session.provider?.id ?? payload.providerId,
+    modelId: session.model?.id ?? payload.modelId,
+    runtime: session.activeRuntime ?? undefined
+  }, { steps: () => [...session.currentTurnSteps] }) // E1.5: los pasos se guardan con el mensaje
+  session.currentOutput = output
+  let lifecycle: RunLifecycle = 'fallido'
+  let failure: string | undefined
+  let backstopFired = false
   const backstopMs = mainTurnBackstopMs()
   const backstopTimer = setTimeout(() => {
     if (!session.turnInFlight) return
+    backstopFired = true
     session.cancelCurrentTurn?.()
     session.currentTurnAbort?.abort()
+    const backstopError = `ERROR AGENTE: el turno lleva mas de ${Math.round(backstopMs / 1000)}s sin completarse (backstop de main -- red de seguridad absoluta, cubre el caso sin ningun panel mostrando este chat). El turno se cerro.`
+    // E1.4: main guarda el aviso con el texto EXACTO que muestra el renderer para un evento 'error'
+    // (`ERROR AGENTE: ${error}`, App.tsx) y le pasa el id, asi el guardado del renderer es el mismo mensaje.
+    const messageId = persistSystemNotice(payload.chatId?.trim() || session.activeChatId, `ERROR AGENTE: ${backstopError}`)
     sendSessionEvent(chatId, {
       kind: 'notification',
       method: 'error',
-      params: { error: `ERROR AGENTE: el turno lleva mas de ${Math.round(backstopMs / 1000)}s sin completarse (backstop de main -- red de seguridad absoluta, cubre el caso sin ningun panel mostrando este chat). El turno se cerro.` }
+      params: { error: backstopError, messageId }
     })
   }, backstopMs)
   try {
-    return await dispatchTurnForWindow(chatId, payload, session)
+    const result = await dispatchTurnForWindow(chatId, payload, session, output)
+    if (backstopFired) {
+      lifecycle = 'fallido'
+      failure = `backstop de main: el turno supero ${Math.round(backstopMs / 1000)}s`
+    } else {
+      lifecycle = result.cancelled ? 'cancelado' : result.success ? 'terminado' : 'fallido'
+    }
+    return result
+  } catch (error) {
+    lifecycle = 'fallido'
+    failure = error instanceof Error ? error.message : String(error)
+    throw error
   } finally {
     clearTimeout(backstopTimer)
+    output.close() // texto en streaming que haya quedado sin guardar (un error a mitad de turno)
+    session.currentOutput = null
+    session.currentToolRunning = null
+    session.pendingServerRequests.clear() // E1.5: un pedido de Codex no sobrevive a su turno
+    const endedAt = endRun(run, lifecycle, failure)
+    session.currentRunId = null
+    sendSessionEvent(chatId, {
+      kind: 'notification',
+      method: 'run/finished',
+      params: { runId: run.runId, endedAt, lifecycle, ...(failure ? { failure } : {}) }
+    })
     // F1 del rediseño de sesiones en segundo plano: se decide ANTES de
     // limpiar turnInFlight/turnStartedAt -- "el turno termino y en ESE
     // momento ningun panel lo estaba mostrando" es justo la condicion
@@ -379,6 +444,22 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
     session.cancelCurrentTurn = null
     session.turnAbortSignal = null
     broadcastBackgroundActivity()
+    session.turnSettled = null
+    markTurnSettled() // E1.6: recien aca el turno termino del todo
+  }
+}
+
+/** E1.3: identidad del motor de una ejecucion, tomada de la sesion (lo conectado), no del panel. */
+function engineIdentityOf(session: SessionRuntimeState, payload: RunTurnPayload): EngineIdentity {
+  return {
+    providerId: session.provider?.id ?? payload.providerId,
+    providerType: session.provider?.type ?? 'anthropic',
+    modelId: session.model?.id ?? payload.modelId,
+    modelString: session.model?.model ?? '',
+    runtime: session.activeRuntime ?? '',
+    sandbox: session.sandbox,
+    ...(payload.effort ? { effort: payload.effort } : {}),
+    planMode: { active: session.planModeActive, enforced: session.planModeEnforced }
   }
 }
 
@@ -386,7 +467,7 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
  *  el unico dueño del ciclo de vida de turnInFlight (set + guard + finally).
  *  `session` llega como parametro (ya resuelto y validado por el wrapper) --
  *  el cuerpo es identico al de antes, no se reindenta. */
-async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, session: SessionRuntimeState): Promise<RunTurnResult> {
+async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, session: SessionRuntimeState, output: AssistantOutputWriter): Promise<RunTurnResult> {
   // Se captura AHORA, antes de cualquier await: si el usuario cambia de chat
   // (o de workspace) mientras esta llamada sigue en vuelo, session.activeChatId /
   // session.activeWorkspace pueden apuntar a otro chat para cuando la
@@ -395,6 +476,12 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
   // mezclando historial entre chats.
   const requestChatId = payload.chatId?.trim() || session.activeChatId
   const requestWorkspace = session.activeWorkspace
+  // E1.4: turno iniciado por main -- el pedido se guarda como mensaje de usuario del chat destino y, si ese chat se
+  // ve en un panel, se le muestra (mismo canal que el resultado de send_to_window en el chat de origen).
+  if (payload.injectedBy) {
+    const stored = persistInjectedUserMessage(requestChatId, payload.text, payload.injectedBy.fromLabel)
+    if (stored && requestChatId) sendToChatWindow(requestChatId, 'chat:incomingMessage', stored as unknown as Record<string, unknown>)
+  }
   // Fase 22c: si esta sesion ya se conecto, provider/model ya estan
   // guardados en la sesion (agent:connect) -- se usan directo, SIN volver
   // a buscarlos en settings.providers. Es el chokepoint real confirmado
@@ -458,6 +545,9 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
     // wireCodex ya reenvia al panel, sin cambios ahi). Timeout defensivo
     // si el turno nunca completa, no cuelga para siempre.
     let accumulatedText = ''
+    // E1.5: texto final de Codex con el MISMO criterio que la interfaz (extractAssistantText sobre turn/completed,
+    // shared/agent-event-text.ts); si no trae texto, lo acumulado de los deltas.
+    let completedText = ''
     let turnCancelled = false
     const CODEX_TURN_TIMEOUT_MS = 120_000
     // PIEZA 5 del fix del Hallazgo 1 (docs/_arch/verify_parallel_idle_detection_design.md,
@@ -475,8 +565,15 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
       const timer = setTimeout(() => finishTurn?.(), CODEX_TURN_TIMEOUT_MS)
       const onNotification = (message: { method?: string; params?: unknown }): void => {
         if (message.method === 'item/agentMessage/delta') {
-          accumulatedText += extractCodexDeltaText(message.params)
+          const delta = extractCodexDeltaText(message.params)
+          accumulatedText += delta
+          output.adoptMessageId(codexMessageKey(message.params))
+          output.append(delta)
         } else if (message.method === 'turn/completed' || message.method === 'turn/cancelled') {
+          if (message.method === 'turn/completed') {
+            completedText = extractAssistantText(message.params)
+            output.adoptMessageId(codexMessageKey(message.params))
+          }
           finishTurn?.()
         }
       }
@@ -529,13 +626,16 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
     // de Codex (confirmado que no expone un metodo real de cancelacion
     // enviable; matar el proceso sigue siendo la unica cancelacion real).
     if (turnCancelled) {
+      output.cancelled(accumulatedText)
       sendSessionEvent(chatId, {
         chatId: requestChatId,
         workspace: requestWorkspace,
         kind: 'notification',
         method: 'turn/cancelled',
-        params: { partialText: accumulatedText || undefined }
+        params: { partialText: accumulatedText || undefined, itemId: output.messageId }
       })
+    } else {
+      output.finish(completedText || accumulatedText)
     }
     // Fix real (docs/_arch/verify_codex_compaction_need.md): mismo patron
     // fire-and-forget que los branches API (mas abajo) y CLI (f54cda8) --
@@ -578,11 +678,15 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
   if (session.activeRuntime === 'deepseek-pwa') {
     if (!session.pwaRuntime) throw new Error('DeepSeek PWA no esta conectado.')
     const pwa = session.pwaRuntime
-    const itemId = `deepseek-pwa-${Date.now()}`
+    // E1.2/E1.4: id unico del mensaje, el mismo que guarda main (output) y que usa el renderer.
+    const itemId = output.messageId
     const emit = (method: string, params: Record<string, unknown>): void => {
       sendSessionEvent(chatId, { chatId: requestChatId, workspace: requestWorkspace, kind: 'notification', method, params })
     }
-    const coalescer = new DeltaCoalescer(delta => emit('item/agentMessage/delta', { itemId, delta }))
+    const coalescer = new DeltaCoalescer(delta => {
+      emit('item/agentMessage/delta', { itemId, delta })
+      output.append(delta) // E1.4: guardado en streaming, como mucho cada 2 s
+    })
     const thinkStep = 'Pensamiento profundo (DeepThink)'
     let thinking = false
 
@@ -668,7 +772,10 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
         // Cancelacion REAL (stop_stream, status INCOMPLETE): el parcial ya se transmitio bajo este itemId -- se
         // reemplaza ahi mismo con la marca (turn/cancelled con partialText crearia un 2do mensaje duplicado).
         const partial = withPreambles(result.outcome.responseText.trim())
-        if (partial) emit('item/completed', { itemId, item: { type: 'agentMessage', id: itemId, text: `${partial}\n\n_[Detenido por el usuario]_` } })
+        if (partial) {
+          output.finish(`${partial}${STOPPED_MARK}`)
+          emit('item/completed', { itemId, item: { type: 'agentMessage', id: itemId, text: `${partial}${STOPPED_MARK}` } })
+        }
         emit('turn/cancelled', {})
         return { success: true, cancelled: true, text: partial || undefined }
       }
@@ -722,16 +829,18 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
       // Tope de rondas alcanzado sin respuesta final -- mismo criterio honesto que el camino API
       // (MAX_TOOL_LOOP): nunca se inventa una respuesta, se dice la verdad y se cierra el turno.
       const message = withPreambles(`Se alcanzo el limite de ${maxRounds} rondas de tool-calling con DeepSeek PWA sin una respuesta final.`)
+      output.finish(message)
       emit('item/completed', { itemId, item: { type: 'agentMessage', id: itemId, text: message } })
-      if (thermometerNotice) emit('deepseek-pwa/contextNotice', { message: thermometerNotice })
+      if (thermometerNotice) emit('deepseek-pwa/contextNotice', { message: thermometerNotice, messageId: persistSystemNotice(requestChatId, thermometerNotice) })
       emit('turn/completed', {})
       return { success: true, text: message }
     }
     if (requestChatId && finalRemoteSessionId) setChatRemoteSessionId(requestChatId, finalRemoteSessionId)
+    output.finish(finalOutcome.responseText)
     emit('item/completed', { itemId, item: { type: 'agentMessage', id: itemId, text: finalOutcome.responseText } })
     // Aviso del termometro: mensaje de sistema aparte (no ensucia la respuesta, y los mensajes de sistema nunca se
     // reenvian a DeepSeek como historial).
-    if (thermometerNotice) emit('deepseek-pwa/contextNotice', { message: thermometerNotice })
+    if (thermometerNotice) emit('deepseek-pwa/contextNotice', { message: thermometerNotice, messageId: persistSystemNotice(requestChatId, thermometerNotice) })
     emit('turn/completed', {})
     return { success: true, text: finalOutcome.responseText }
   }
@@ -750,7 +859,8 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
       // ignoran, mismo criterio que antigravity/gemini ya ignoraban effort.
       const result = await session.apiRuntime.send(payload.text, context, abort.signal, payload.effort)
       session.activeContextSeeded = true
-      const itemId = `${session.activeRuntime}-${Date.now()}`
+      const itemId = output.messageId
+      output.finish(result.text, result.attachments)
       sendSessionEvent(chatId, {
         chatId: requestChatId,
         workspace: requestWorkspace,
@@ -787,12 +897,13 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
     } catch (error) {
       if (error instanceof TurnCancelledError) {
         session.activeContextSeeded = true
+        output.cancelled(error.partialText)
         sendSessionEvent(chatId, {
           chatId: requestChatId,
           workspace: requestWorkspace,
           kind: 'notification',
           method: 'turn/cancelled',
-          params: { partialText: error.partialText }
+          params: { partialText: error.partialText, itemId: output.messageId }
         })
         // No se relanza: cancelar es un cierre limpio, no un error del
         // agente — el renderer no debe caer en agentState='error' por esto.
@@ -832,7 +943,8 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
     cliRuntime.updateMaxTurns(settings.maxTurnsCli)
     const result = await cliRuntime.send(payload.text, seedContext, payload.effort)
     session.activeContextSeeded = true
-    const itemId = `${session.activeRuntime}-${Date.now()}`
+    const itemId = output.messageId
+    output.finish(result.text)
     sendSessionEvent(chatId, {
       chatId: requestChatId,
       workspace: requestWorkspace,
@@ -882,12 +994,13 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
     // propagandose identico a como lo hacia antes de este fix.
     if (error instanceof TurnCancelledError) {
       session.activeContextSeeded = true
+      output.cancelled(error.partialText)
       sendSessionEvent(chatId, {
         chatId: requestChatId,
         workspace: requestWorkspace,
         kind: 'notification',
         method: 'turn/cancelled',
-        params: { partialText: error.partialText }
+        params: { partialText: error.partialText, itemId: output.messageId }
       })
       return { success: true, cancelled: true, text: error.partialText }
     }
@@ -901,7 +1014,7 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
 function deepSeekPwaHooks(chatId: string): DeepSeekPwaHooks {
   return {
     onNeedsHuman: (reason, message) => {
-      sendSessionEvent(chatId, { kind: 'notification', method: 'deepseek-pwa/needsHuman', params: { reason, message } })
+      sendSessionEvent(chatId, { kind: 'notification', method: 'deepseek-pwa/needsHuman', params: { reason, message, messageId: persistSystemNotice(chatId, message) } })
       if (!sessionRegistry.get(chatId)?.visiblePanelId && Notification.isSupported()) {
         new Notification({
           title: 'AMATISTA',
@@ -1571,18 +1684,17 @@ export function registerAgentIpc(): void {
     const session = getSession(resolveChatIdForPanel(payload.panelId))
     if (!session.codexClient) throw new Error('Codex no esta conectado.')
     session.codexClient.respondToServerRequest(payload.requestId, payload.result)
+    session.pendingServerRequests.delete(String(payload.requestId)) // E1.5
     return { success: true }
   })
 
   ipcMain.handle('agent:toolApproval:respond', (_event, payload: { panelId: string; id: string; approved: boolean; trust?: boolean }) => {
     const chatId = resolveChatIdForPanel(payload.panelId)
-    const session = getSession(chatId)
-    const resolve = session.pendingToolApprovals.get(payload.id)
-    if (!resolve) return { success: false }
-    session.pendingToolApprovals.delete(payload.id)
-    if (payload.approved && payload.trust) setSessionToolTrust(chatId, true)
-    resolve(payload.approved)
-    return { success: true }
+    // E5.0: la regla "solo una aprobacion de tipo 'session' puede activar la confianza" la aplica main
+    // (resolveToolApproval), no solo el checkbox escondido del renderer.
+    const outcome = resolveToolApproval(chatId, payload.id, payload.approved, payload.trust === true)
+    if (!outcome) return { success: false }
+    return { success: true, trustIgnored: outcome.trustIgnored }
   })
 
   ipcMain.handle('agent:toolTrust:disable', (_event, payload: { panelId: string }) => {

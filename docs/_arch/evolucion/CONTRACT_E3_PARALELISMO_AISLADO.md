@@ -1,0 +1,148 @@
+# CONTRACT — Etapa 3: paralelismo aislado e integración
+
+> **Estado:** diseño, sin implementar. Base: Amatista 0.16.0, `master` @ `6a06a35`.
+> **Ruta:** [`RUTA_EVOLUCION_AMATISTA.md`](../RUTA_EVOLUCION_AMATISTA.md), etapa 3. **Plan:** [`PLAN.md`](PLAN.md).
+> **Depende de:** etapa 1 (identidad por `chatId`, persistencia desde el motor) y etapa 2 (tareas, ejecuciones, comprobaciones). **Requiere decidir F2** (orquestación hacia sesiones en segundo plano, `docs/_arch/PENDING.md`).
+> Nota de nombres: desde F0, `sessionRegistry` se indexa por `chatId`; los campos que todavía se llaman `panelId` (por ejemplo `ParallelSubtaskAssignment.panelId`) guardan un `chatId` (`runtime-state.ts:278-286`, `tests/regression/parallel-ask-identity.test.ts:79`).
+
+## 1. Objetivo
+
+Que varios modelos trabajen a la vez sobre partes de una misma tarea, cada uno aislado, y que sus cambios se integren de forma revisable, sin pisarse y sin aparentar éxito.
+
+## 2. Estado actual verificado
+
+### 2.1 `parallel_ask` hoy
+
+- **Reparto plano por turnos:** cada sub-tarea va, en round-robin, a un chat **ya conectado, inactivo y visible** distinto del origen (`parallel-orchestrator.ts:77-95`, `:126-127`). No crea chats ni sesiones.
+- **Tope real:** el destino debe estar en un panel visible y la interfaz admite 4 paneles (`App.tsx:322`), así que hay como máximo **3 destinos**. `MAX_CONCURRENT_SESSIONS = 8` solo se aplica al conectar (`runtime-state.ts:395`; `ipc-agent.ts:993-998`).
+- **Sin historial ni registro de la sub-tarea:** el pedido viaja sin `history` ni `chatId` (`parallel-orchestrator.ts:256-267`), así que los runtimes API no ven la conversación previa del destino, y main no guarda el pedido como mensaje del chat destino.
+- **Mismo workspace, sin aislamiento:** cada sub-tarea corre en el workspace y sandbox vivos del destino; no se comprueba que coincida con el del origen.
+- **Guardas que sí existen y se reutilizan:** identidad aprobada (chat, workspace, proveedor, modelo) revalidada justo antes de despachar, con mensajes distintos para "ocupado" y "cambió la identidad" (`parallel-orchestrator.ts:212-253`); `runTurnForWindow` rechaza un turno si ya hay otro en vuelo (`ipc-agent.ts:318-320`).
+- **Cancelación en cascada:** abortar el origen cancela los destinos en curso y marca canceladas las que no arrancaron (`parallel-orchestrator.ts:183-199`).
+- **Resultados:** vuelven como texto de la herramienta del turno de origen (`tool-registry.ts:495-504`).
+
+### 2.2 Huecos y errores conocidos que afectan a esta etapa
+
+| # | Hallazgo | Dónde |
+|---|---|---|
+| H1 | La autoapertura de `send_to_window` usa el id del panel físico como clave de sesión → "Agente no conectado" (se corrige en E1.1) | `cross-window-messaging.ts:311-314`; `App.tsx:4913-4918` |
+| H2 | En el camino CLI, main no recuerda qué plan se aprobó: el proceso MCP reenvía las asignaciones y el pipe solo verifica que sea un array | `mcp-approval-pipe.ts:344-348` |
+| H3 | En el camino API, "solo el chat principal puede orquestar" se cumple **escondiendo** la herramienta del catálogo; el ejecutor no vuelve a comprobarlo | `api-agent-runtime.ts:1269-1306`; `tool-registry.ts:3602-3637` |
+| H4 | La descripción MCP de `parallel_ask` dice que cancelar no cancela las sub-tareas; el código ya las cancela | `mcp-lsp-server.ts:482-484` vs `parallel-orchestrator.ts:183-186` |
+| H5 | Codex: al vencer `CODEX_TURN_TIMEOUT_MS` (120 s) el turno se da por terminado pero el app-server sigue trabajando; el destino parece libre | `ipc-agent.ts:462-564` |
+| H6 | `send_to_window` no cancela el turno destino si se cancela el origen | `cross-window-messaging.ts` (sin `AbortSignal`) |
+| H7 | Protección contra escrituras obsoletas (hash por sesión) solo para runtimes API y DeepSeek PWA; las ediciones nativas de CLI y Codex, `run_command`, `terminal_exec` y el editor de la interfaz no la tienen | `tool-registry.ts:2328-2375`, `:2892-3005`; `ipc-projects-workspace.ts:128-133` |
+| H8 | No hay pruebas de `send_to_window`, de `runParallelAsk` por el pipe, de la cascada de cancelación ni del timeout de Codex | `tests/regression/` |
+| H9 | No hay ningún código de ramas, checkouts ni worktrees | búsqueda en `src/` |
+
+### 2.3 Lo que complica usar worktrees
+
+- El VCS oculto se indexa por la **ruta** del workspace (`local-vcs.ts:48-57`): cada worktree tiene su propio historial oculto.
+- La agrupación de paneles, los alias "Panel N" y la resolución de `send_to_window` dependen de compartir `workspace_path` (`chat-store.ts:372-389`; `App.tsx:4763-4802`; `cross-window-messaging.ts:264-267`).
+- Cambiar el workspace de una sesión obliga a reconectar (`ipc-agent.ts:1015`), lo que reinicia MCP, el hilo de Codex, el modo plan y la confianza.
+- Por worktree hay un `LspManager`, un `TerminalManager` y un `McpManager` propios (`ipc-agent.ts:1121`; `terminal-manager.ts:94-95`; `mcp-client.ts:73`).
+- `AGENTS.md`, `.skills/` y `.amatista/composed-tools/` tienen que existir en cada worktree; los worktrees heredan los archivos versionados, no los ignorados.
+- Un worktree **dentro** de la raíz del proyecto queda dentro del confinamiento de las sesiones del checkout principal, que podrían escribir en él.
+- En "Acceso completo", los CLI no están confinados de verdad (`--add-dir` solo agrega una carpeta; `cli-agent-runtime.ts:584-627`).
+
+## 3. Diseño
+
+### 3.1 Plan como red de dependencias
+
+```ts
+interface SubtaskNode {
+  id: string
+  title: string
+  instructions: string
+  dependsOn: string[]
+  role: 'analisis' | 'implementacion' | 'revision' | 'integracion'
+  target: { providerId: string; modelId: string }       // elegido por el humano o por su política
+  isolation: 'lectura-compartida' | 'worktree' | 'exclusivo'
+  acceptance: string[]                                    // ids de criterios de la tarea (etapa 2)
+  timeoutMs: number
+}
+
+interface ParallelPlan {
+  planId: string                 // generado y guardado por main
+  taskId: TaskId
+  baseCommit?: string
+  nodes: SubtaskNode[]
+  contentHash: string            // sha256 del plan canónico; lo que aprobó el humano
+}
+```
+
+- **Validación antes de mostrar la aprobación:** ids únicos, dependencias existentes, **sin ciclos** (orden topológico de Kahn: si al vaciar la cola quedan nodos con grado de entrada > 0, hay ciclo y el plan se rechaza con los nodos involucrados), tope de nodos (propuesta: 12).
+- **La aprobación se ata al plan, no a lo que reenvíe el modelo:** main guarda `ParallelPlan` y la aprobación cubre exactamente `planId` + `contentHash`. El camino CLI manda solo `planId` (corrige H2). Cualquier diferencia → rechazo.
+- La aprobación sigue siendo incondicional (`ctx.confirm`, hoy `tool-registry.ts:3602-3637`) y muestra el grafo completo: nodos, dependencias, destino, aislamiento y tiempo máximo.
+
+### 3.2 Sesiones de sub-tarea (requiere decidir F2)
+
+Hoy las sub-tareas se "prestan" a chats visibles del usuario. Para esta etapa se propone que **main cree sesiones dedicadas**:
+
+- Cada nodo crea un chat hijo (`parent_chat_id` = chat de origen) con el pedido persistido como mensaje de usuario por main (requiere E1).
+- Esas sesiones corren en segundo plano: no ocupan paneles y se pueden abrir para mirar.
+- Respuestas a las 3 preguntas abiertas de F2 (a confirmar, §6):
+  1. **Aprobación:** las aprobaciones de una sub-tarea se muestran en el chat de **origen** (que tiene panel), con la etiqueta del nodo. Si el origen tampoco está visible, quedan pendientes en el aviso fijo de la ventana (mismo patrón que la confirmación de emparejamiento).
+  2. **Entrega de resultados:** por la persistencia desde el motor (E1), no por `chat:incomingMessage`.
+  3. **Tope:** contador propio de sub-tareas (propuesta: 4 en paralelo), separado de las 8 sesiones del usuario.
+
+### 3.3 Aislamiento
+
+| `isolation` | Uso | Regla |
+|---|---|---|
+| `lectura-compartida` | análisis, revisión | Sandbox forzado a `read-only` para ese nodo; comparte el workspace |
+| `worktree` | implementación en un repo Git | Worktree propio **fuera** de la raíz del proyecto: `<STORAGE_ROOT>/worktrees/<repoId>/<planId>/<nodeId>`, rama `amatista/<taskId>/<nodeId>` desde `baseCommit` |
+| `exclusivo` | escrituras en un workspace que no es Git | Un solo nodo con escritura a la vez sobre ese workspace (cerrojo en main); los demás esperan |
+
+- El `baseCommit` se fija al aprobar. Qué hacer con cambios sin commitear del usuario es una decisión abierta (§6).
+- El worktree se crea y se borra con `git worktree add` / `git worktree remove` sobre el repo real. Main nunca hace `push`, nunca reescribe ramas del usuario y nunca borra ramas `amatista/*` con cambios sin integrar sin preguntar.
+- El VCS oculto de cada worktree es independiente; se documenta y se acepta.
+
+### 3.4 Despacho
+
+- **Bucle de despacho:** mientras haya nodos sin terminar, se toman los "elegibles" (todas sus dependencias `terminado` y comprobadas) hasta el tope de concurrencia; se despachan con la misma revalidación de identidad de hoy y se espera el primer final (`Promise.race` sobre los nodos en curso), sin sondeo.
+- **Estados por nodo:** `en_cola`, `bloqueado` (una dependencia falló o fue cancelada), `ejecutando`, `esperando_aprobacion`, `terminado`, `fallido`, `cancelado`, `interrumpido`, `excedio_tiempo`.
+- Un fallo nunca aborta a los hermanos independientes; bloquea solo a sus dependientes.
+- Tiempo máximo por nodo; al vencer se usa la cancelación real del runtime (corrige que Codex quede corriendo, H5).
+- Cancelar el origen cancela los nodos en curso y deja los pendientes en `cancelado`; no quedan procesos sin control (reutiliza `killProcessTree`).
+
+### 3.5 Integración
+
+- Un nodo `integracion` crea su propio worktree desde `baseCommit` y aplica las ramas de los nodos en orden topológico con `git merge --no-ff --no-commit` + commit con atribución (`Nodo <id> (<modelo>)`).
+- **Un conflicto es un resultado, no un error a esconder:** se detiene, se reporta con los archivos en conflicto y se ofrece resolverlo (humano o un nodo de resolución aprobado aparte). Nunca se descartan cambios para aparentar éxito.
+- Sobre el resultado combinado corren las comprobaciones de la tarea (etapa 2).
+- **Llevar el resultado al checkout del usuario requiere aceptación humana** y se hace sin reescribir historia: fast-forward si es posible; si no, se muestra el diff y el humano decide.
+
+## 4. Invariantes (lo que las pruebas tienen que demostrar)
+
+1. Dos implementadores nunca escriben en el mismo checkout.
+2. Un nodo no arranca antes de que sus dependencias estén `terminado`.
+3. Cambiar proveedor, modelo o workspace de un destino durante la aprobación no redirige el trabajo (guarda de identidad actual, extendida a nodos).
+4. Lo que se ejecuta es exactamente el plan aprobado (`planId` + `contentHash`).
+5. Un conflicto aparece como conflicto.
+6. Cancelar el origen no deja nodos ni procesos huérfanos.
+7. La integración conserva la atribución por nodo y pasa las comprobaciones acordadas antes de ofrecerse para aceptar.
+
+## 5. Incrementos
+
+| Id | Alcance | Prueba específica |
+|---|---|---|
+| E3.0 | Correcciones previas: H3 (comprobar "chat principal" también al ejecutar), H4 (descripción MCP), H5 (timeout de Codex: cortar o marcar `interrumpido`), H6 (cascada de cancelación en `send_to_window`), H8 (pruebas que faltan). H1 se corrige en E1.1 | Una prueba por hallazgo, en rojo antes y en verde después |
+| E3.1 | Decisión F2 y sesiones de sub-tarea en segundo plano | Una sub-tarea corre sin panel, su pedido y su respuesta quedan persistidos, la aprobación aparece en el origen |
+| E3.2 | `ParallelPlan`: validación (ciclos), guardado en main, aprobación atada a `planId` + hash, también por el pipe CLI | Plan con ciclo rechazado; plan alterado por el pipe rechazado |
+| E3.3 | Despachador con dependencias, estados, tope y tiempo por nodo | Grafo de 4 nodos con una dependencia fallida: los independientes terminan, el dependiente queda `bloqueado` |
+| E3.4 | Worktrees: crear, conectar la sesión del nodo, limpiar | Repo temporal: 2 implementadores en paralelo sin tocar el checkout principal |
+| E3.5 | Integración, conflictos, comprobaciones combinadas y aceptación | Conflicto real reportado como conflicto; integración limpia con atribución |
+
+## 6. Decisiones abiertas
+
+1. **F2:** ¿se aprueban las respuestas de §3.2 (aprobaciones en el origen, entrega por persistencia, tope propio de 4)?
+2. **Cambios sin commitear del usuario al crear worktrees:** (a) exigir árbol limpio, (b) partir de `HEAD` e ignorarlos avisando, o (c) copiarlos al worktree. Recomendación: (a) por defecto, con (b) como opción explícita.
+3. **Sandbox de implementadores CLI en worktrees:** en "Acceso completo" los CLI no están confinados. ¿Se fuerza `workspace-write` para los nodos de implementación, o se acepta el riesgo?
+4. **Codex como destino:** el timeout de 120 s y la cancelación destructiva lo hacen frágil. ¿Se lo admite como nodo desde el principio o después de E3.0?
+5. **Quién elige el modelo de cada nodo:** el humano en el plan (recomendado para empezar) o una política suya de reparto (etapa 4).
+
+## 7. Fuera de alcance
+
+- Orquestación automática sin aprobación humana.
+- `push`, PRs o publicación de ramas: siempre manual.
