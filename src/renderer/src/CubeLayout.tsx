@@ -17,6 +17,7 @@ import {
   LATERAL_FACES,
   layoutFaces,
   orientationForFace,
+  reconcileFrontAndFocus,
   rotateRing,
   type CubeFace,
   type CubeOrientation
@@ -38,6 +39,11 @@ export interface CubeView {
   slotProps(index: number): { style?: CSSProperties; inert?: boolean; 'data-face'?: CubeFace }
   /** El panel esta plano y de frente (escala 1:1): su vista nativa del navegador se puede mostrar. */
   isPanelFlat(index: number): boolean
+  /** K2 (D3): el panel esta en la cara de frente, alineada y fuera de la vista general (aunque todavia este girando
+   *  hacia ahi). Es lo que main toma como "mirado"; los demas se tratan como desenganchados. En la grilla, todos. */
+  isPanelInteractive(index: number): boolean
+  /** K2: gira el cubo hasta dejar ese panel de frente (sale de la vista general). */
+  bringPanelToFront(panelId: string): void
   extraFaces: ReactNode
   controls: ReactNode
 }
@@ -64,11 +70,17 @@ function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
 }
 
-export function useCubeView(
-  enabled: boolean,
-  panels: CubePanel[],
-  options: { onAddPanel: () => void; onFrontPanelChange: (panelId: string) => void }
-): CubeView {
+export interface CubeViewOptions {
+  onAddPanel: () => void
+  onFrontPanelChange: (panelId: string) => void
+  /** K2: el panel enfocado de la app. Si cambia desde afuera (abrir un chat, agregar un panel, la lista de segundo
+   *  plano), el cubo lo trae al frente; si el cubo gira, el de frente pasa a ser el enfocado. */
+  focusedPanelId: string | null
+  /** K2: paneles con una aprobacion pendiente. Si alguno no esta de frente, aparece un aviso para traerlo. */
+  attentionPanelIds: string[]
+}
+
+export function useCubeView(enabled: boolean, panels: CubePanel[], options: CubeViewOptions): CubeView {
   const stageRef = useRef<HTMLDivElement | null>(null)
   const stage = useStageSize(stageRef, enabled)
   const [orientation, setOrientation] = useState<CubeOrientation>(INITIAL_ORIENTATION)
@@ -97,15 +109,37 @@ export function useCubeView(
     return () => window.clearTimeout(timer)
   }, [animating, orientation, overview])
 
-  // El panel de frente pasa a ser el enfocado de la app (la barra de estado sigue a quien se mira). `options` se lee
-  // por referencia: el objeto cambia en cada render y no debe redisparar el aviso.
+  // El panel de frente y el enfocado de la app son el mismo (la barra de estado sigue a quien se mira). K2: en las dos
+  // direcciones, con la regla de reconcileFrontAndFocus() (spatial-layout.ts). `options` se lee por referencia: el
+  // objeto cambia en cada render y no debe redisparar nada.
   const optionsRef = useRef(options)
   optionsRef.current = options
+  const orientationRef = useRef(orientation)
+  orientationRef.current = orientation
   const frontContent = faces[front]
   const frontPanelId = frontContent.kind === 'panel' ? frontContent.panelId : null
+  const focusedPanelId = options.focusedPanelId
+  const bringPanelToFront = useCallback((panelId: string): boolean => {
+    const face = LATERAL_FACES[panels.findIndex(panel => panel.panelId === panelId)]
+    if (!face) return false
+    move(orientationForFace(face, orientationRef.current), false)
+    return true
+  }, [panels, move])
+  const previousSync = useRef<{ enabled: boolean; focus: string | null }>({ enabled: false, focus: null })
   useEffect(() => {
-    if (enabled && !overview && frontPanelId) optionsRef.current.onFrontPanelChange(frontPanelId)
-  }, [enabled, overview, frontPanelId])
+    const previous = previousSync.current
+    previousSync.current = { enabled, focus: focusedPanelId }
+    if (!enabled) return
+    const action = reconcileFrontAndFocus({
+      panelIds: panels.map(panel => panel.panelId),
+      focusedPanelId,
+      frontPanelId,
+      overview,
+      focusMoved: !previous.enabled || previous.focus !== focusedPanelId
+    })
+    if (action?.kind === 'bring') bringPanelToFront(action.panelId)
+    else if (action?.kind === 'focus') optionsRef.current.onFrontPanelChange(action.panelId)
+  }, [enabled, overview, frontPanelId, focusedPanelId, panels, bringPanelToFront])
   // Arriba y abajo muestran el chat del panel lateral sobre el que se inclino el cubo.
   const lateralUnder = faces[frontFace({ yaw: orientation.yaw, pitch: 0 })]
   const derivedFor = lateralUnder.kind === 'panel' ? panels[lateralUnder.slot]?.title ?? '' : ''
@@ -128,9 +162,21 @@ export function useCubeView(
   if (!enabled) {
     return {
       stageRef, stageClassName: 'panels-grid', stageStyle: undefined, stageHandlers: {}, rotorStyle: undefined,
-      slotProps: () => ({}), isPanelFlat: () => true, extraFaces: null, controls: null
+      slotProps: () => ({}), isPanelFlat: () => true, isPanelInteractive: () => true, bringPanelToFront: () => {},
+      extraFaces: null, controls: null
     }
   }
+
+  const isPanelInteractive = (index: number): boolean => {
+    const face = LATERAL_FACES[index]
+    return Boolean(face) && isFaceInteractive(face, orientation, overview)
+  }
+  // K2: una aprobacion de un panel que no esta de frente no se muestra encima de todo (se responderia sin ver el
+  // panel) ni queda escondida: aparece este aviso, y tocarlo trae el panel al frente. Nunca se aprueba sola.
+  const waiting = options.attentionPanelIds
+    .map(panelId => panels.findIndex(panel => panel.panelId === panelId))
+    .filter(index => index >= 0 && !isPanelInteractive(index))
+    .sort((a, b) => a - b)
 
   const faceBox = (face: CubeFace): CSSProperties => {
     const lateral = face !== 'top' && face !== 'bottom'
@@ -224,6 +270,16 @@ export function useCubeView(
   )
 
   const controls: ReactNode = (
+    <>
+    {waiting.length > 0 && (
+      <div className="cube-attention" role="alert" onPointerDown={event => event.stopPropagation()}>
+        <span>
+          Aprobacion pendiente en Panel {waiting[0] + 1} · {panels[waiting[0]]?.title ?? ''}
+          {waiting.length > 1 ? ` (y ${waiting.length - 1} mas)` : ''}
+        </span>
+        <button className="cube-attention-action" onClick={() => bringPanelToFront(panels[waiting[0]].panelId)}>Traer al frente</button>
+      </div>
+    )}
     <div className="cube-controls" onPointerDown={event => event.stopPropagation()}>
       <button className="cube-control" title="Panel anterior" onClick={() => move(rotateRing(orientation, -1), false)}>◀</button>
       <button className="cube-control" title="Arriba: tareas y evidencia" onClick={() => move(orientationForFace('top', orientation), false)}>▲</button>
@@ -234,6 +290,7 @@ export function useCubeView(
         {overview ? 'Volver (Esc)' : 'Vista general'}
       </button>
     </div>
+    </>
   )
 
   return {
@@ -247,10 +304,9 @@ export function useCubeView(
       if (!face) return { style: { display: 'none' }, inert: true }
       return { style: faceBox(face), inert: !isFaceInteractive(face, orientation, overview), 'data-face': face }
     },
-    isPanelFlat: index => {
-      const face = LATERAL_FACES[index]
-      return Boolean(face) && !animating && !dragging && isFaceInteractive(face, orientation, overview)
-    },
+    isPanelFlat: index => !animating && !dragging && isPanelInteractive(index),
+    isPanelInteractive,
+    bringPanelToFront: panelId => { bringPanelToFront(panelId) },
     extraFaces,
     controls
   }

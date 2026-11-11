@@ -12,6 +12,7 @@
 // la MISMA logica de produccion que corre en la app real.
 const registeredHandlers = new Map()
 const registeredListeners = new Map()
+const registeredShortcuts = new Map()
 
 class BrowserWindow {
   static getAllWindows() { return [] }
@@ -42,6 +43,14 @@ module.exports = {
   Notification: class Notification {
     static isSupported() { return false }
     show() {}
+  },
+  // Familia A: el atajo de panico global del control de escritorio (registerPanicKey()/unregisterPanicKey() en
+  // runtime-state.ts). `__registered` deja ver si quedo registrado (espacio cubico K2: se suelta al desarmar).
+  globalShortcut: {
+    isRegistered: (accelerator) => registeredShortcuts.has(accelerator),
+    register: (accelerator, fn) => { registeredShortcuts.set(accelerator, fn); return true },
+    unregister: (accelerator) => { registeredShortcuts.delete(accelerator) },
+    __registered: registeredShortcuts
   },
   dialog: {
     showErrorBox: () => {},

@@ -305,6 +305,14 @@ export interface SessionRuntimeState {
    */
   visiblePanelId: string | null
   /**
+   * Espacio cubico, K2 (docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md, D3): el panel que muestra este
+   * chat esta en una cara del cubo que no es la de frente (o en la vista general). Sigue enganchado (recibe los eventos
+   * de su turno), pero nadie lo esta mirando: se aplican las mismas reglas que al desengancharlo (control de
+   * escritorio, navegador integrado y confianza apagados; vista de DeepSeek oculta) y cuenta como segundo plano.
+   * Lo informa el renderer (setPanelSpatialVisibility); attach y detach lo vuelven a false.
+   */
+  spatiallyHidden: boolean
+  /**
    * Buffer de eventos de sesion (agent:event/agent:toolApproval/agent:toolTrust/
    * agent:computerUse/agent:planMode) emitidos mientras `visiblePanelId` era
    * null -- sendToChatWindow() (mas abajo) empuja aca en vez de mandar al
@@ -387,6 +395,7 @@ function createEmptySession(): SessionRuntimeState {
     planModeEnforced: false,
     priorSandbox: null,
     visiblePanelId: null,
+    spatiallyHidden: false,
     eventLog: [],
     turnStartedAt: null,
     currentRunId: null,
@@ -472,7 +481,8 @@ export function countConnectedSessions(excludeChatId?: string): number {
 export function broadcastBackgroundActivity(): void {
   const chats: Record<string, { chatTitle: string; startedAt: number }> = {}
   for (const [chatId, session] of sessionRegistry) {
-    if (!session.turnInFlight || session.visiblePanelId !== null) continue
+    // K2: un chat en una cara de atras del cubo tambien trabaja "en segundo plano" (nadie lo esta mirando).
+    if (!session.turnInFlight || (session.visiblePanelId !== null && !session.spatiallyHidden)) continue
     if (session.turnStartedAt === null) continue
     chats[chatId] = {
       chatTitle: getChatTitle(chatId) ?? chatId,
@@ -606,6 +616,7 @@ export function attachPanelToChat(panelId: string, chatId: string): ChatAttachSn
   const session = getSession(chatId)
   panelToChatId.set(panelId, chatId)
   session.visiblePanelId = panelId
+  session.spatiallyHidden = false // K2: el renderer informa enseguida si el panel quedo en una cara de atras
   notifyChatVisible(chatId)
 
   // E1.5 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.3): antes se devolvian los eventos acumulados
@@ -680,7 +691,39 @@ export function detachPanelFromChat(panelId: string): void {
   session.pwaRuntime?.setPlacement(null)
 
   session.visiblePanelId = null
+  session.spatiallyHidden = false
   broadcastBackgroundActivity()
+}
+
+/**
+ * Espacio cubico, K2 (D3): solo la cara de frente (alineada, fuera de la vista general) cuenta como mirada. Un panel
+ * que deja de estar de frente sigue enganchado a su chat (sus eventos le siguen llegando y al volver esta al dia),
+ * pero se aplican las MISMAS reglas que en detachPanelFromChat(): se apagan el control de escritorio, el navegador
+ * integrado (su vista se destruye) y la confianza de sesion, y se oculta la vista de DeepSeek. Volver al frente no
+ * vuelve a prender nada (mismo criterio monotono que el detach: lo prende el humano). Solo el panel que muestra el
+ * chat puede cambiarlo.
+ */
+export function setPanelSpatialVisibility(panelId: string, visible: boolean): { success: boolean } {
+  const chatId = panelToChatId.get(panelId)
+  const session = chatId ? sessionRegistry.get(chatId) : undefined
+  if (!chatId || !session || session.visiblePanelId !== panelId) return { success: false }
+  if (session.spatiallyHidden === !visible) return { success: true }
+  session.spatiallyHidden = !visible
+  if (!visible) {
+    if (session.computerUseActive) setComputerUseActive(chatId, false)
+    if (session.browserControlActive) setBrowserControlActive(chatId, false)
+    if (session.toolTrustSession) setSessionToolTrust(chatId, false)
+    session.pwaRuntime?.setPlacement(null)
+  }
+  broadcastBackgroundActivity()
+  return { success: true }
+}
+
+/** K2: el panel muestra su chat pero no esta de frente en el cubo (no se puede prender nada sensible ahi). */
+export function isPanelSpatiallyHidden(panelId: string): boolean {
+  const chatId = panelToChatId.get(panelId)
+  const session = chatId ? sessionRegistry.get(chatId) : undefined
+  return Boolean(session && session.visiblePanelId === panelId && session.spatiallyHidden)
 }
 
 export const codexAccountBridge = new CodexAccountBridge()

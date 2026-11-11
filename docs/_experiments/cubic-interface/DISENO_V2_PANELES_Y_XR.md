@@ -119,7 +119,7 @@ Nota técnica: el reconocimiento de voz del navegador (`webkitSpeechRecognition`
 |---|---|---|
 | K0 | Traer la variante a la rama `experiment/amatista-cubic`, desde `master` (este documento), y actualizar SPEC/CONTRACT donde D1–D7 los cambian | Revisión del usuario |
 | K1 | (**hecho**, 2026-11-11: [K1.md](K1.md)) `SpatialLayout` puro (caras, frente, enfoque, visibilidad, alineación) + interruptor grilla / cubo + escena CSS 3D con los paneles reales en el anillo; arriba y abajo como marcadores | Pruebas puras del modelo; en la app real (storage aislado): cambiar de vista no reconecta ningún panel; un turno real sigue y sus eventos aparecen una sola vez mientras se gira |
-| K2 | Visibilidad (D3) conectada a main: control de escritorio, vista nativa del navegador, avisos de aprobación con "traer al frente" | El control de escritorio se desarma al girar; el navegador solo de frente; una aprobación de atrás no se pierde |
+| K2 | (**hecho**, 2026-11-11: [K2.md](K2.md)) Visibilidad (D3) conectada a main: control de escritorio, vista nativa del navegador, avisos de aprobación con "traer al frente" | El control de escritorio se desarma al girar; el navegador solo de frente; una aprobación de atrás no se pierde |
 | K3 | Arriba: tareas y evidencia (E2.7, `todo_write`); abajo: memoria y sistema (canal de lectura nuevo para el resumen de compactación) | Datos reales del chat de frente; cambian al girar |
 | K4 | Accesibilidad (`inert`, foco, Escape, movimiento reducido) y medición de fluidez con 4 paneles | Lista V8 y medición en el equipo del usuario |
 | K5 | Desarrollo (editor, diff, terminal) | A definir |

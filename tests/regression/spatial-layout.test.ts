@@ -13,6 +13,7 @@ import {
   isFaceInteractive,
   layoutFaces,
   orientationForFace,
+  reconcileFrontAndFocus,
   rotateRing,
   snapOrientation
 } from '../../src/shared/spatial-layout'
@@ -123,4 +124,22 @@ test('transformaciones: la cara de frente queda en el plano de la pantalla (esca
   assert.equal(cubeTransform(INITIAL_ORIENTATION, 800, 600, false), 'translateZ(-400px) rotateX(0deg) rotateY(0deg)', 'el frente vuelve a z = 0')
   assert.equal(cubeTransform({ yaw: 0, pitch: -90 }, 800, 600, false), 'translateZ(-300px) rotateX(-90deg) rotateY(0deg)', 'arriba: la profundidad es la mitad del alto')
   assert.match(cubeTransform(INITIAL_ORIENTATION, 800, 600, true), /scale\(0\.55\) rotateX\(-16deg\) rotateY\(-28deg\)/)
+})
+
+test('K2: el panel de frente y el enfocado son el mismo, sin rebote entre los dos', () => {
+  const panelIds = ['p1', 'p2', 'p3']
+  // Se pasa a cubo con el panel 2 enfocado y el 1 de frente: gana el foco (se trae el 2), y en el render siguiente,
+  // con el 2 ya de frente, no hay nada que hacer (antes de decidir con el foco anterior, el 1 le volvia a robar el foco).
+  assert.deepEqual(reconcileFrontAndFocus({ panelIds, focusedPanelId: 'p2', frontPanelId: 'p1', overview: false, focusMoved: true }), { kind: 'bring', panelId: 'p2' })
+  assert.equal(reconcileFrontAndFocus({ panelIds, focusedPanelId: 'p2', frontPanelId: 'p2', overview: false, focusMoved: false }), null)
+  // Gira el cubo (panel siguiente): la cara de frente pasa a ser la enfocada.
+  assert.deepEqual(reconcileFrontAndFocus({ panelIds, focusedPanelId: 'p2', frontPanelId: 'p3', overview: false, focusMoved: false }), { kind: 'focus', panelId: 'p3' })
+  assert.equal(reconcileFrontAndFocus({ panelIds, focusedPanelId: 'p3', frontPanelId: 'p3', overview: false, focusMoved: true }), null)
+  // En la vista general nadie esta de frente: arrastrar no cambia el foco, pero un foco que llega de afuera trae su panel.
+  assert.equal(reconcileFrontAndFocus({ panelIds, focusedPanelId: 'p3', frontPanelId: 'p1', overview: true, focusMoved: false }), null)
+  assert.deepEqual(reconcileFrontAndFocus({ panelIds, focusedPanelId: 'p1', frontPanelId: 'p2', overview: true, focusMoved: true }), { kind: 'bring', panelId: 'p1' })
+  // Arriba, abajo o una cara vacia de frente: el foco se queda donde estaba.
+  assert.equal(reconcileFrontAndFocus({ panelIds, focusedPanelId: 'p2', frontPanelId: null, overview: false, focusMoved: false }), null)
+  // Un foco fuera del anillo no se puede traer: gana la cara de frente.
+  assert.deepEqual(reconcileFrontAndFocus({ panelIds, focusedPanelId: 'p9', frontPanelId: 'p1', overview: false, focusMoved: true }), { kind: 'focus', panelId: 'p1' })
 })

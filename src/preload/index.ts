@@ -138,6 +138,10 @@ function forPanel(panelId: string) {
     setComputerUseActive: (active: boolean): Promise<{ success: boolean }> =>
       ipcRenderer.invoke('agent:computerUse:set', { panelId, active }),
 
+    /** Espacio cubico, K2: el panel esta de frente (visible) o en otra cara del cubo / la vista general. */
+    setSpatialVisibility: (visible: boolean): Promise<{ success: boolean }> =>
+      ipcRenderer.invoke('agent:spatialVisibility:set', { panelId, visible }),
+
     onComputerUseChanged: (callback: (state: { active: boolean }) => void) =>
       filteredListener('agent:computerUse', callback),
 

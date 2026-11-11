@@ -108,6 +108,31 @@ export function faceTransform(face: CubeFace, width: number, height: number, yaw
   return `rotateY(${LATERAL_ANGLE[face as keyof typeof LATERAL_ANGLE]}deg) translateZ(${width / 2}px)`
 }
 
+/** Que hacer para que el panel de frente y el enfocado de la app sean el mismo (K2). */
+export type FrontFocusAction = { kind: 'bring'; panelId: string } | { kind: 'focus'; panelId: string } | null
+
+/** K2: el panel de frente y el enfocado de la app son el mismo, en las dos direcciones. Si el foco se movio desde
+ *  afuera (abrir un chat que ya esta en otra cara, agregar un panel, la lista de segundo plano) o recien se paso a
+ *  cubo (`focusMoved`), gana el foco: se trae su panel al frente. Si no, gana la cara de frente (el cubo giro) y pasa
+ *  a ser la enfocada; en la vista general nadie esta de frente y el foco no se toca. Un foco que no esta en el anillo
+ *  (no deberia pasar: hay tantas caras laterales como paneles posibles) no se puede traer: gana la cara de frente.
+ *  Decidir con el foco ANTERIOR evita el rebote: en el mismo render, el giro pedido todavia no cambio la cara. */
+export function reconcileFrontAndFocus(state: {
+  panelIds: readonly string[]
+  focusedPanelId: string | null
+  frontPanelId: string | null
+  overview: boolean
+  focusMoved: boolean
+}): FrontFocusAction {
+  const { panelIds, focusedPanelId, frontPanelId, overview, focusMoved } = state
+  const slot = focusedPanelId ? panelIds.indexOf(focusedPanelId) : -1
+  if (focusMoved && focusedPanelId && focusedPanelId !== frontPanelId && slot >= 0 && slot < LATERAL_FACES.length) {
+    return { kind: 'bring', panelId: focusedPanelId }
+  }
+  if (!overview && frontPanelId && frontPanelId !== focusedPanelId) return { kind: 'focus', panelId: frontPanelId }
+  return null
+}
+
 /** Transformacion del cubo: la cara de frente queda en el plano de la pantalla (escala 1:1, su rectangulo es real);
  *  en la vista general, el cubo se aleja e inclina para que se vean tres caras. */
 export function cubeTransform(orientation: CubeOrientation, width: number, height: number, overview: boolean): string {

@@ -107,6 +107,8 @@ interface PanelApi {
   disablePlanMode(): Promise<{ success: boolean }>
   onPlanModeChanged(callback: (state: { active: boolean; enforced: boolean }) => void): () => void
   setComputerUseActive(active: boolean): Promise<{ success: boolean }>
+  /** Espacio cubico, K2: el panel esta de frente (true) o en otra cara del cubo / la vista general (false). */
+  setSpatialVisibility(visible: boolean): Promise<{ success: boolean }>
   onComputerUseChanged(callback: (state: { active: boolean }) => void): () => void
   setBrowserControlActive(active: boolean): Promise<{ success: boolean }>
   onBrowserControlChanged(callback: (state: { active: boolean }) => void): () => void

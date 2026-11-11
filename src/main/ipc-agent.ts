@@ -56,6 +56,7 @@ import {
   endComputerUseAction,
   getMainWindow,
   getSession,
+  isPanelSpatiallyHidden,
   MAX_CONCURRENT_SESSIONS,
   panelToChatId,
   resolveChatIdForPanel,
@@ -70,6 +71,7 @@ import {
   sessionRegistry,
   setBrowserControlActive,
   setComputerUseActive,
+  setPanelSpatialVisibility,
   setSessionToolTrust,
   settings,
   setSettings,
@@ -491,7 +493,8 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
     // integrada/probada para la tool notify (tool-registry.ts) -- sin su
     // gate de aprobacion, porque esto no es una tool invocada por el
     // agente sino un aviso de estado del sistema.
-    if (session.visiblePanelId === null && Notification.isSupported()) {
+    // K2: tambien si el chat esta en una cara de atras del cubo (enganchado, pero nadie lo esta mirando).
+    if ((session.visiblePanelId === null || session.spatiallyHidden) && Notification.isSupported()) {
       const title = getChatTitle(chatId) ?? 'Un chat'
       new Notification({
         title: 'AMATISTA',
@@ -1878,13 +1881,20 @@ export function registerAgentIpc(): void {
   // de sesion puro. setComputerUseActive() ya maneja el arm/disarm real del
   // panic key global (runtime-state.ts).
   ipcMain.handle('agent:computerUse:set', (_event, payload: { panelId: string; active: boolean }) => {
+    // Espacio cubico, K2: nunca se prende en un panel que no esta de frente (nadie lo esta mirando).
+    if (payload.active && isPanelSpatiallyHidden(payload.panelId)) return { success: false }
     setComputerUseActive(resolveChatIdForPanel(payload.panelId), payload.active)
     return { success: true }
   })
 
+  // Espacio cubico, K2 (D3): el renderer informa si el panel esta de frente (visible) o en otra cara del cubo.
+  ipcMain.handle('agent:spatialVisibility:set', (_event, payload: { panelId: string; visible: boolean }) =>
+    setPanelSpatialVisibility(payload.panelId, payload.visible))
+
   // Navegador embebido (docs/_arch/verify_embedded_browser_design.md,
   // Tarea 3): mismo patron exacto que agent:computerUse:set de arriba.
   ipcMain.handle('agent:browserControl:set', (_event, payload: { panelId: string; active: boolean }) => {
+    if (payload.active && isPanelSpatiallyHidden(payload.panelId)) return { success: false } // K2: ver arriba
     setBrowserControlActive(resolveChatIdForPanel(payload.panelId), payload.active)
     return { success: true }
   })
@@ -1904,6 +1914,7 @@ export function registerAgentIpc(): void {
     const chatId = panelToChatId.get(payload.panelId)
     const session = chatId ? sessionRegistry.get(chatId) : undefined
     if (!session?.pwaRuntime || session.visiblePanelId !== payload.panelId) return { success: false }
+    if (payload.bounds && session.spatiallyHidden) return { success: false } // K2: solo de frente
     session.pwaRuntime.setPlacement(payload.bounds)
     return { success: true }
   })

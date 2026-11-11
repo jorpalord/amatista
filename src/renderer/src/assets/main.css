@@ -2202,6 +2202,29 @@ body,
 .cube-control:hover { background: #3a2d52; }
 .cube-control-wide { padding: 6px 14px; }
 .cube-front-label { min-width: 220px; max-width: 420px; overflow: hidden; color: #bdb1cc; font-size: 12px; text-align: center; text-overflow: ellipsis; white-space: nowrap; }
+/* K2: aprobacion pendiente en un panel que no esta de frente. Compacto: entra en el margen de arriba del escenario,
+   sin tapar la cabecera del panel de frente. */
+.cube-attention {
+  position: absolute;
+  left: 50%;
+  top: 6px;
+  z-index: 6;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(640px, 92%);
+  padding: 3px 4px 3px 12px;
+  border-radius: 12px;
+  background: #3a2410;
+  box-shadow: 0 0 0 1px #cf6614, 0 6px 24px rgba(0, 0, 0, .45);
+  color: #ffe2c7;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.cube-attention > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cube-attention-action { flex: none; border: 0; border-radius: 8px; padding: 4px 10px; background: #cf6614; color: #fff; font-size: 12px; cursor: pointer; }
+.cube-attention-action:hover { background: #e07a2a; }
 @media (prefers-reduced-motion: reduce) {
   .cube-stage .cube-rotor { transition: none !important; }
 }

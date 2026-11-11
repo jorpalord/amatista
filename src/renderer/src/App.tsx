@@ -1574,8 +1574,11 @@ interface ChatPanelProps {
    *  boton sigue cerrando el menu igual, sin fallar. */
   onOpenSettings?: () => void
   /** Espacio cubico (K1): el panel no esta plano y de frente (gira, esta de costado o en la vista general). Su
-   *  rectangulo en pantalla no es real: la vista nativa del navegador se saca de la pantalla hasta que vuelva. */
+   *  rectangulo en pantalla no es real: las vistas nativas (navegador, DeepSeek) se sacan hasta que vuelva. */
   spatialTransformed?: boolean
+  /** Espacio cubico (K2, D3): el panel no esta en la cara de frente (o el cubo esta en la vista general). Main lo
+   *  trata como desenganchado: apaga el control de escritorio, el navegador y la confianza, y oculta DeepSeek. */
+  spatiallyHidden?: boolean
 }
 
 /**
@@ -1629,7 +1632,8 @@ function ChatPanel(props: ChatPanelProps) {
     autoConnectRequestId,
     onAutoConnectResult,
     onOpenSettings,
-    spatialTransformed = false
+    spatialTransformed = false,
+    spatiallyHidden = false
   } = props
 
   const api = useMemo(() => window.universalAgent.forPanel(panelId), [panelId])
@@ -1716,6 +1720,14 @@ function ChatPanel(props: ChatPanelProps) {
    * MAX_PANELS/cantidad de paneles abiertos, resize de la ventana, todo
    * junto, sin necesitar un listener separado por cada causa posible.
    */
+  // Espacio cubico (K2, D3): main sabe si este panel esta de frente. attachPanelToChat() lo vuelve a "visible", asi
+  // que attachToChat() lo repite si el panel esta en otra cara (ver spatiallyHiddenRef ahi).
+  const spatiallyHiddenRef = useRef(spatiallyHidden)
+  spatiallyHiddenRef.current = spatiallyHidden
+  useEffect(() => {
+    void api.setSpatialVisibility(!spatiallyHidden)
+  }, [api, spatiallyHidden])
+
   const browserContainerRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!browserControlActive) return
@@ -1723,8 +1735,8 @@ function ChatPanel(props: ChatPanelProps) {
     if (!el) return
     const report = (): void => {
       // Espacio cubico (K1): bajo una transformacion 3D, getBoundingClientRect() es el rectangulo PROYECTADO, no el
-      // panel: la vista nativa quedaria mal ubicada y los clicks caerian en otro lado. Se saca de la pantalla.
-      // Provisorio hasta K2 (ocultarla explicitamente desde main).
+      // panel: la vista nativa quedaria mal ubicada y los clicks caerian en otro lado. Se saca de la pantalla mientras
+      // gira hacia el frente. Si el panel deja de estar de frente, main apaga el navegador y destruye la vista (K2).
       if (spatialTransformed) {
         void api.setBrowserViewBounds({ x: -20000, y: -20000, width: 1, height: 1 })
         return
@@ -1839,7 +1851,8 @@ function ChatPanel(props: ChatPanelProps) {
   const deepseekContainerRef = useRef<HTMLDivElement>(null)
   useEffect(() => { setDeepseekViewShown(false) }, [chatId, activeModel?.id])
   useEffect(() => {
-    if (!deepseekViewShown || !isDeepSeekPwa) return
+    // Espacio cubico (K1/K2): misma regla que el navegador; si el panel no esta de frente, main ademas la oculta.
+    if (!deepseekViewShown || !isDeepSeekPwa || spatialTransformed) return
     const el = deepseekContainerRef.current
     if (!el) return
     const report = (): void => {
@@ -1850,7 +1863,7 @@ function ChatPanel(props: ChatPanelProps) {
     const observer = new ResizeObserver(report)
     observer.observe(el)
     return () => { observer.disconnect(); void api.setDeepseekPwaView(null) }
-  }, [deepseekViewShown, isDeepSeekPwa, agentState])
+  }, [deepseekViewShown, isDeepSeekPwa, agentState, spatialTransformed])
 
   const currentMessages = chats[activeChat.id] ?? []
   const activeWorkspacePath = activeChat.workspacePath
@@ -2640,6 +2653,8 @@ function ChatPanel(props: ChatPanelProps) {
       eventGate().abandonAttach(ticket) // nada se pierde: esta en la base y la proxima foto lo trae
       return
     }
+    // Espacio cubico (K2): el attach dejo el panel como "visible" en main; si esta en otra cara del cubo, se repite.
+    if (spatiallyHiddenRef.current) void api.setSpatialVisibility(false)
 
     setMessagesFor(targetChatId, () => snapshot.messages.map(toChatMessage))
     setAgentRuntime(snapshot.activeRuntime ?? '')
@@ -4354,12 +4369,6 @@ export default function App() {
   const [backgroundActivityOpen, setBackgroundActivityOpen] = useState(false)
 
   const focusedStatus = focusedPanelId ? panelStatuses[focusedPanelId] : undefined
-  const visibleApproval = (focusedPanelId ? panelApprovals[focusedPanelId] : undefined)
-    ?? Object.values(panelApprovals).find((value): value is ApprovalHandle => Boolean(value))
-    ?? null
-  const visibleToolApproval = (focusedPanelId ? panelToolApprovals[focusedPanelId] : undefined)
-    ?? Object.values(panelToolApprovals).find((value): value is ToolApprovalHandle => Boolean(value))
-    ?? null
 
   const compactionCandidates = useMemo(() => {
     return providersForDisplay(settings.providers)
@@ -4414,13 +4423,33 @@ export default function App() {
     chatId: entry.chatId,
     title: chatSessions.find(chat => chat.id === entry.chatId)?.title ?? ''
   })), [openPanels, chatSessions])
+  const attentionPanelIds = useMemo(() => openPanels
+    .filter(entry => panelApprovals[entry.panelId] || panelToolApprovals[entry.panelId])
+    .map(entry => entry.panelId), [openPanels, panelApprovals, panelToolApprovals])
   const cube = useCubeView(cubeEnabled, cubePanels, {
     onAddPanel: () => {
       const origin = openPanels.find(entry => entry.panelId === focusedPanelId) ?? openPanels[0]
       if (origin) addPanelForChat(origin.chatId)
     },
-    onFrontPanelChange: panelId => setFocusedPanelId(panelId)
+    onFrontPanelChange: panelId => setFocusedPanelId(panelId),
+    focusedPanelId,
+    attentionPanelIds
   })
+
+  // Dialogo de aprobacion: en la grilla, el del panel enfocado o, si no tiene, el de cualquier panel (como siempre).
+  // En el cubo (K2, D3), solo el del panel de frente: los de las otras caras van al aviso "Traer al frente" del cubo,
+  // para no responder algo sin ver de que panel viene.
+  function pickApproval<T>(byPanel: Record<string, T | null>): T | null {
+    if (cubeEnabled) {
+      const front = openPanels.find((_entry, index) => cube.isPanelInteractive(index))
+      return front ? byPanel[front.panelId] ?? null : null
+    }
+    return (focusedPanelId ? byPanel[focusedPanelId] : undefined)
+      ?? Object.values(byPanel).find((value): value is T => Boolean(value))
+      ?? null
+  }
+  const visibleApproval = pickApproval(panelApprovals)
+  const visibleToolApproval = pickApproval(panelToolApprovals)
 
   useEffect(() => {
     void bootstrap()
@@ -6284,6 +6313,7 @@ export default function App() {
               <div key={entry.panelId} className="panel-slot" {...cube.slotProps(index)}>
               <ChatPanel
                 spatialTransformed={!cube.isPanelFlat(index)}
+                spatiallyHidden={!cube.isPanelInteractive(index)}
                 panelId={entry.panelId}
                 panelIndex={index + 1}
                 chatId={entry.chatId}
