@@ -50,7 +50,9 @@ import type { LspManager, LspSymbolsResult } from './lsp-manager'
 import type { WebFetchResult, WebSearchResult } from './web-search'
 import type { TerminalCommandResult } from './terminal-manager'
 import { getSkillBody } from './skill-manager'
-import { beginAction, finishAction, recordHumanNote } from './run-store'
+import { beginAction, finishAction, recordAuxiliaryUsage, recordHumanNote } from './run-store'
+import { usageFromAuxiliaryCalls } from './usage'
+import type { UsageBreakdown } from './api-agent-runtime'
 // Orquestador paralelo (docs/_arch/verify_parallel_orchestrator_design.md):
 // SOLO tipos -- `import type` se erasa por completo en la compilacion, cero
 // require() real en el bundle final. Mismo criterio exacto ya documentado
@@ -3454,30 +3456,54 @@ export class ToolRegistry {
             }
           }
           const readOnlyDefs = TOOL_DEFINITIONS.filter(def => (EXPLORE_TOOL_NAMES as readonly string[]).includes(def.name))
-          const summary = await runExploreLoop({
-            task,
-            provider: target.provider,
-            model: target.model,
-            toolDefinitions: readOnlyDefs,
-            runTool: (toolName, toolArgs) => this.execute(toolName, toolArgs, {
-              workspace: ctx.workspace,
-              // Fijo a 'read-only' A PROPOSITO — NO se hereda ctx.sandbox.
-              // Si se heredara, un turno principal en danger-full-access
-              // haria que resolveApproval() de este sub-contexto tome la
-              // rama danger-full-access y devuelva true SIN LLAMAR A
-              // confirm, anulando el "confirm: async () => false" de mas
-              // abajo (Fase 4, segunda capa independiente por si el
-              // whitelist de explore-tool.ts fallara). Con 'read-only'
-              // fijo, resolveApproval toma la rama read-only y bloquea de
-              // raiz sin siquiera intentar confirm — asi la whitelist
-              // (Capa 1), este sandbox fijo (Capa 2, via resolveApproval)
-              // y el confirm hardcodeado (Capa 3) quedan las tres
-              // independientes entre si, cada una deny-by-default por su
-              // cuenta, sin que una pueda anular a las otras.
-              sandbox: 'read-only',
-              confirm: async () => false
-            })
+          // E4.1: el consumo del modelo barato queda en la ejecucion en curso (tambien si la exploracion falla).
+          const exploreStarted = Date.now()
+          const exploreUsage: Array<UsageBreakdown | undefined> = []
+          let exploreKind: string = target.model.runtime
+          let exploreFailed = false
+          const recordExploreUsage = (): void => recordAuxiliaryUsage(ctx.sessionId, {
+            purpose: 'explore',
+            providerId: target.provider.id,
+            modelId: target.model.id,
+            runtime: target.model.runtime,
+            responses: exploreUsage.length,
+            durationMs: Date.now() - exploreStarted,
+            ...(exploreFailed ? { failed: true } : {}),
+            usage: usageFromAuxiliaryCalls('explore', exploreKind, exploreUsage)
           })
+          let summary: string
+          try {
+            summary = await runExploreLoop({
+              task,
+              provider: target.provider,
+              model: target.model,
+              onUsage: (kind, usage) => { exploreKind = kind; exploreUsage.push(usage) },
+              toolDefinitions: readOnlyDefs,
+              runTool: (toolName, toolArgs) => this.execute(toolName, toolArgs, {
+                workspace: ctx.workspace,
+                // Fijo a 'read-only' A PROPOSITO — NO se hereda ctx.sandbox.
+                // Si se heredara, un turno principal en danger-full-access
+                // haria que resolveApproval() de este sub-contexto tome la
+                // rama danger-full-access y devuelva true SIN LLAMAR A
+                // confirm, anulando el "confirm: async () => false" de mas
+                // abajo (Fase 4, segunda capa independiente por si el
+                // whitelist de explore-tool.ts fallara). Con 'read-only'
+                // fijo, resolveApproval toma la rama read-only y bloquea de
+                // raiz sin siquiera intentar confirm — asi la whitelist
+                // (Capa 1), este sandbox fijo (Capa 2, via resolveApproval)
+                // y el confirm hardcodeado (Capa 3) quedan las tres
+                // independientes entre si, cada una deny-by-default por su
+                // cuenta, sin que una pueda anular a las otras.
+                sandbox: 'read-only',
+                confirm: async () => false
+              })
+            })
+          } catch (error) {
+            exploreFailed = true
+            throw error
+          } finally {
+            recordExploreUsage()
+          }
           return { ok: true, output: summary }
         }
 

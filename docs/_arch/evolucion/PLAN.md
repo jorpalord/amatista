@@ -53,7 +53,7 @@ Disciplina de cada incremento (de la ruta): **hallazgo o necesidad → contrato 
 
 ### Bloque 4 — eficiencia medible
 
-`E4.1` y `E4.2` pueden empezar después de `E2.2`. `E4.2` (errores y límites clasificados, `RunError`; **hecho**, 2026-11-11); de `E4.1` falta el consumo de `explore` y de la compactación. `E4.3` → `E4.4` → `E4.5`. `E4.6` (experimento) al final; la estrategia en paralelo necesita el bloque 3.
+`E4.1` y `E4.2` pueden empezar después de `E2.2`. `E4.2` (errores y límites clasificados, `RunError`; **hecho**, 2026-11-11); `E4.1` completo: el consumo de `explore` y de la compactación (**hecho**, 2026-11-11). Sigue `E4.3`. `E4.3` → `E4.4` → `E4.5`. `E4.6` (experimento) al final; la estrategia en paralelo necesita el bloque 3.
 
 ### Bloque 5 — control remoto y procedimientos
 

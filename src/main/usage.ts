@@ -145,6 +145,30 @@ export function usageFromDeepSeekRounds(roundTokens: Array<number | null | undef
   }
 }
 
+/** E4.1: el consumo de las llamadas al modelo barato (explore, compactacion): la suma de lo que informo cada
+ *  respuesta. Si alguna respuesta no informo, la fuente lo dice ("N de M respuestas"); si ninguna, desconocido. */
+export function usageFromAuxiliaryCalls(purpose: string, kind: string, responses: Array<{ total: number; input?: number; output?: number; cached?: number } | undefined>): UsageRecord {
+  const reported = responses.filter((item): item is { total: number; input?: number; output?: number; cached?: number } => Boolean(item))
+  if (reported.length === 0) return unknownUsage()
+  const field = (pick: (item: (typeof reported)[number]) => number | undefined): number | undefined => {
+    const values = reported.map(pick).map(count).filter((value): value is number => value !== undefined)
+    return values.length > 0 ? values.reduce((a, b) => a + b, 0) : undefined
+  }
+  const input = field(item => item.input)
+  const output = field(item => item.output)
+  const total = field(item => (item.total > 0 ? item.total : undefined))
+  const partial = reported.length < responses.length ? ` (${reported.length} de ${responses.length} respuestas)` : ''
+  return compact({
+    inputTokens: input,
+    outputTokens: output,
+    cachedTokens: field(item => item.cached),
+    totalTokens: total ?? sum(input, output),
+    tokenSource: 'reported',
+    costSource: 'unknown',
+    sources: [`${purpose}:${kind}:usage${partial}`]
+  })
+}
+
 /** Runtimes API: el desglose que ya acumula ApiAgentRuntime en todas las vueltas del turno (ApiAgentResult.usage). */
 export function usageFromApiResult(runtime: string, usage?: { total: number; input?: number; output?: number; cached?: number }): UsageRecord {
   if (!usage) return unknownUsage()

@@ -7032,3 +7032,42 @@ Segundo incremento del bloque 4 (`docs/_arch/evolucion/PLAN.md`). Contrato: `evo
 - `fetchWithTimeout` de punta a punta (120 s fijos, sin variable para pruebas).
 
 Archivos: `src/main/run-error.ts`, `src/main/redact-secrets.ts` (nuevos), `src/main/api-agent-runtime.ts`, `src/main/cli-agent-runtime.ts`, `src/main/ipc-agent.ts`, `src/main/run-store.ts`, `src/main/task-store.ts`, `src/main/check-runner.ts`, `src/main/parallel-orchestrator.ts`, `src/shared/types.ts`, `tests/regression/run-errors.test.ts` (nuevo), `tests/regression/_fixtures/errors/` (nuevo), `tests/regression/codex-turn-idle.test.ts`.
+
+## E4.1 (resto) — Consumo del modelo barato: `explore` y compactación
+
+Cierra `E4.1` (`docs/_arch/evolucion/PLAN.md`): la captura por runtime se hizo en E2.3; faltaba el consumo de `explore` y de la compactación. Contrato: `evolucion/CONTRACT_E4_EFICIENCIA_MEDIBLE.md` §2.1 ("`explore` y compactación: no se cuenta") y §3.1.
+
+**Antes:** las llamadas al modelo barato no se contaban en ningún lado.
+- La herramienta `explore` hace hasta 10 vueltas por uso.
+- La compactación corre en segundo plano después de cada turno.
+- Las dos leían la respuesta y descartaban su bloque de uso.
+
+**Cambio:**
+- **El mismo parser de uso** que el runtime API: `extractUsageTokens` (`api-agent-runtime.ts`), ahora exportado. Entiende los 4 formatos: Messages (`cache_read_input_tokens` como caché; el total sale de entrada + salida), Responses (`input_tokens_details.cached_tokens`), generateContent (`usageMetadata`) y Chat Completions (`prompt_tokens`/`completion_tokens`).
+  - `runExploreLoop` y `callCompactionModel` lo llaman en cada respuesta, con un `onUsage` opcional.
+- **`usageFromAuxiliaryCalls(propósito, tipo, respuestas)`** (`usage.ts`):
+  - la suma de lo que informó cada respuesta, con la fuente `explore:<api>:usage` o `compaction:<api>:usage`;
+  - si alguna respuesta no informó, la fuente lo dice ("1 de 2 respuestas");
+  - si ninguna informó, **desconocido explícito** (nunca 0).
+- **`AuxiliaryUsage`** (`shared/types.ts`): propósito, conexión (`providerId`, `modelId`, `runtime`), respuestas recibidas, duración medida por Amatista, `failed` y el `UsageRecord`. Se guarda como evento `aux_usage`, **aparte del consumo principal** (`usage_json`): son otra conexión y otro precio.
+  - **`explore`:** en la ejecución en curso del chat (`recordAuxiliaryUsage`). Se registra también si la exploración falla, porque lo consumido hasta ahí cuenta. Sin un turno en curso, no se registra nada.
+  - **Compactación:** corre después del turno, en segundo plano. Su consumo va a la ejecución que la disparó: `maybeCompactChatInBackground` recibe `runId` y usa `recordOnStoredRun`, aunque la ejecución ya haya terminado. Las 3 ramas de `ipc-agent.ts` que la disparan (API, CLI, Codex) le pasan su ejecución.
+- La tarjeta de la tarea lo expone en `TaskRunSummary.auxiliaryUsage`. La interfaz todavía no lo muestra: el dato queda para los informes de E4.6.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo | ✅ Contra una copia con los 9 archivos de antes: **6 de 7 en rojo** (ningún `aux_usage`; la tarjeta sin `auxiliaryUsage`). La que pasa a propósito: "`explore` fuera de una ejecución no rompe y no registra nada" |
+| 2 | Pruebas en verde | ✅ `tests/regression/auxiliary-usage.test.ts` (7), de punta a punta (`ToolRegistry.execute('explore')`, `runExploreLoop`, `maybeCompactChatInBackground`, el registro) contra un proveedor HTTP local. **Messages** con 2 vueltas (una herramienta real `list_dir` en el medio): entrada 420, salida 110, caché 40, total 530. **Responses** con caché y **generateContent**. Sin informe → desconocido; informe a medias → "1 de 2 respuestas". **Falla a mitad** (500 en la 2.ª): queda `failed` con lo de la 1.ª, y el turno principal recibe el error. **Compactación** Chat Completions con la ejecución ya cerrada: el resumen se guarda igual que antes y el consumo (2100/90/2190) queda en esa ejecución. La tarjeta de la tarea lo muestra aparte |
+| 3 | No-regresión | ✅ Suite **274/274 en 2 de 3 corridas**; en la otra, la intermitencia conocida del language server bajo carga (`check-runner`, PENDING). `npm run typecheck` y `npm run build` limpios |
+
+**Fixtures:** los formatos de uso son los que ya lee el runtime API, confirmados contra los SDK y la documentación oficial (comentarios de `extractUsageTokens`). **No son salidas reales de esta máquina:** las conexiones del usuario son por suscripción y no hay un modelo barato con API key configurado.
+
+**No verificado:**
+- con un modelo barato real;
+- `explore` con Gemini y varias vueltas (solo una).
+
+**Encontrado y abierto (PENDING):** `explore` con un modelo barato Chat Completions falla siempre: solo distingue Foundry y Gemini, y manda todo lo demás en formato Anthropic.
+
+Archivos: `src/main/api-agent-runtime.ts`, `src/main/usage.ts`, `src/main/explore-tool.ts`, `src/main/tool-registry.ts`, `src/main/compaction-engine.ts`, `src/main/ipc-agent.ts`, `src/main/run-store.ts`, `src/main/task-store.ts`, `src/shared/types.ts`, `tests/regression/auxiliary-usage.test.ts` (nuevo).

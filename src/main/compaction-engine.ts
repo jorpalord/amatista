@@ -10,6 +10,7 @@ import {
   asRecord,
   collectText,
   encodeModelPath,
+  extractUsageTokens,
   fetchWithTimeout,
   normalizeFoundryBaseUrl,
   normalizeGeminiBaseUrl,
@@ -18,6 +19,9 @@ import {
   readErrorBody,
   resolveMaxOutputTokens
 } from './api-agent-runtime'
+import type { ApiAgentKind, UsageBreakdown } from './api-agent-runtime'
+import { recordOnStoredRun } from './run-store'
+import { usageFromAuxiliaryCalls } from './usage'
 import {
   asStringArray,
   EMPTY_STRUCTURED_MEMORY,
@@ -234,7 +238,8 @@ async function callCompactionModel(
   provider: ProviderProfile,
   model: ModelProfile,
   system: string,
-  user: string
+  user: string,
+  onUsage?: (kind: ApiAgentKind, usage: UsageBreakdown | undefined) => void
 ): Promise<string> {
   const apiKey = provider.apiKey?.trim()
   const modelId = model.model.trim()
@@ -260,6 +265,7 @@ async function callCompactionModel(
     })
     if (!response.ok) throw new Error(`Compactacion Foundry fallo ${response.status}: ${await readErrorBody(response)}`)
     const raw = await response.json() as unknown
+    onUsage?.('foundry', extractUsageTokens('foundry', asRecord(raw)))
     return collectText(asRecord(raw).output).trim()
   }
 
@@ -277,6 +283,7 @@ async function callCompactionModel(
     })
     if (!response.ok) throw new Error(`Compactacion Gemini API fallo ${response.status}: ${await readErrorBody(response)}`)
     const raw = await response.json() as unknown
+    onUsage?.('gemini-api', extractUsageTokens('gemini-api', asRecord(raw)))
     return collectText(asRecord(raw).candidates).trim()
   }
 
@@ -311,6 +318,7 @@ async function callCompactionModel(
     })
     if (!response.ok) throw new Error(`Compactacion OpenRouter/Chat-Completions fallo ${response.status}: ${await readErrorBody(response)}`)
     const raw = await response.json() as unknown
+    onUsage?.('openai-chat', extractUsageTokens('openai-chat', asRecord(raw)))
     const choices = Array.isArray(asRecord(raw).choices) ? asRecord(raw).choices as unknown[] : []
     const messageRecord = asRecord(asRecord(choices[0]).message)
     return (collectText(messageRecord.content) || collectText(raw)).trim()
@@ -341,6 +349,7 @@ async function callCompactionModel(
   })
   if (!response.ok) throw new Error(`Compactacion Claude API fallo ${response.status}: ${await readErrorBody(response)}`)
   const raw = await response.json() as unknown
+  onUsage?.('anthropic-api', extractUsageTokens('anthropic-api', asRecord(raw)))
   return collectText(asRecord(raw).content).trim()
 }
 
@@ -374,6 +383,8 @@ export async function maybeCompactChatInBackground(params: {
   settings: CompactionSettings
   fallbackProvider: ProviderProfile
   fallbackModel: ModelProfile
+  /** E4.1: la ejecucion que disparo esta pasada: su consumo queda ahi (aunque ya haya terminado). */
+  runId?: string
 }): Promise<void> {
   try {
     // Fix real de TOCTOU (docs/_arch/verify_compaction_toctou.md): firma
@@ -408,7 +419,31 @@ export async function maybeCompactChatInBackground(params: {
     }
     const { provider, model } = target
     const { system, user } = compactionPrompt(state?.summary, existingStructured, chunk)
-    const rawResponse = await callCompactionModel(provider, model, system, user)
+    // E4.1: el consumo de la compactacion queda en la ejecucion que la disparo (tambien si la llamada falla).
+    const compactionStarted = Date.now()
+    const compactionUsage: Array<UsageBreakdown | undefined> = []
+    let compactionKind: string = model.runtime
+    let compactionFailed = false
+    let rawResponse: string
+    try {
+      rawResponse = await callCompactionModel(provider, model, system, user, (kind, usage) => { compactionKind = kind; compactionUsage.push(usage) })
+    } catch (error) {
+      compactionFailed = true
+      throw error
+    } finally {
+      if (params.runId) {
+        recordOnStoredRun(params.runId, 'aux_usage', {
+          purpose: 'compaction',
+          providerId: provider.id,
+          modelId: model.id,
+          runtime: model.runtime,
+          responses: compactionUsage.length,
+          durationMs: Date.now() - compactionStarted,
+          ...(compactionFailed ? { failed: true } : {}),
+          usage: usageFromAuxiliaryCalls('compaction', compactionKind, compactionUsage)
+        })
+      }
+    }
     if (!rawResponse) return
 
     // Tarea 3/Fase 6: JSON invalido (o sin "summary") NO hace fallar la

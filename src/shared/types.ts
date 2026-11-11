@@ -299,6 +299,23 @@ export interface StoredRun {
   error?: RunError
 }
 
+/** E4.1 (docs/_arch/evolucion/CONTRACT_E4_EFICIENCIA_MEDIBLE.md §3.1): consumo del modelo barato que uso una
+ *  ejecucion (la herramienta explore durante el turno; la compactacion que el turno disparo al terminar). Va aparte
+ *  del consumo del modelo principal (`usage`): son conexiones y precios distintos. */
+export interface AuxiliaryUsage {
+  purpose: 'explore' | 'compaction'
+  providerId: string
+  modelId: string
+  runtime: string
+  /** Respuestas del modelo recibidas (una exploracion puede hacer varias vueltas). */
+  responses: number
+  /** Medido por Amatista. */
+  durationMs: number
+  /** La llamada fallo (lo consumido hasta ahi igual cuenta). */
+  failed?: boolean
+  usage: UsageRecord
+}
+
 /** E4.2 (docs/_arch/evolucion/CONTRACT_E4_EFICIENCIA_MEDIBLE.md §3.3): tipos de error y de limite de un turno. */
 export type RunErrorKind =
   | 'rate_limit' | 'context_length' | 'max_turns' | 'max_tool_loop'
@@ -459,6 +476,8 @@ export interface TaskRunSummary {
   errors: string[]
   /** E4.2: el error clasificado de la ejecucion, si no termino bien. */
   error?: RunError
+  /** E4.1: consumo del modelo barato (explore, compactacion), aparte del principal. */
+  auxiliaryUsage: AuxiliaryUsage[]
   approvals: { aprobadas: number; rechazadas: number; canceladas: number; porConfianza: number }
   /** Notas humanas (p. ej. el plan aprobado). */
   notes: Array<{ kind: string; text: string }>

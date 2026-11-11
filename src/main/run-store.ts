@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { getChatDatabase, saveChatMessage } from './chat-store'
 import { asRecord, asString, extractText } from '../shared/agent-event-text'
 import { unknownUsage } from './usage'
-import type { ApprovalDecision, ApprovalOrigin, EngineIdentity, RecordedApprovalKind, RunError, RunLifecycle, StoredRun, UsageRecord, WorkspaceSnapshot } from '../shared/types'
+import type { ApprovalDecision, ApprovalOrigin, AuxiliaryUsage, EngineIdentity, RecordedApprovalKind, RunError, RunLifecycle, StoredRun, UsageRecord, WorkspaceSnapshot } from '../shared/types'
 
 export interface RunHandle {
   runId: string
@@ -277,6 +277,12 @@ function appendEventToRun(runId: string, chatId: string, kind: string, payload: 
  *  `check`), aunque esa ejecucion ya haya terminado. */
 export function recordCheckOnRun(runId: string, payload: Record<string, unknown>): void {
   recordOnStoredRun(runId, 'check', payload)
+}
+
+/** E4.1: el consumo del modelo barato en la ejecucion EN CURSO del chat (explore, durante el turno). */
+export function recordAuxiliaryUsage(chatId: string | undefined, aux: AuxiliaryUsage): void {
+  const handle = activeRunFor(chatId)
+  if (handle) appendRunEvent(handle, 'aux_usage', aux as unknown as Record<string, unknown>)
 }
 
 /** E2.7: un evento en una ejecucion guardada (en curso o terminada), p. ej. la aceptacion de su tarea. */

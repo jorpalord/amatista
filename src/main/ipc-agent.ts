@@ -777,7 +777,8 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
         chatId: requestChatId,
         settings,
         fallbackProvider: provider,
-        fallbackModel: model
+        fallbackModel: model,
+        runId: session.currentRunId ?? undefined // E4.1: el consumo de la compactacion queda en esta ejecucion
       })
     }
     if (codexTurnError !== null && !turnCancelled) {
@@ -1036,7 +1037,8 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
           chatId: requestChatId,
           settings,
           fallbackProvider: provider,
-          fallbackModel: model
+          fallbackModel: model,
+          runId: session.currentRunId ?? undefined // E4.1: el consumo de la compactacion queda en esta ejecucion
         })
       }
       return { success: true, text: result.text }
@@ -1123,7 +1125,8 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
         chatId: requestChatId,
         settings,
         fallbackProvider: provider,
-        fallbackModel: model
+        fallbackModel: model,
+        runId: session.currentRunId ?? undefined // E4.1: el consumo de la compactacion queda en esta ejecucion
       })
     }
     return { success: true, text: result.text }

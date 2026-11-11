@@ -19,6 +19,7 @@ import {
   asRecord,
   collectText,
   encodeModelPath,
+  extractUsageTokens,
   fetchWithTimeout,
   foundryTools,
   geminiFunctionDeclarations,
@@ -27,6 +28,7 @@ import {
   normalizeGeminiModel,
   readErrorBody
 } from './api-agent-runtime'
+import type { ApiAgentKind, UsageBreakdown } from './api-agent-runtime'
 import type { ModelProfile, ProviderProfile } from '../shared/types'
 import type { ToolDefinition, ToolExecutionResult } from './tool-registry'
 
@@ -94,6 +96,8 @@ interface LoopParams {
   task: string
   toolDefs: ToolDefinition[]
   runTool: (name: string, args: unknown) => Promise<ToolExecutionResult>
+  /** E4.1: el uso informado en cada respuesta del modelo barato (undefined si esa respuesta no lo trae). */
+  onUsage?: (kind: ApiAgentKind, usage: UsageBreakdown | undefined) => void
 }
 
 async function exploreFoundry(params: LoopParams): Promise<string> {
@@ -118,6 +122,7 @@ async function exploreFoundry(params: LoopParams): Promise<string> {
 
     const raw = await response.json() as unknown
     const record = asRecord(raw)
+    params.onUsage?.('foundry', extractUsageTokens('foundry', record))
     const outputItems = Array.isArray(record.output) ? record.output as unknown[] : []
     const calls = outputItems.filter(item => asRecord(item).type === 'function_call')
     partialText = collectText(record.output) || partialText
@@ -164,6 +169,7 @@ async function exploreGeminiApi(params: LoopParams): Promise<string> {
 
     const raw = await response.json() as unknown
     const record = asRecord(raw)
+    params.onUsage?.('gemini-api', extractUsageTokens('gemini-api', record))
     const candidates = Array.isArray(record.candidates) ? record.candidates as unknown[] : []
     const candidateContent = asRecord(asRecord(candidates[0]).content)
     const parts = Array.isArray(candidateContent.parts) ? candidateContent.parts as unknown[] : []
@@ -224,6 +230,7 @@ async function exploreAnthropicApi(params: LoopParams): Promise<string> {
 
     const raw = await response.json() as unknown
     const record = asRecord(raw)
+    params.onUsage?.('anthropic-api', extractUsageTokens('anthropic-api', record))
     const contentBlocks = Array.isArray(record.content) ? record.content as unknown[] : []
     const toolUses = contentBlocks.filter(block => asRecord(block).type === 'tool_use')
     partialText = collectText(record.content) || partialText
@@ -264,13 +271,15 @@ export async function runExploreLoop(params: {
   model: ModelProfile
   toolDefinitions: ToolDefinition[]
   runTool: (name: string, args: unknown) => Promise<ToolExecutionResult>
+  onUsage?: (kind: ApiAgentKind, usage: UsageBreakdown | undefined) => void
 }): Promise<string> {
   const loopParams: LoopParams = {
     provider: params.provider,
     model: params.model,
     task: params.task,
     toolDefs: params.toolDefinitions,
-    runTool: params.runTool
+    runTool: params.runTool,
+    ...(params.onUsage ? { onUsage: params.onUsage } : {})
   }
 
   if (params.model.runtime === 'foundry') return exploreFoundry(loopParams)

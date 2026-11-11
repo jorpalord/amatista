@@ -8,6 +8,7 @@ import { WORKSPACE_CHANGE_TOOL_NAMES } from './composed-tools'
 import { listRunEvents, recordOnStoredRun } from './run-store'
 import type {
   AcceptanceCriterion,
+  AuxiliaryUsage,
   CheckProcedure,
   CheckStatus,
   CriterionGap,
@@ -417,6 +418,7 @@ function summarizeRun(row: { id: string; chat_id: string; lifecycle: string; sta
   const errors: string[] = []
   const approvals = { aprobadas: 0, rechazadas: 0, canceladas: 0, porConfianza: 0 }
   const notes: Array<{ kind: string; text: string }> = []
+  const auxiliaryUsage: AuxiliaryUsage[] = []
   for (const event of events) {
     const payload = event.payload
     if (event.kind === 'tool_call') {
@@ -436,6 +438,8 @@ function summarizeRun(row: { id: string; chat_id: string; lifecycle: string; sta
       else if (payload.decision === 'cancelada') approvals.canceladas++
     } else if (event.kind === 'human_note') {
       notes.push({ kind: asText(payload.kind), text: asText(payload.text) })
+    } else if (event.kind === 'aux_usage') {
+      auxiliaryUsage.push(payload as unknown as AuxiliaryUsage)
     }
   }
   return {
@@ -453,7 +457,8 @@ function summarizeRun(row: { id: string; chat_id: string; lifecycle: string; sta
     errors,
     ...(row.error_json ? { error: JSON.parse(row.error_json) as RunError } : {}),
     approvals,
-    notes
+    notes,
+    auxiliaryUsage
   }
 }
 

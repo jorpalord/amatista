@@ -332,7 +332,8 @@ export interface UsageBreakdown {
   cached?: number
 }
 
-function extractUsageTokens(kind: ApiAgentKind, record: Record<string, unknown>): UsageBreakdown | undefined {
+/** E4.1: exportada para el consumo del modelo barato (explore-tool.ts, compaction-engine.ts). */
+export function extractUsageTokens(kind: ApiAgentKind, record: Record<string, unknown>): UsageBreakdown | undefined {
   if (kind === 'gemini-api') {
     // Gemini API real (ai.google.dev/api/generate-content, confirmado):
     // promptTokenCount/candidatesTokenCount/totalTokenCount/cachedContentTokenCount
