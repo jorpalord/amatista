@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Amatista · Espacio cúbico</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="workspace">
+    <section class="spatial" aria-label="Entorno cúbico">
+      <header class="brand"><svg class="crystal" aria-hidden="true" viewBox="0 0 66 96"><defs><linearGradient id="gem" x2="1" y2="1"><stop stop-color="#f0d6ff"/><stop offset=".5" stop-color="#bd77f5"/><stop offset="1" stop-color="#632a9e"/></linearGradient></defs><path d="M33 2 53 25 63 59 33 94 3 59 13 25Z" fill="url(#gem)"/><path d="m33 2-9 36 25 10-16 46 4-40L3 59l21-21-11-13 24 29 16-29-4 23 14 11" fill="none" stroke="#ebccff" stroke-opacity=".75"/><path d="m24 38 13 16-4 40L3 59Z" fill="#8140d1" fill-opacity=".5"/></svg><div><h1>AMATISTA</h1><p>ESPACIO CÚBICO</p></div><span class="demo-label">MOCKUP · DATOS SIMULADOS</span></header>
+      <div class="floor" aria-hidden="true"></div>
+      <div class="stage" id="stage" aria-label="Cubo de seis caras; arrastra el fondo para girar">
+        <div class="cube" id="cube"></div>
+      </div>
+      <button class="orbit orbit-left" id="previous" aria-label="Girar a la cara anterior">↶</button>
+      <button class="orbit orbit-right" id="next" aria-label="Girar a la cara siguiente">↷</button>
+      <footer class="navigation">
+        <p>Arrastra para girar <span>·</span> Selecciona una cara para enfocar</p>
+        <nav class="dock" id="dock" aria-label="Las seis caras"></nav>
+        <div class="secondary-controls"><button id="reset">Restablecer vista</button><span>Teclas 1–6 para navegar</span><button id="reference">Ver imagen guía ↗</button></div>
+      </footer>
+    </section>
+    <aside class="guide">
+      <header class="guide-heading"><span aria-hidden="true">⌗</span><h2>CARA ENFOCADA</h2></header>
+      <p class="guide-copy">Al seleccionar una cara del cubo, se presenta de frente y a un plano cómodo para escribir.</p>
+      <div class="focused-preview" id="preview"></div>
+      <button class="expand-button" id="expand">Ampliar cara seleccionada <span>↗</span></button>
+      <section class="unfolded"><h2><span aria-hidden="true">⬡</span> DESPLIEGUE DEL CUBO <small>(6 CARAS)</small></h2><div class="cube-net" id="net" aria-label="Mapa de caras"></div></section>
+      <p class="tagline">La misma sesión, otra perspectiva</p>
+      <p class="prototype-note">Prototipo visual local. Girar el cubo conserva el estado de la demo. No conecta modelos ni ejecuta herramientas.</p>
+    </aside>
+  </main>
+  <div class="focus-layer" id="focus-layer" hidden>
+    <section class="focus-dialog" role="dialog" aria-modal="true" aria-labelledby="focus-title">
+      <header><div><small>AMATISTA · MODO ENFOQUE</small><h2 id="focus-title"></h2></div><button id="close-focus" aria-label="Volver al cubo">Volver al cubo <span>Esc</span></button></header>
+      <div id="focus-content"></div>
+    </section>
+  </div>
+  <p id="announcement" class="sr-only" aria-live="polite"></p>
+  <script src="app.js"></script>
+</body>
+</html>
