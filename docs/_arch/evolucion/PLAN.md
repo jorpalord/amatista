@@ -49,11 +49,11 @@ Disciplina de cada incremento (de la ruta): **hallazgo o necesidad → contrato 
 
 ### Bloque 3 — paralelismo aislado
 
-`E3.0` (resto de correcciones previas) → **decisión F2** → `E3.1` → `E3.2` → `E3.3` → `E3.4` → `E3.5`.
+`E3.0` (resto de correcciones previas: H3, H5, H6, H8; **hecho**, 2026-11-11) → **decisión F2** → `E3.1` → `E3.2` → `E3.3` → `E3.4` → `E3.5`.
 
 ### Bloque 4 — eficiencia medible
 
-`E4.1` y `E4.2` pueden empezar después de `E2.2`. `E4.3` → `E4.4` → `E4.5`. `E4.6` (experimento) al final; la estrategia en paralelo necesita el bloque 3.
+`E4.1` y `E4.2` pueden empezar después de `E2.2`. `E4.2` (errores y límites clasificados, `RunError`; **hecho**, 2026-11-11); de `E4.1` falta el consumo de `explore` y de la compactación. `E4.3` → `E4.4` → `E4.5`. `E4.6` (experimento) al final; la estrategia en paralelo necesita el bloque 3.
 
 ### Bloque 5 — control remoto y procedimientos
 
@@ -78,4 +78,4 @@ Después de los bloques 1 y 2 y de `E5.1`: `E5.2` → `E5.3` → `E5.4` → `E5.
 
 ## 5. Primer paso recomendado
 
-Bloque 0, empezando por `E1.1` (`send_to_window`) y `E5.0` (validación de `trust` en main): son chicos, cada uno tiene una prueba en rojo clara y no dependen de ninguna decisión abierta. **Hechos el 2026-11-11.** `E1.2` y `E3.0a` también hechos. Del bloque 0 solo queda `E5.1` (prueba con teléfono físico, la hace el usuario). `E1.3` a `E1.6` hechos; la decisión 1 de §4 la tomó el usuario (sí al diálogo). `E1.7` hecho: la decisión con evidencia está en el contrato E1 §3.8. `E1.8` (la mitigación que propuso E1.7) también hecho: el bloque 1 está completo. Las decisiones 3 y 4 (y la retención, E2 §7.3) las tomó el usuario: el bloque 2 puede empezar por `E2.1`. **El bloque 2 está completo** (`E2.1` a `E2.7`). Sin decisiones pendientes se puede seguir con `E3.0` o con `E4.1`/`E4.2`; el resto del bloque 3 espera la decisión F2 (5 a 7) y el bloque 5 espera `E5.1`.
+Bloque 0, empezando por `E1.1` (`send_to_window`) y `E5.0` (validación de `trust` en main): son chicos, cada uno tiene una prueba en rojo clara y no dependen de ninguna decisión abierta. **Hechos el 2026-11-11.** `E1.2` y `E3.0a` también hechos. Del bloque 0 solo queda `E5.1` (prueba con teléfono físico, la hace el usuario). `E1.3` a `E1.6` hechos; la decisión 1 de §4 la tomó el usuario (sí al diálogo). `E1.7` hecho: la decisión con evidencia está en el contrato E1 §3.8. `E1.8` (la mitigación que propuso E1.7) también hecho: el bloque 1 está completo. Las decisiones 3 y 4 (y la retención, E2 §7.3) las tomó el usuario: el bloque 2 puede empezar por `E2.1`. **El bloque 2 está completo** (`E2.1` a `E2.7`). Sin decisiones pendientes se puede seguir con `E3.0` o con `E4.1`/`E4.2`; el resto del bloque 3 espera la decisión F2 (5 a 7) y el bloque 5 espera `E5.1`. `E3.0` hecho (2026-11-11): sin decisiones pendientes queda `E4.1`/`E4.2`.

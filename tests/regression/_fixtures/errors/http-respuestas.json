@@ -1,0 +1,53 @@
+{
+  "_origen": "Formatos de error DOCUMENTADOS por cada proveedor (estado HTTP + cuerpo JSON). NO son capturas de esta maquina: provocar un 429 o un limite de contexto real gastaria cuota o dinero. Los textos son ilustrativos con la forma publicada; lo que clasifica E4.2 es el estado HTTP (y, dentro de un 400, la frase de longitud).",
+  "casos": [
+    {
+      "caso": "openai-429",
+      "tipoEsperado": "rate_limit",
+      "status": 429,
+      "body": { "error": { "message": "Rate limit reached for gpt-4o in organization org-XXXX on tokens per min (TPM): Limit 30000, Used 30000, Requested 1200. Please try again in 2.4s.", "type": "tokens", "param": null, "code": "rate_limit_exceeded" } }
+    },
+    {
+      "caso": "anthropic-429",
+      "tipoEsperado": "rate_limit",
+      "status": 429,
+      "body": { "type": "error", "error": { "type": "rate_limit_error", "message": "This request would exceed the rate limit for your organization of 50,000 input tokens per minute." } }
+    },
+    {
+      "caso": "openai-longitud",
+      "tipoEsperado": "context_length",
+      "status": 400,
+      "body": { "error": { "message": "This model's maximum context length is 128000 tokens. However, your messages resulted in 131072 tokens. Please reduce the length of the messages.", "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded" } }
+    },
+    {
+      "caso": "anthropic-longitud",
+      "tipoEsperado": "context_length",
+      "status": 400,
+      "body": { "type": "error", "error": { "type": "invalid_request_error", "message": "prompt is too long: 213456 tokens > 200000 maximum" } }
+    },
+    {
+      "caso": "gemini-longitud",
+      "tipoEsperado": "context_length",
+      "status": 400,
+      "body": { "error": { "code": 400, "message": "The input token count (1100000) exceeds the maximum number of tokens allowed (1048576).", "status": "INVALID_ARGUMENT" } }
+    },
+    {
+      "caso": "openai-400-otro",
+      "tipoEsperado": "http",
+      "status": 400,
+      "body": { "error": { "message": "Invalid value for 'temperature': expected a number between 0 and 2.", "type": "invalid_request_error", "param": "temperature", "code": null } }
+    },
+    {
+      "caso": "openai-401",
+      "tipoEsperado": "auth",
+      "status": 401,
+      "body": { "error": { "message": "Incorrect API key provided: sk-****1234. You can find your API key at https://platform.openai.com/account/api-keys.", "type": "invalid_request_error", "param": null, "code": "invalid_api_key" } }
+    },
+    {
+      "caso": "proveedor-503",
+      "tipoEsperado": "http",
+      "status": 503,
+      "body": { "error": { "message": "The server is overloaded or not ready yet.", "type": "server_error" } }
+    }
+  ]
+}

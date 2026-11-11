@@ -313,6 +313,14 @@ export interface ExecuteContext {
   listWindows?: () => Array<{ title: string; status: string; alias?: string }>
 
   /**
+   * E3.0 (docs/_arch/evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md, H3): si el chat de esta sesion puede orquestar
+   * (list_windows, send_to_window, parallel_ask) AHORA, al ejecutar -- no solo al armar el catalogo. Esconder la
+   * herramienta no alcanza: un modelo puede llamar una que no se le ofrecio (o escribirla como texto en DeepSeek PWA).
+   * Sin esta funcion, esas herramientas se rechazan (falla cerrada).
+   */
+  canOrchestrate?: () => boolean
+
+  /**
    * Feature "generacion de imagenes": SOLO para la tool generate_image.
    * Closure inyectada por ipc-agent.ts (agent:connect, mismo punto que
    * resolveExploreModel/sendToWindowByTitle arriba), cerrada sobre
@@ -506,6 +514,11 @@ function formatParallelAskOutput(outcomes: ParallelAskOutcome[]): string {
 }
 
 const RUN_COMMAND_TIMEOUT_MS = 30_000
+
+/** E3.0 (H3): las herramientas que disparan o inspeccionan turnos en otros chats. Solo el chat principal del grupo. */
+export const ORCHESTRATOR_TOOL_NAMES: ReadonlySet<string> = new Set(['list_windows', 'send_to_window', 'parallel_ask'])
+export const NOT_PRINCIPAL_CHAT_MESSAGE =
+  'Este chat no es el principal de su grupo de paneles: list_windows, send_to_window y parallel_ask solo estan disponibles ahi.'
 // guard/ Pieza 1 (docs/_arch/verify_guard_design.md, Tarea 1): read_document
 // era el segundo hueco confirmado sin timeout (document-reader.ts no tenia
 // ningun setTimeout). 30s de default -- mismo orden de magnitud que
@@ -2721,6 +2734,10 @@ export class ToolRegistry {
       // camino API y desde DeepSeek PWA, que llama a execute() directo.
       if (name.startsWith(COMPOSED_TOOL_PREFIX)) {
         return await this.runComposedTool(name.slice(COMPOSED_TOOL_PREFIX.length), args, ctx)
+      }
+      // E3.0 (H3): orquestar solo desde el chat principal, comprobado al EJECUTAR (antes de pedir aprobacion).
+      if (ORCHESTRATOR_TOOL_NAMES.has(name) && !ctx.canOrchestrate?.()) {
+        return { ok: false, output: NOT_PRINCIPAL_CHAT_MESSAGE }
       }
       switch (name) {
         case PROPOSE_COMPOSED_TOOL: {

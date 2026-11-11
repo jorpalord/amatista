@@ -1,6 +1,6 @@
 # CONTRACT — Etapa 4: eficiencia económica y contexto selectivo
 
-> **Estado:** diseño, sin implementar. Base: Amatista 0.16.0, `master` @ `6a06a35`.
+> **Estado:** en implementación — la captura de consumo de `E4.1` se hizo en E2.3; `E4.2` hecho (2026-11-11). Base del diseño: Amatista 0.16.0, `master` @ `6a06a35`.
 > **Ruta:** [`RUTA_EVOLUCION_AMATISTA.md`](../RUTA_EVOLUCION_AMATISTA.md), etapa 4. **Plan:** [`PLAN.md`](PLAN.md).
 > **Depende de:** el registro de ejecuciones de la etapa 2 (la medición empieza ahí); la comparación con trabajo en paralelo, de la etapa 3.
 
@@ -114,7 +114,7 @@ interface TaskBudget {
 | Id | Alcance | Prueba específica |
 |---|---|---|
 | E4.1 | (**Captura por runtime hecha en E2.3**, 2026-11-11: API, Claude CLI, Antigravity, Codex y DeepSeek; quedan el consumo de `explore` y de la compactación.) Captura de consumo y tiempos por runtime en `UsageRecord`: `ApiAgentResult.usage`, `usage`/`total_cost_usd`/`duration_api_ms` de Claude, `usage` de Antigravity, `thread/tokenUsage/updated` de Codex, `accumulated_token_usage`/`elapsed_secs` de DeepSeek, consumo de `explore` y compactación | Fixtures con salidas reales de cada runtime; lo no informado queda `unknown` |
-| E4.2 | Clasificación de errores y límites (`RunError`) | Un fixture por tipo (429, longitud, tope de rondas, tiempo, cancelación) |
+| E4.2 | Clasificación de errores y límites (`RunError`) (**hecho**) | Un fixture por tipo (429, longitud, tope de rondas, tiempo, cancelación) |
 | E4.3 | Tabla de precios versionada para conexiones por API key | Cálculo con una tabla de prueba; una conexión por suscripción nunca recibe precio |
 | E4.4 | Presupuestos por tarea y política al alcanzarlos | Tope de rondas alcanzado → pausa; ampliar exige aprobación |
 | E4.5 | Paquete de contexto con manifiesto | El manifiesto lista lo omitido; el modelo puede pedir el resto |

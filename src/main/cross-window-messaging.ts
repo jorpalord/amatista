@@ -10,7 +10,7 @@
 // por el renderer) -- mismo cambio de tipo que ipc-agent.ts/runtime-state.ts.
 import { randomUUID } from 'node:crypto'
 import { findChatSessionByPanelAlias, findChatSessionByTitle, getChatTitle, saveChatMessage } from './chat-store'
-import { getSession, sendToChatWindow, sendToShell, sessionRegistry, waitForChatVisible } from './runtime-state'
+import { cancelSessionTurn, getSession, sendToChatWindow, sendToShell, sessionRegistry, waitForChatVisible } from './runtime-state'
 import { runTurnForWindow, type RunTurnPayload } from './ipc-agent'
 import type { CrossWindowMeta, ProviderType } from '../shared/types'
 
@@ -256,6 +256,10 @@ export async function sendToWindowByTitle(params: SendToWindowByTitleParams): Pr
   if (!originSession.activeChatId) {
     return { ok: false, error: 'La ventana de origen no tiene un chat activo para recibir la respuesta.' }
   }
+  // E3.0 (docs/_arch/evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md, H6): la senal del turno de ORIGEN, tomada al
+  // empezar (la de ESTE turno). Cancelar el origen cancela el turno que se despacho en el destino.
+  const originSignal = originSession.turnAbortSignal?.signal
+  if (originSignal?.aborted) return { ok: false, error: CANCELLED_BEFORE_DISPATCH }
 
   // Feature "Panel N": si `destinationTitle` es un alias corto ("Panel 2",
   // "2", "principal", "1"), se resuelve PRIMERO contra el mismo grupo de
@@ -342,6 +346,13 @@ export async function sendToWindowByTitle(params: SendToWindowByTitleParams): Pr
   const destinationSession = getSession(targetChatId)
   const providerType: ProviderType | undefined = destinationSession.provider?.type
 
+  // E3.0 (H6): lo que tardo la apertura del panel pudo coincidir con una cancelacion del origen: no se despacha nada.
+  if (originSignal?.aborted) return { ok: false, error: CANCELLED_BEFORE_DISPATCH }
+  const destinationChatId = targetChatId
+  let dispatchSettled = false
+  const onOriginAbort = (): void => { void cancelDestinationTurn(destinationChatId, () => dispatchSettled) }
+  originSignal?.addEventListener('abort', onOriginAbort, { once: true })
+
   try {
     const delivered = await sendMessageToWindow({
       destinationPanelId: targetChatId,
@@ -362,11 +373,28 @@ export async function sendToWindowByTitle(params: SendToWindowByTitleParams): Pr
         providerType
       }
     })
+    if (originSignal?.aborted) {
+      return { ok: false, error: `Cancelado: se cancelo el turno que mando el mensaje, y con el el turno en "${params.destinationTitle}".` }
+    }
     if (!delivered) {
       return { ok: false, error: 'El turno en la ventana destino no devolvio texto (pudo haberse cancelado).' }
     }
     return { ok: true, text: delivered.text }
   } catch (error) {
     return { ok: false, error: `Fallo el turno en la ventana destino: ${error instanceof Error ? error.message : String(error)}` }
+  } finally {
+    dispatchSettled = true
+    originSignal?.removeEventListener('abort', onOriginAbort)
+  }
+}
+
+const CANCELLED_BEFORE_DISPATCH = 'Cancelado: se cancelo el turno que mandaba el mensaje; no se mando nada.'
+
+/** E3.0 (H6): cancela el turno despachado en el destino. En sus primeros instantes el runtime todavia no instalo su
+ *  forma de cortar (cancelSessionTurn devuelve false): se reintenta hasta lograrlo o hasta que el despacho termine. */
+async function cancelDestinationTurn(chatId: string, dispatchSettled: () => boolean): Promise<void> {
+  while (!dispatchSettled()) {
+    if (cancelSessionTurn(chatId)) return
+    await new Promise(resolve => setTimeout(resolve, 25))
   }
 }

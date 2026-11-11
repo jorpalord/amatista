@@ -14,6 +14,7 @@ import { killProcessTree } from './process-tree'
 // nosotros" de un crash real -- sin ciclo real (api-agent-runtime.ts no
 // importa nada de este archivo, confirmado con grep antes de este cambio).
 import { TurnCancelledError } from './api-agent-runtime'
+import { classifyClaudeResult, isRejectedRateLimitEvent, RunFailure } from './run-error'
 import type { ChatAttachment, ProviderProfile, RuntimeContextEnvelope, SandboxMode } from '../shared/types'
 
 // Reintegracion de Claude Code CLI (docs/_arch/verify_claude_cli_reintegration.md):
@@ -178,6 +179,12 @@ function claudeExitErrorMessage(
     }
   }
   return stderrText || `Claude terminó con código ${String(code)}.`
+}
+
+/** E4.2: el error de un turno de Claude CLI con su tipo (subtype, api_error_status, rate_limit_event, texto). */
+export function claudeFailure(message: string, record: Record<string, unknown> | null, rateLimitRejected = false): RunFailure {
+  const { kind, httpStatus } = classifyClaudeResult(record, rateLimitRejected)
+  return new RunFailure(message, kind, httpStatus !== undefined ? { httpStatus } : {})
 }
 
 interface ParsedDataUrl {
@@ -742,13 +749,19 @@ export class CliAgentRuntime extends EventEmitter {
           } catch {
             // stdout vacio o no-JSON: cae al stderr/generico de siempre.
           }
-          reject(new Error(claudeExitErrorMessage(failure, code, stderr, maxTurns)))
+          reject(claudeFailure(claudeExitErrorMessage(failure, code, stderr, maxTurns), failure))
           return
         }
 
         try {
           const parsed = JSON.parse(stdout)
           const record = asRecord(parsed)
+          // E4.2: un resultado con is_error es un error aunque el codigo de salida sea 0 (mismo criterio que el
+          // camino con streaming, mas abajo): antes se mostraba el texto del error como respuesta del asistente.
+          if (record.is_error === true) {
+            reject(claudeFailure(firstString(record, ['result', 'response', 'text']) || 'Claude devolvió un error.', record))
+            return
+          }
           const result = firstString(record, ['result', 'response', 'text']) ?? stdout.trim()
           const sessionId = firstString(record, ['session_id', 'sessionId'])
           if (sessionId) this.sessionId = sessionId
@@ -838,6 +851,7 @@ export class CliAgentRuntime extends EventEmitter {
       const stdout = createInterface({ input: child.stdout })
       let stderr = ''
       let resultRecord: Record<string, unknown> | null = null
+      let rateLimitRejected = false // E4.2: un rate_limit_event rechazado en este turno
 
       stdout.on('line', line => {
         const trimmed = line.trim()
@@ -845,6 +859,7 @@ export class CliAgentRuntime extends EventEmitter {
         try {
           const parsed = JSON.parse(trimmed)
           const record = asRecord(parsed)
+          if (isRejectedRateLimitEvent(record)) rateLimitRejected = true
           if (typeof record.is_error === 'boolean') resultRecord = record
         } catch {
           this.emit('log', { type: 'stdout', text: trimmed })
@@ -887,7 +902,7 @@ export class CliAgentRuntime extends EventEmitter {
           // Fix B: mismo criterio que sendClaude() de arriba, reusando el
           // `resultRecord` que el handler 'line' ya extrae del stream (la
           // linea final con `is_error`) en vez de reparsear nada.
-          reject(new Error(claudeExitErrorMessage(resultRecord, code, stderr, maxTurns)))
+          reject(claudeFailure(claudeExitErrorMessage(resultRecord, code, stderr, maxTurns), resultRecord, rateLimitRejected))
           return
         }
 
@@ -897,7 +912,7 @@ export class CliAgentRuntime extends EventEmitter {
         }
 
         if (resultRecord.is_error === true) {
-          reject(new Error(firstString(resultRecord, ['result', 'response', 'text']) || 'Claude devolvió un error.'))
+          reject(claudeFailure(firstString(resultRecord, ['result', 'response', 'text']) || 'Claude devolvió un error.', resultRecord, rateLimitRejected))
           return
         }
 

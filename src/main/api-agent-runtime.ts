@@ -3,6 +3,7 @@ import { normalizeHistory } from './context-envelope'
 import { hashFileContent, readOnlyBlockedMessage, resolveApproval, TOOL_DEFINITIONS, type ToolDefinition, type ToolExecutionResult } from './tool-registry'
 import { listComposedToolDefinitions } from './composed-tools'
 import type { McpManager } from './mcp-client'
+import { kindFromHttpStatus, RunFailure } from './run-error'
 import type { ChatAttachment, ConversationMessage, ProviderProfile, RuntimeContextEnvelope, SandboxMode } from '../shared/types'
 
 export type ApiAgentKind = 'foundry' | 'gemini-api' | 'anthropic-api' | 'openai-chat'
@@ -239,7 +240,7 @@ export async function fetchWithTimeout(url: string, init: RequestInit, externalS
   } catch (error) {
     if (externalSignal?.aborted) throw error // el llamador decide el mensaje (TurnCancelledError)
     if (error instanceof Error && error.name === 'AbortError') {
-      throw new Error(`Tiempo de espera agotado (${FETCH_TIMEOUT_MS / 1000}s) esperando al proveedor.`)
+      throw new RunFailure(`Tiempo de espera agotado (${FETCH_TIMEOUT_MS / 1000}s) esperando al proveedor.`, 'timeout', { cause: error })
     }
     throw error
   } finally {
@@ -845,6 +846,12 @@ export function openAiChatCompletionsUrl(endpoint?: string): string {
   if (clean.endsWith('/chat/completions')) return clean
   if (clean.endsWith('/v1')) return `${clean}/chat/completions`
   return `${clean}/v1/chat/completions`
+}
+
+/** E4.2: una respuesta no exitosa de un proveedor, con su tipo por el estado HTTP (el texto es el de siempre). */
+async function httpFailure(label: string, response: Response): Promise<RunFailure> {
+  const body = await readErrorBody(response)
+  return new RunFailure(`${label} fallo ${response.status}: ${body}`, kindFromHttpStatus(response.status, body), { httpStatus: response.status })
 }
 
 export async function readErrorBody(response: Response): Promise<string> {
@@ -1627,7 +1634,7 @@ export class ApiAgentRuntime extends EventEmitter {
       }
 
       if (!response.ok) {
-        throw new Error(`Foundry /responses fallo ${response.status}: ${await readErrorBody(response)}`)
+        throw await httpFailure('Foundry /responses', response)
       }
 
       const raw = await response.json() as unknown
@@ -1664,9 +1671,10 @@ export class ApiAgentRuntime extends EventEmitter {
       }
     }
 
-    throw new Error(
+    throw new RunFailure(
       `Se alcanzo el limite de ${maxToolLoop} iteraciones de tool calling sin respuesta final.\n` +
-      `Ultimas tool calls de este turno:\n${this.recentToolCallsSummary()}`
+      `Ultimas tool calls de este turno:\n${this.recentToolCallsSummary()}`,
+      'max_tool_loop'
     )
   }
 
@@ -1707,7 +1715,7 @@ export class ApiAgentRuntime extends EventEmitter {
       }
 
       if (!response.ok) {
-        throw new Error(`Gemini API generateContent fallo ${response.status}: ${await readErrorBody(response)}`)
+        throw await httpFailure('Gemini API generateContent', response)
       }
 
       const raw = await response.json() as unknown
@@ -1759,9 +1767,10 @@ export class ApiAgentRuntime extends EventEmitter {
       contents.push({ role: 'user', parts: responseParts })
     }
 
-    throw new Error(
+    throw new RunFailure(
       `Se alcanzo el limite de ${maxToolLoop} iteraciones de tool calling sin respuesta final.\n` +
-      `Ultimas tool calls de este turno:\n${this.recentToolCallsSummary()}`
+      `Ultimas tool calls de este turno:\n${this.recentToolCallsSummary()}`,
+      'max_tool_loop'
     )
   }
 
@@ -1835,7 +1844,7 @@ export class ApiAgentRuntime extends EventEmitter {
       }
 
       if (!response.ok) {
-        throw new Error(`Claude API /messages fallo ${response.status}: ${await readErrorBody(response)}`)
+        throw await httpFailure('Claude API /messages', response)
       }
 
       const raw = await response.json() as unknown
@@ -1881,9 +1890,10 @@ export class ApiAgentRuntime extends EventEmitter {
       messages.push({ role: 'user', content: resultBlocks })
     }
 
-    throw new Error(
+    throw new RunFailure(
       `Se alcanzo el limite de ${maxToolLoop} iteraciones de tool calling sin respuesta final.\n` +
-      `Ultimas tool calls de este turno:\n${this.recentToolCallsSummary()}`
+      `Ultimas tool calls de este turno:\n${this.recentToolCallsSummary()}`,
+      'max_tool_loop'
     )
   }
 
@@ -2000,7 +2010,7 @@ export class ApiAgentRuntime extends EventEmitter {
       }
 
       if (!response.ok) {
-        throw new Error(`${providerLabel} /chat/completions fallo ${response.status}: ${await readErrorBody(response)}`)
+        throw await httpFailure(`${providerLabel} /chat/completions`, response)
       }
 
       const raw = await response.json() as unknown
@@ -2053,9 +2063,10 @@ export class ApiAgentRuntime extends EventEmitter {
       }
     }
 
-    throw new Error(
+    throw new RunFailure(
       `Se alcanzo el limite de ${maxToolLoop} iteraciones de tool calling sin respuesta final.\n` +
-      `Ultimas tool calls de este turno:\n${this.recentToolCallsSummary()}`
+      `Ultimas tool calls de este turno:\n${this.recentToolCallsSummary()}`,
+      'max_tool_loop'
     )
   }
 

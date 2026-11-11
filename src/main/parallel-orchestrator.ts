@@ -279,7 +279,7 @@ export async function runParallelAsk(assignments: ParallelSubtaskAssignment[], o
             ok: Boolean(result.success && result.text && !result.cancelled),
             text: result.text,
             error: !result.success
-              ? 'El turno fallo sin mas detalle.'
+              ? (result.failure?.message || 'El turno fallo sin mas detalle.') // E4.2: el motivo, si el runtime lo informo
               : result.cancelled
                 ? `Cancelado${result.text ? ` (texto parcial: ${result.text})` : ' (sin texto parcial)'}.`
                 : !result.text

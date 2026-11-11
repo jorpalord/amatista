@@ -88,7 +88,8 @@ import { runtimeAttachmentView } from './attachments'
 import type { ParallelSubtaskAssignment } from './parallel-orchestrator'
 import type { ExecuteContext } from './tool-registry'
 import { listComposedToolDefinitions } from './composed-tools'
-import type { ChatAttachment, ConversationMessage, EngineIdentity, RunLifecycle, SandboxMode, TodoList } from '../shared/types'
+import type { ChatAttachment, ConversationMessage, EngineIdentity, RunError, RunLifecycle, SandboxMode, TodoList } from '../shared/types'
+import { classifyCodexTurnError, classifyDeepSeekVerdict, RunFailure, runErrorExcerpt, runErrorFrom } from './run-error'
 import { appendRunEvent, beginRun, codexApprovalDecision, endRun, recordApprovalDecided, setRunUsage, setRunWorkspaceSnapshot, waitedSince } from './run-store'
 import { describeWorkspaceChange, enterWorkspace, leaveWorkspace, takeWorkspaceSnapshot } from './workspace-snapshot'
 import type { WorkspaceSnapshot } from '../shared/types'
@@ -208,6 +209,8 @@ export function buildSessionToolContext(chatId: string, session: SessionRuntimeS
     lspManager: session.lspManager ?? undefined,
     terminalExec: session.terminalManager ? (command: string) => session.terminalManager!.runCommand(command) : undefined,
     listWindows: () => listWindowsForSession(session),
+    // E3.0 (H3): fresco al ejecutar (el chat de la sesion o su titulo pueden cambiar despues de conectar).
+    canOrchestrate: () => isPrincipalChat(session.activeChatId ?? ''),
     writeTodos: (todos: TodoList) => {
       const todoChatId = session.activeChatId
       if (!todoChatId) return { ok: false, error: 'No hay chat activo en esta sesion para guardar la lista de tareas.' }
@@ -258,6 +261,8 @@ export interface RunTurnResult {
   success: boolean
   text?: string
   cancelled?: boolean
+  /** E4.2: un turno que termino sin exito sin lanzar (p. ej. Codex informo el turno como fallido): por que. */
+  failure?: RunFailure
 }
 
 /** Extrae el texto de un delta de Codex con el mismo criterio defensivo
@@ -307,6 +312,14 @@ function extractCodexDeltaText(params: unknown): string {
 const MAIN_TURN_WATCHDOG_DEFAULT_SECONDS = 90
 const MAIN_TURN_BACKSTOP_MULTIPLIER = 5
 const MAIN_TURN_BACKSTOP_FLOOR_MS = 900_000
+
+/** E3.0 (H5): silencio maximo de Codex durante un turno (sin notificaciones ni pedidos) antes de cortarlo. Misma
+ *  ventana que el reloj fijo de antes (120 s), ahora de inactividad. AMATISTA_CODEX_IDLE_MS: solo para pruebas. */
+const CODEX_TURN_IDLE_MS = 120_000
+function codexTurnIdleMs(): number {
+  const override = Number(process.env.AMATISTA_CODEX_IDLE_MS)
+  return Number.isFinite(override) && override > 0 ? override : CODEX_TURN_IDLE_MS
+}
 
 function mainTurnBackstopMs(): number {
   // Mismo patron real que AMATISTA_MCP_PIPE (F1, verify_read_image_design.md):
@@ -395,6 +408,8 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
   }
   let lifecycle: RunLifecycle = 'fallido'
   let failure: string | undefined
+  let runError: RunError | undefined // E4.2
+  const errorProvider = session.provider?.type ?? session.activeRuntime ?? 'desconocido'
   let backstopFired = false
   const backstopMs = mainTurnBackstopMs()
   const backstopTimer = setTimeout(() => {
@@ -417,13 +432,22 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
     if (backstopFired) {
       lifecycle = 'fallido'
       failure = `backstop de main: el turno supero ${Math.round(backstopMs / 1000)}s`
+      runError = { kind: 'timeout', provider: errorProvider, excerpt: runErrorExcerpt(failure) }
     } else {
       lifecycle = result.cancelled ? 'cancelado' : result.success ? 'terminado' : 'fallido'
+      if (lifecycle === 'cancelado') runError = { kind: 'cancelled', provider: errorProvider, excerpt: 'Turno cancelado.' }
+      if (lifecycle === 'fallido') {
+        failure = result.failure?.message
+        runError = result.failure ? runErrorFrom(result.failure, errorProvider) : { kind: 'unknown', provider: errorProvider, excerpt: 'El turno termino sin exito y sin motivo informado.' }
+      }
     }
     return result
   } catch (error) {
     lifecycle = 'fallido'
     failure = error instanceof Error ? error.message : String(error)
+    runError = backstopFired
+      ? { kind: 'timeout', provider: errorProvider, excerpt: runErrorExcerpt(failure) }
+      : runErrorFrom(error, errorProvider) // E4.2
     // E2.2: un error que corta el turno (el camino API lo lanza, no lo emite como evento) tambien queda como `error`
     // en el registro, igual que los que llegan por el flujo de eventos.
     appendRunEvent(run, 'error', { message: failure.length > 1000 ? `${failure.slice(0, 999)}…` : failure })
@@ -447,7 +471,7 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
         console.error('[amatista] no se pudo medir el cambio del workspace', error)
       }
     }
-    const endedAt = endRun(run, lifecycle, failure)
+    const endedAt = endRun(run, lifecycle, failure, runError)
     // E2.2: la ejecucion de una tarea termino -- se recalcula su estado de evidencia (nunca rompe el cierre del turno).
     if (run.taskId) {
       try { refreshTaskEvidence(run.taskId) } catch (error) { console.error('[amatista] estado de evidencia de la tarea', error) }
@@ -589,7 +613,15 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
     const codexTokenUpdates: unknown[] = []
     let codexTurnId: string | null = null
     let turnCancelled = false
-    const CODEX_TURN_TIMEOUT_MS = 120_000
+    // E3.0 (docs/_arch/evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md, H5): antes, a los 120 s TOTALES el turno se
+    // daba por terminado con exito mientras el app-server seguia trabajando (el chat parecia libre). Ahora: 120 s SIN
+    // NOTICIAS de Codex (se reinicia con cada notificacion o pedido; un pedido de aprobacion esperando al humano no
+    // cuenta), y al vencer se CORTA de verdad (mismo corte que Detener) y el turno termina fallido con el motivo. Si
+    // el proceso termina a mitad de turno, tambien falla en el acto (antes esperaba el reloj y "terminaba bien").
+    const idleMs = codexTurnIdleMs()
+    let codexTurnError: unknown = null // E4.2
+    let timedOut = false
+    let exitedDuringTurn: { code: unknown; signal: unknown } | null = null
     // PIEZA 5 del fix del Hallazgo 1 (docs/_arch/verify_parallel_idle_detection_design.md,
     // Tarea 3): `finishTurn` se HOISTEA fuera del executor para poder
     // desbloquear el waiter desde la cancelacion. Sutileza critica confirmada
@@ -602,8 +634,27 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
     let finishTurn: (() => void) | null = null
     const waitForCompletion = new Promise<void>(resolve => {
       let settled = false
-      const timer = setTimeout(() => finishTurn?.(), CODEX_TURN_TIMEOUT_MS)
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const onIdle = (): void => {
+        if (session.pendingServerRequests.size > 0) { arm(); return } // esperando al humano: no es silencio de Codex
+        timedOut = true
+        session.activeThreadId = null
+        try { client.stop() } catch {}
+        finishTurn?.()
+      }
+      const arm = (): void => {
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(onIdle, idleMs)
+      }
+      const onServerRequest = (): void => arm()
+      const onExit = (info: { code?: unknown; signal?: unknown }): void => {
+        if (turnCancelled || timedOut) return
+        exitedDuringTurn = { code: info?.code, signal: info?.signal }
+        session.activeThreadId = null
+        finishTurn?.()
+      }
       const onNotification = (message: { method?: string; params?: unknown }): void => {
+        arm()
         // E2.3: consumo del turno (thread/tokenUsage/updated) y su duracion (turn/completed).
         if (message.method === 'turn/started') codexTurnId = String(asRecord(asRecord(message.params).turn).id ?? '') || null
         if (message.method === 'thread/tokenUsage/updated') {
@@ -618,6 +669,10 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
           output.append(delta)
         } else if (message.method === 'turn/completed' || message.method === 'turn/cancelled') {
           if (message.method === 'turn/completed') {
+            // E4.2: Codex informa un turno fallido con turn.status 'failed' y turn.error (codexErrorInfo); antes se
+            // registraba como terminado.
+            const completedTurn = asRecord(asRecord(message.params).turn)
+            if (completedTurn.status === 'failed') codexTurnError = completedTurn.error ?? {}
             completedText = extractAssistantText(message.params)
             output.adoptMessageId(codexMessageKey(message.params))
             setRunUsage(chatId, usageFromCodexTurn(codexTokenUpdates, message.params))
@@ -628,11 +683,16 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
       finishTurn = (): void => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
+        if (timer) clearTimeout(timer)
         client.off('notification', onNotification)
+        client.off('serverRequest', onServerRequest)
+        client.off('exit', onExit)
         resolve()
       }
       client.on('notification', onNotification)
+      client.on('serverRequest', onServerRequest)
+      client.on('exit', onExit)
+      arm()
     })
     // PIEZA 5: hook de cancelacion real para Codex -- cancelSessionTurn()
     // (runtime-state.ts) lo invoca. Mata el proceso (destructivo: el thread
@@ -658,9 +718,20 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
     } catch (error) {
       // Si ya se cancelo, el proceso muerto hace rechazar turn/start -- es
       // esperado, no un fallo real. Cualquier otro error si se propaga.
-      if (!turnCancelled) throw error
+      if (!turnCancelled && !timedOut && !exitedDuringTurn) {
+        // E3.0: el turno no arranco -- se sueltan el reloj y los listeners (TS no ve la asignacion del executor).
+        (finishTurn as (() => void) | null)?.()
+        throw error
+      }
     }
     await waitForCompletion
+    if (timedOut) {
+      throw new RunFailure(`Codex no dio noticias en ${Math.round(idleMs / 1000)} s: se corto su proceso y el turno no termino. Reconecta para seguir.`, 'timeout')
+    }
+    if (exitedDuringTurn) {
+      const exit = exitedDuringTurn as { code: unknown; signal: unknown }
+      throw new RunFailure(`El proceso de Codex termino a mitad del turno (codigo ${String(exit.code ?? '?')}${exit.signal ? `, senal ${String(exit.signal)}` : ''}). Reconecta para seguir.`, 'unknown')
+    }
     session.activeContextSeeded = true
     // Fix real (docs/_arch/verify_stop_button_codex_design.md): a diferencia
     // de los branches API/CLI de arriba, este branch nunca emitia ningun
@@ -708,6 +779,12 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
         fallbackProvider: provider,
         fallbackModel: model
       })
+    }
+    if (codexTurnError !== null && !turnCancelled) {
+      // E4.2: el aviso del error ya llego a la interfaz por la notificacion `error` de Codex; aca solo se registra.
+      const { kind, httpStatus } = classifyCodexTurnError(codexTurnError)
+      const failureMessage = String(asRecord(codexTurnError).message ?? '') || 'Codex informo el turno como fallido.'
+      return { success: false, text: accumulatedText || undefined, failure: new RunFailure(failureMessage, kind, httpStatus !== undefined ? { httpStatus } : {}) }
     }
     return { success: true, cancelled: turnCancelled, text: accumulatedText || undefined }
   }
@@ -793,6 +870,20 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
 
     const deepseekRoundTokens: Array<number | null> = [] // E2.3: consumo informado por cada respuesta
     for (let round = 0; round < maxRounds; round++) {
+      // E3.0 (H6): una cancelacion que llego ANTES de este envio (la cascada desde el turno de origen en sus primeros
+      // instantes, o Detener mientras corria una herramienta) se perdia: pwa.send() reinicia su marca de "detener".
+      // Se corta aca, sin mandar nada mas.
+      if (session.turnAbortSignal?.signal.aborted) {
+        settleGate(false)
+        coalescer.finish()
+        const partial = withPreambles('')
+        if (partial) {
+          output.finish(`${partial}${STOPPED_MARK}`)
+          emit('item/completed', { itemId, item: { type: 'agentMessage', id: itemId, text: `${partial}${STOPPED_MARK}` } })
+        }
+        emit('turn/cancelled', {})
+        return { success: true, cancelled: true, text: partial || undefined }
+      }
       let result: Awaited<ReturnType<DeepSeekPwaRuntime['send']>>
       const startsConversation = !pwa.hasRemoteConversation()
       try {
@@ -835,7 +926,8 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
         coalescer.finish()
         // Corte por longitud: se registra como observacion del termometro (solo si la conversacion se midio entera).
         const registered = verdict.limit === 'context-length' ? measure(() => recordDeepSeekLengthLimit(result.remoteSessionId, outgoingText.length)) : null
-        throw new Error(registered ? `${verdict.message}\n\n${registered}` : verdict.message)
+        const { kind, httpStatus } = classifyDeepSeekVerdict(verdict.limit, result.outcome) // E4.2
+        throw new RunFailure(registered ? `${verdict.message}\n\n${registered}` : verdict.message, kind, httpStatus !== undefined ? { httpStatus } : {})
       }
 
       // Solo se despacha una respuesta que TERMINA en una linea TOOL_CALL bien formada (deepseek-pwa-tool-call.ts),
@@ -968,7 +1060,7 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
         '[agent:send] apiRuntime.send() fallo:',
         error instanceof Error ? (error.stack ?? detail) : detail
       )
-      throw new Error(`Error al procesar la respuesta del modelo: ${detail}`)
+      throw new Error(`Error al procesar la respuesta del modelo: ${detail}`, { cause: error }) // E4.2: la causa clasificada viaja
     } finally {
       if (session.currentTurnAbort === abort) session.currentTurnAbort = null
     }
@@ -1411,6 +1503,9 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
         // importa nada de cross-window-messaging.ts, asi que no hay
         // ningun ciclo de modulos que evitar aca.
         listWindows: () => listWindowsForSession(session),
+        // E3.0 (H3): el catalogo esconde las herramientas de orquestacion fuera del chat principal; esto lo vuelve a
+        // comprobar al ejecutar, fresco (un modelo puede llamar una herramienta que no se le ofrecio).
+        canOrchestrate: () => isPrincipalChat(session.activeChatId ?? ''),
         // Tool "todo_write" (docs/_arch/verify_todo_write_design.md):
         // mismo criterio "fresco sobre session" exacto que listWindows
         // arriba -- lee session.activeChatId en el momento en que la
@@ -1729,7 +1824,9 @@ export function registerAgentIpc(): void {
   ipcMain.handle('agent:send', async (_event, payload: RunTurnPayload & { panelId: string }) => {
     const chatId = payload.chatId?.trim()
     if (!chatId) throw new Error('agent:send necesita un chatId real.')
-    return runTurnForWindow(chatId, payload)
+    // E4.2: el RunFailure (un Error, con su tipo) se queda en main; a la interfaz va solo su texto.
+    const { failure, ...result } = await runTurnForWindow(chatId, payload)
+    return failure ? { ...result, error: failure.message } : result
   })
 
   ipcMain.handle('agent:cancel', (_event, payload: { panelId: string }) => {

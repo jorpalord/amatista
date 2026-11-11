@@ -1,6 +1,6 @@
 # CONTRACT — Etapa 3: paralelismo aislado e integración
 
-> **Estado:** diseño, sin implementar. Base: Amatista 0.16.0, `master` @ `6a06a35`.
+> **Estado:** en implementación — `E3.0` hecho (correcciones previas, 2026-11-11); el resto espera la decisión F2. Base del diseño: Amatista 0.16.0, `master` @ `6a06a35`.
 > **Ruta:** [`RUTA_EVOLUCION_AMATISTA.md`](../RUTA_EVOLUCION_AMATISTA.md), etapa 3. **Plan:** [`PLAN.md`](PLAN.md).
 > **Depende de:** etapa 1 (identidad por `chatId`, persistencia desde el motor) y etapa 2 (tareas, ejecuciones, comprobaciones). **Requiere decidir F2** (orquestación hacia sesiones en segundo plano, `docs/_arch/PENDING.md`).
 > Nota de nombres: desde F0, `sessionRegistry` se indexa por `chatId`; los campos que todavía se llaman `panelId` (por ejemplo `ParallelSubtaskAssignment.panelId`) guardan un `chatId` (`runtime-state.ts:278-286`, `tests/regression/parallel-ask-identity.test.ts:79`).
@@ -127,7 +127,7 @@ Hoy las sub-tareas se "prestan" a chats visibles del usuario. Para esta etapa se
 
 | Id | Alcance | Prueba específica |
 |---|---|---|
-| E3.0 | Correcciones previas: H3 (comprobar "chat principal" también al ejecutar), H4 (descripción MCP), H5 (timeout de Codex: cortar o marcar `interrumpido`), H6 (cascada de cancelación en `send_to_window`), H8 (pruebas que faltan). H1 se corrige en E1.1 | Una prueba por hallazgo, en rojo antes y en verde después |
+| E3.0 | Correcciones previas: H3 (comprobar "chat principal" también al ejecutar), H4 (descripción MCP), H5 (timeout de Codex: cortar o marcar `interrumpido`), H6 (cascada de cancelación en `send_to_window`), H8 (pruebas que faltan). H1 se corrige en E1.1 (**hecho**; H4 ya estaba en E3.0a) | Una prueba por hallazgo, en rojo antes y en verde después |
 | E3.1 | Decisión F2 y sesiones de sub-tarea en segundo plano | Una sub-tarea corre sin panel, su pedido y su respuesta quedan persistidos, la aprobación aparece en el origen |
 | E3.2 | `ParallelPlan`: validación (ciclos), guardado en main, aprobación atada a `planId` + hash, también por el pipe CLI | Plan con ciclo rechazado; plan alterado por el pipe rechazado |
 | E3.3 | Despachador con dependencias, estados, tope y tiempo por nodo | Grafo de 4 nodos con una dependencia fallida: los independientes terminan, el dependiente queda `bloqueado` |

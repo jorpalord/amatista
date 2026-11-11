@@ -295,6 +295,22 @@ export interface StoredRun {
   /** E2.5: fotos del workspace al empezar y al terminar (solo ejecuciones de una tarea). */
   workspaceBefore?: WorkspaceSnapshot
   workspaceAfter?: WorkspaceSnapshot
+  /** E4.2: por que no termino bien (fallida o cancelada), clasificado. Ausente = termino bien, o anterior a E4.2. */
+  error?: RunError
+}
+
+/** E4.2 (docs/_arch/evolucion/CONTRACT_E4_EFICIENCIA_MEDIBLE.md §3.3): tipos de error y de limite de un turno. */
+export type RunErrorKind =
+  | 'rate_limit' | 'context_length' | 'max_turns' | 'max_tool_loop'
+  | 'timeout' | 'cancelled' | 'auth' | 'http' | 'network' | 'unknown'
+
+export interface RunError {
+  kind: RunErrorKind
+  /** Proveedor (tipo de la conexion) o runtime que corrio el turno. */
+  provider: string
+  httpStatus?: number
+  /** El mensaje, recortado y sin secretos reconocibles. */
+  excerpt: string
 }
 
 // E2.5 (docs/_arch/evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md §4.3): foto del workspace y lo que cambio una
@@ -441,6 +457,8 @@ export interface TaskRunSummary {
   changedPaths: string[]
   workspaceChange?: WorkspaceChange
   errors: string[]
+  /** E4.2: el error clasificado de la ejecucion, si no termino bien. */
+  error?: RunError
   approvals: { aprobadas: number; rechazadas: number; canceladas: number; porConfianza: number }
   /** Notas humanas (p. ej. el plan aprobado). */
   notes: Array<{ kind: string; text: string }>

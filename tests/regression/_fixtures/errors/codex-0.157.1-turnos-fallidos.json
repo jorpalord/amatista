@@ -1,0 +1,11 @@
+{
+  "_origen": "Forma del protocolo app-server v2 de codex-cli 0.157.1, generada con el binario instalado ('codex app-server generate-ts': TurnStatus = completed|interrupted|failed|inProgress; TurnError = { message, codexErrorInfo, additionalDetails, misalignment }; CodexErrorInfo = 'contextWindowExceeded' | 'usageLimitExceeded' | ... | { httpConnectionFailed: { httpStatusCode } } | ...). Los mensajes son ilustrativos: no se provoco un limite real.",
+  "casos": [
+    { "tipoEsperado": "rate_limit", "error": { "message": "You've hit your usage limit. Try again later.", "codexErrorInfo": "usageLimitExceeded", "additionalDetails": null, "misalignment": null } },
+    { "tipoEsperado": "context_length", "error": { "message": "Codex ran out of room in the model's context window.", "codexErrorInfo": "contextWindowExceeded", "additionalDetails": null, "misalignment": null } },
+    { "tipoEsperado": "auth", "error": { "message": "Your access token could not be refreshed.", "codexErrorInfo": "unauthorized", "additionalDetails": null, "misalignment": null } },
+    { "tipoEsperado": "rate_limit", "httpStatus": 429, "error": { "message": "exceeded retry limit, last status: 429 Too Many Requests", "codexErrorInfo": { "responseTooManyFailedAttempts": { "httpStatusCode": 429 } }, "additionalDetails": null, "misalignment": null } },
+    { "tipoEsperado": "network", "error": { "message": "stream disconnected before completion", "codexErrorInfo": { "responseStreamDisconnected": { "httpStatusCode": null } }, "additionalDetails": null, "misalignment": null } },
+    { "tipoEsperado": "unknown", "error": { "message": "algo raro", "codexErrorInfo": "other", "additionalDetails": null, "misalignment": null } }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "_origen": "Lineas de resultado y de rate limit de Claude Code CLI. error_max_turns: formato confirmado contra el binario real (docs/_arch/verify_claude_cli_max_turns_y_error_real.md: '{\"is_error\":true,\"subtype\":\"error_max_turns\",\"result\":\"\"}', exit 1, stderr vacio). rate_limit_event: forma de la linea que cli-agent-runtime.ts descartaba (status 'allowed' en los turnos normales); el caso 'rejected' NO se capturo (agotar la suscripcion a proposito no es razonable): es ilustrativo. La falla de autenticacion real esta en ../usage/claude-cli-2.1.275-error-auth.json.",
+  "maxTurns": { "type": "result", "subtype": "error_max_turns", "is_error": true, "result": "", "num_turns": 3, "session_id": "00000000-0000-0000-0000-000000000002" },
+  "rateLimitPermitido": { "type": "rate_limit_event", "rate_limit_info": { "status": "allowed", "resetsAt": 1762905600, "rateLimitType": "five_hour" }, "session_id": "00000000-0000-0000-0000-000000000002" },
+  "rateLimitRechazado": { "type": "rate_limit_event", "rate_limit_info": { "status": "rejected", "resetsAt": 1762905600, "rateLimitType": "five_hour" }, "session_id": "00000000-0000-0000-0000-000000000002" },
+  "resultadoTrasRechazo": { "type": "result", "subtype": "success", "is_error": true, "result": "Se rechazo el pedido.", "api_error_status": null, "session_id": "00000000-0000-0000-0000-000000000002" },
+  "api500": { "type": "result", "subtype": "success", "is_error": true, "result": "API Error: 500 Internal server error", "api_error_status": 500, "session_id": "00000000-0000-0000-0000-000000000002" }
+}

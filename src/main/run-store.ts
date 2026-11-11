@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { getChatDatabase, saveChatMessage } from './chat-store'
 import { asRecord, asString, extractText } from '../shared/agent-event-text'
 import { unknownUsage } from './usage'
-import type { ApprovalDecision, ApprovalOrigin, EngineIdentity, RecordedApprovalKind, RunLifecycle, StoredRun, UsageRecord, WorkspaceSnapshot } from '../shared/types'
+import type { ApprovalDecision, ApprovalOrigin, EngineIdentity, RecordedApprovalKind, RunError, RunLifecycle, StoredRun, UsageRecord, WorkspaceSnapshot } from '../shared/types'
 
 export interface RunHandle {
   runId: string
@@ -95,7 +95,7 @@ export function appendRunEvent(handle: RunHandle, kind: string, payload: Record<
 }
 
 /** Cierra la ejecucion con su ciclo final y registra `run_finished`. Devuelve la hora de cierre. */
-export function endRun(handle: RunHandle, lifecycle: RunLifecycle, failure?: string): string {
+export function endRun(handle: RunHandle, lifecycle: RunLifecycle, failure?: string, runError?: RunError): string {
   const endedAt = new Date().toISOString()
   if (activeRuns.get(handle.chatId) === handle) activeRuns.delete(handle.chatId)
   if (!handle.persisted) return endedAt
@@ -103,18 +103,19 @@ export function endRun(handle: RunHandle, lifecycle: RunLifecycle, failure?: str
     // E2.3: siempre se escribe el consumo; si el runtime no informo nada, queda explicito como desconocido (nunca 0, y
     // distinto de una ejecucion anterior a E2.3, que no tiene usage_json).
     getChatDatabase()
-      .prepare('UPDATE task_runs SET lifecycle = ?, ended_at = ?, usage_json = ? WHERE id = ?')
-      .run(lifecycle, endedAt, JSON.stringify(handle.usage ?? unknownUsage()), handle.runId)
+      .prepare('UPDATE task_runs SET lifecycle = ?, ended_at = ?, usage_json = ?, error_json = ? WHERE id = ?')
+      .run(lifecycle, endedAt, JSON.stringify(handle.usage ?? unknownUsage()), runError ? JSON.stringify(runError) : null, handle.runId)
   } catch (error) {
     logFailure('cerrar la ejecucion', error)
   }
-  appendRunEvent(handle, 'run_finished', failure ? { lifecycle, failure } : { lifecycle })
+  appendRunEvent(handle, 'run_finished', { lifecycle, ...(failure ? { failure } : {}), ...(runError ? { errorKind: runError.kind } : {}) })
   return endedAt
 }
 
 type RunRow = {
   id: string; chat_id: string; engine_json: string; lifecycle: string; started_at: string; ended_at: string | null
   task_id: string | null; usage_json: string | null; workspace_before_json: string | null; workspace_after_json: string | null
+  error_json: string | null
 }
 
 function toStoredRun(row: RunRow): StoredRun {
@@ -128,14 +129,15 @@ function toStoredRun(row: RunRow): StoredRun {
     ...(row.task_id ? { taskId: row.task_id } : {}),
     ...(row.usage_json ? { usage: JSON.parse(row.usage_json) as UsageRecord } : {}),
     ...(row.workspace_before_json ? { workspaceBefore: JSON.parse(row.workspace_before_json) as WorkspaceSnapshot } : {}),
-    ...(row.workspace_after_json ? { workspaceAfter: JSON.parse(row.workspace_after_json) as WorkspaceSnapshot } : {})
+    ...(row.workspace_after_json ? { workspaceAfter: JSON.parse(row.workspace_after_json) as WorkspaceSnapshot } : {}),
+    ...(row.error_json ? { error: JSON.parse(row.error_json) as RunError } : {})
   }
 }
 
 /** Ejecuciones de un chat, de la mas vieja a la mas nueva. */
 export function listRunsForChat(chatId: string): StoredRun[] {
   const rows = getChatDatabase()
-    .prepare('SELECT id, chat_id, engine_json, lifecycle, started_at, ended_at, task_id, usage_json, workspace_before_json, workspace_after_json FROM task_runs WHERE chat_id = ? ORDER BY started_at, rowid')
+    .prepare('SELECT id, chat_id, engine_json, lifecycle, started_at, ended_at, task_id, usage_json, workspace_before_json, workspace_after_json, error_json FROM task_runs WHERE chat_id = ? ORDER BY started_at, rowid')
     .all(chatId) as RunRow[]
   return rows.map(toStoredRun)
 }

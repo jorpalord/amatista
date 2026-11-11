@@ -12,6 +12,7 @@ import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { getChatDatabase } from './chat-store'
 import { killProcessTree } from './process-tree'
+import { redactSecrets } from './redact-secrets'
 import { LspManager } from './lsp-manager'
 import { recordCheckOnRun } from './run-store'
 import { checkCanRunInSandbox, collectTaskFacts, getTask, refreshTaskEvidence } from './task-store'
@@ -28,20 +29,8 @@ interface CheckOutcome {
   outputExcerpt: string
 }
 
-/** Secretos con forma reconocible que nunca se guardan en un extracto (API keys y tokens comunes). */
-const SECRET_PATTERNS: RegExp[] = [
-  /\bsk-[A-Za-z0-9_-]{16,}/g,
-  /\btvly-[A-Za-z0-9_-]{16,}/g,
-  /\bAIza[0-9A-Za-z_-]{30,}/g,
-  /\bgh[pousr]_[A-Za-z0-9]{30,}/g,
-  /\bxox[abprs]-[A-Za-z0-9-]{10,}/g,
-  /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi
-]
-
-export function redactSecrets(text: string): string {
-  return SECRET_PATTERNS.reduce((current, pattern) => current.replace(pattern, (match, bearer?: string) =>
-    (typeof bearer === 'string' && /^Bearer/i.test(bearer) ? `${bearer}[secreto omitido]` : '[secreto omitido]')), text)
-}
+// E4.2: los patrones de secretos viven en redact-secrets.ts (tambien los usan los errores clasificados).
+export { redactSecrets }
 
 /** El final de la salida, recortado y sin secretos reconocibles. */
 export function excerptOf(output: string, note?: string): string {

@@ -6916,3 +6916,119 @@ Séptimo y último incremento del bloque 2 (`docs/_arch/evolucion/PLAN.md`). Con
 - diagnósticos desde la interfaz.
 
 Archivos: `src/main/ipc-tasks.ts` (nuevo), `src/main/task-store.ts`, `src/main/task-schema.ts`, `src/main/run-store.ts`, `src/main/index.ts`, `src/shared/types.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/renderer/src/TaskPanel.tsx` (nuevo), `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`, `tests/regression/task-ui.test.ts` (nuevo).
+
+## E3.0 — Correcciones previas al paralelismo (H3, H5, H6, H8)
+
+Primer incremento del bloque 3 (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md` §2.2 y §5. Prueba: una por hallazgo, en rojo antes y en verde después. H1 se corrigió en E1.1 y H4 en E3.0a.
+
+**H3 — "solo el chat principal orquesta", comprobado al ejecutar:**
+- Antes, `list_windows`, `send_to_window` y `parallel_ask` se escondían del catálogo fuera del chat principal (`toolCatalog`, y lo mismo en el texto de herramientas de DeepSeek PWA). El ejecutor no lo volvía a comprobar: un modelo puede llamar una herramienta que no se le ofreció, y en DeepSeek PWA basta con escribir la línea `TOOL_CALL`.
+  - Reproducido: desde un chat "— Panel 2", `TOOL_CALL: list_windows()` devolvía la lista de los otros chats.
+- Ahora `toolRegistry.execute` comprueba, antes de pedir aprobación, `ORCHESTRATOR_TOOL_NAMES` contra `ExecuteContext.canOrchestrate()`.
+  - Los dos armadores de contexto la evalúan **fresca al ejecutar**: `buildSessionToolContext` (DeepSeek PWA y CLI) y el de API, con `isPrincipalChat(session.activeChatId)`.
+  - Sin la función, esas herramientas se rechazan (**falla cerrado**).
+- El camino de los CLI (pipe MCP) ya lo comprobaba en main (`isPanelAllowedToOrchestrate`): ahora tiene pruebas (H8).
+
+**H5 — Codex: corte real, no un falso "terminó":**
+- **Antes:** a los 120 s **totales**, el turno se daba por terminado con éxito (`output.finish`) mientras el app-server seguía trabajando; el chat parecía libre.
+- **Ahora el reloj es de inactividad:** 120 s **sin noticias**.
+  - Se reinicia con cada notificación o pedido del app-server.
+  - Mientras haya un pedido de aprobación esperando al humano, no cuenta.
+  - Al vencer, se corta el proceso de verdad: `client.stop()`, con su árbol, el mismo corte que Detener. El hilo queda en `null` (el próximo turno pide reconectar) y el turno **falla** con el motivo, que queda en el registro.
+- Si el proceso de Codex termina a mitad de turno (`exit`), el turno falla en el acto, en vez de esperar al reloj y "terminar bien".
+- Un `turn/start` rechazado suelta el reloj y los listeners.
+- `AMATISTA_CODEX_IDLE_MS` achica la ventana, solo para pruebas.
+- **Trade-off aceptado:** un comando de Codex que pase 120 s sin emitir nada se corta. Antes, a esa altura, el turno ya se daba por terminado y Codex seguía sin control. El watchdog de la interfaz ya cortaba a los 90 s de silencio a los turnos visibles.
+
+**H6 — cascada de cancelación en `send_to_window`:**
+- Antes, cancelar el turno de origen dejaba el turno del destino trabajando, huérfano (`parallel_ask` sí cascadeaba).
+- Ahora `sendToWindowByTitle` toma la señal del turno de origen (`turnAbortSignal`, la de ese turno):
+  - **origen ya cancelado:** no despacha nada; tampoco si se canceló mientras se abría el panel del destino;
+  - **origen cancelado durante el turno del destino:** lo cancela;
+  - **en sus primeros instantes**, cuando el runtime destino todavía no instaló su forma de cortar y `cancelSessionTurn` devuelve `false`, reintenta cada 25 ms hasta lograrlo o hasta que el despacho termine;
+  - el resultado dice "Cancelado: …" con el destino.
+- **DeepSeek PWA** ahora corta **antes de cada envío** si el turno ya está cancelado.
+  - Hasta ahora, `pwa.send()` reiniciaba su marca de "detener", así que un Detener que llegaba antes del envío se perdía: en el primer instante, o mientras corría una herramienta entre dos rondas.
+  - Esto también arregla ese Detener.
+
+**H8 — pruebas que faltaban:**
+- `parallel_ask` por el pipe de los CLI: main rechaza un origen que no es el principal; las sub-tareas corren y vuelven etiquetadas; cancelar el turno CLI de origen cancela la sub-tarea en curso y deja la de la cola sin ejecutar.
+- La cascada de `send_to_window` (H6) y el corte de Codex (H5) quedan cubiertos por sus pruebas. La de `send_to_window` en sí ya existía (E1.1).
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo | ✅ Contra una copia con los 3 archivos de antes: **H3** 3/3 en rojo (el ejecutor pedía aprobación y mandaba sin comprobación; el chat secundario listaba ventanas; el modelo recibía la lista); **H6** 3/3 en rojo (el destino solo se liberó por el seguro de la prueba a los 2 s; un origen cancelado despachaba igual); **H5** en rojo las 2 del arreglo (Codex mudo y proceso muerto: más de 10 s esperando, el reloj de 120 s). Pasan también con el código anterior, a propósito: las de H8 (comportamiento que ya existía y no tenía prueba) y 2 de H5 (Codex activo más que la ventana y la espera de una aprobación: protegen que el reloj nuevo no corte trabajo real) |
+| 2 | Pruebas en verde | ✅ 4 archivos nuevos, 13 pruebas: `orchestrator-principal-guard` (3), `codex-turn-idle` (4), `send-to-window-cancel-cascade` (3), `parallel-ask-pipe` (3, con el pipe real) |
+| 3 | No-regresión | ✅ Suite **252/252 en 3 corridas seguidas**, sin carpetas temporales sueltas; `npm run typecheck` y `npm run build` limpios |
+
+**No verificado:** con un app-server de Codex real (la prueba usa uno falso que emite lo mismo); la ventana de 120 s sin noticias contra comandos largos y silenciosos de verdad.
+
+**Encontrado y abierto (PENDING):** cancelar en los primeros milisegundos de un turno no corta con API, CLI ni Codex (el Detener y la cascada de `parallel_ask`); `send_to_window` y DeepSeek PWA ya lo cubren.
+
+Archivos: `src/main/tool-registry.ts`, `src/main/ipc-agent.ts`, `src/main/cross-window-messaging.ts`, `tests/regression/orchestrator-principal-guard.test.ts`, `tests/regression/codex-turn-idle.test.ts`, `tests/regression/send-to-window-cancel-cascade.test.ts`, `tests/regression/parallel-ask-pipe.test.ts` (nuevos).
+
+## E4.2 — Errores y límites clasificados (`RunError`)
+
+Segundo incremento del bloque 4 (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E4_EFICIENCIA_MEDIBLE.md` §2.2 y §3.3. Prueba: un fixture por tipo (429, longitud, tope de rondas, tiempo, cancelación).
+
+**Antes:** cada runtime lanzaba un texto.
+- Ejemplos: `"<X> fallo 429: …"`, `"Se alcanzo el limite de 60 iteraciones…"`, `"Claude terminó con código 1…"`.
+- Nada distinguía un límite de frecuencia de uno de longitud o de un corte por tiempo: medir "límites alcanzados" (métrica del contrato E4 §3.2) obligaba a leer mensajes.
+- Claude CLI descartaba las líneas `rate_limit_event`.
+
+**Cambio:**
+- **`RunError { kind, provider, httpStatus?, excerpt }`** (`shared/types.ts`).
+  - `kind`: `rate_limit`, `context_length`, `max_turns`, `max_tool_loop`, `timeout`, `cancelled`, `auth`, `http`, `network` o `unknown`.
+  - `provider` es el tipo de la conexión, o el runtime.
+  - `excerpt` es el mensaje recortado a 500 caracteres, sin secretos reconocibles.
+- **`run-error.ts`** (nuevo):
+  - `RunFailure` es un error con su tipo, que el **origen** lanza donde el dato es estructurado. El texto que ve el usuario es exactamente el de antes.
+  - Clasificadores puros:
+    - **`kindFromHttpStatus`:** el estado manda (429 frecuencia, 401/403 autenticación, 408/504 tiempo). Dentro de un 400/413/422, una frase de longitud da `context_length`.
+    - **`classifyClaudeResult`:** `error_max_turns`, `api_error_status`, el texto del resultado y, como último indicio, un `rate_limit_event` rechazado en el turno.
+    - **`classifyCodexTurnError`:** `codexErrorInfo` de texto, o de objeto con `httpStatusCode`, con la forma del protocolo de codex 0.157.1, generada con `codex app-server generate-ts`.
+    - **`classifyDeepSeekVerdict`:** el veredicto del stream (frecuencia, longitud, red, inactividad, HTTP).
+    - **`classifyFailureText`:** el último recurso.
+  - **`runErrorFrom`:** el tipo del origen recorriendo `cause` (así un reenvoltorio no lo pierde), los códigos de red de Node (`ECONNREFUSED`, …), la cancelación, o el texto. **Lo que no se reconoce queda `unknown`: nunca se adivina.**
+- **Fuentes conectadas:**
+  - **Runtime API:** los 4 errores HTTP (`httpFailure`) y los 4 topes de `MAX_TOOL_LOOP` (`max_tool_loop`). `fetchWithTimeout` da `timeout`. La rama API de `ipc-agent.ts` reenvuelve con `{ cause }`.
+  - **Claude CLI:** los 3 rechazos pasan por `claudeFailure`. Se detecta el `rate_limit_event` rechazado. Además, un resultado con `is_error: true` y código 0 ya no se muestra como respuesta del asistente: es un error, igual que en el camino con streaming.
+  - **DeepSeek PWA:** el veredicto del stream.
+  - **Codex:**
+    - el corte por silencio de E3.0 da `timeout`, y el proceso muerto a mitad de turno da `unknown`;
+    - **un turno que el app-server informa como `failed` ya no queda `terminado`**: la ejecución queda `fallido` con su tipo. Al no lanzar, el aviso no se duplica: el error ya lo muestra la notificación `error` de Codex.
+  - **`runTurnForWindow`:**
+    - el respaldo de tiempo da `timeout`;
+    - un turno cancelado da `cancelled`;
+    - un turno que devuelve `failure` sin lanzar se clasifica por su `failure`.
+  - `agent:send` le manda a la interfaz solo el texto del `failure`, no el objeto de error. `parallel_ask` usa ese texto en vez de "falló sin más detalle".
+- **Registro:**
+  - `endRun` guarda el `RunError` en `task_runs.error_json`, la columna reservada en E2.1.
+  - `run_finished` lleva `errorKind`.
+  - `listRunsForChat` (`StoredRun.error`) y la tarjeta de la tarea (`TaskRunSummary.error`) lo exponen. Una ejecución que termina bien no tiene error.
+- `redactSecrets` pasa a un módulo hoja (`redact-secrets.ts`), para que lo usen los runtimes sin arrastrar el `CheckRunner`; `check-runner.ts` lo reexporta.
+
+**Fixtures** (`tests/regression/_fixtures/errors/`, cada archivo dice su origen):
+- `http-respuestas.json`: formatos **documentados** de OpenAI, Anthropic y Gemini (429, longitud, 401, 400 y 503). No son capturas: provocar un 429 real gastaría cuota.
+- `claude-cli-resultados.json`:
+  - `error_max_turns`, con el formato **confirmado contra el binario real**;
+  - `rate_limit_event`, con la forma de la línea que se descartaba; el caso `rejected` es ilustrativo.
+- `codex-0.157.1-turnos-fallidos.json`: con la **forma generada por el binario instalado**; los mensajes son ilustrativos.
+- Reusados, **reales**: `deepseek-pwa/rate-limit-real.sse` y `usage/claude-cli-2.1.275-error-auth.json` (una sesión OAuth vencida).
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo | ✅ La parte de punta a punta (solo APIs comunes a las dos versiones) contra una copia con los 7 archivos de antes: **9 de 10 en rojo**. 429, longitud y 401 sin tipo, aunque el mensaje al usuario ya era el mismo, que es lo que se quería conservar. Tope de rondas, red, tiempo, cancelación y DeepSeek también sin tipo. **Codex fallido quedaba `terminado`**. La que pasa a propósito: "una ejecución que termina bien no tiene error". Los clasificadores son un módulo nuevo (la prueba no compila contra el árbol anterior) |
+| 2 | Pruebas en verde | ✅ `tests/regression/run-errors.test.ts` (15). **Un fixture por tipo:** HTTP (8 casos), Claude CLI (tope, `rate_limit_event`, la autenticación **real**, 500), Codex (6 variantes del protocolo), DeepSeek (la frecuencia **real**, la longitud), `runErrorFrom` (reenvoltorio, `ECONNREFUSED`, cancelación, `unknown`, recorte sin secretos). **De punta a punta, con el `ApiAgentRuntime` real contra un proveedor HTTP local:** 429 → `rate_limit` (429), longitud → `context_length`, 401 → `auth`, tope de 2 rondas → `max_tool_loop`, puerto cerrado → `network`, proveedor mudo → `timeout` por el respaldo, Detener → `cancelled`, éxito → sin error. **DeepSeek PWA** con la captura real → `rate_limit`, visible en la tarjeta de la tarea. **Codex** con `usageLimitExceeded` → `fallido` / `rate_limit`. Además `codex-turn-idle.test.ts` comprueba `timeout` y `unknown` |
+| 3 | No-regresión | ✅ Suite **267/267 en 3 de 5 corridas**. En las otras 2 falló un archivo distinto cada vez: `run-lifecycle` murió sin ejecutar sus pruebas; `check-runner` dio diagnóstico `inconclusive` con el language server real bajo carga. Los dos pasan solos y ninguno pasa por E4.2 (PENDING, intermitencias). `npm run typecheck` y `npm run build` limpios |
+
+**No verificado:**
+- Claude CLI de punta a punta: no hay un binario falso, y lanzar el real usa la cuenta del usuario.
+- Los formatos HTTP y de Codex contra respuestas reales de esos límites.
+- `fetchWithTimeout` de punta a punta (120 s fijos, sin variable para pruebas).
+
+Archivos: `src/main/run-error.ts`, `src/main/redact-secrets.ts` (nuevos), `src/main/api-agent-runtime.ts`, `src/main/cli-agent-runtime.ts`, `src/main/ipc-agent.ts`, `src/main/run-store.ts`, `src/main/task-store.ts`, `src/main/check-runner.ts`, `src/main/parallel-orchestrator.ts`, `src/shared/types.ts`, `tests/regression/run-errors.test.ts` (nuevo), `tests/regression/_fixtures/errors/` (nuevo), `tests/regression/codex-turn-idle.test.ts`.

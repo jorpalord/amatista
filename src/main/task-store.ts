@@ -13,6 +13,7 @@ import type {
   CriterionGap,
   EngineIdentity,
   GapReason,
+  RunError,
   StoredTaskCheck,
   TaskDetail,
   TaskEvidence,
@@ -406,7 +407,7 @@ export function deleteTask(taskId: string): void {
 const asText = (value: unknown): string => (typeof value === 'string' ? value : '')
 
 /** Una ejecucion resumida desde su registro (lo que la tarjeta de la tarea muestra). */
-function summarizeRun(row: { id: string; chat_id: string; lifecycle: string; started_at: string; ended_at: string | null; engine_json: string; usage_json: string | null }): TaskRunSummary {
+function summarizeRun(row: { id: string; chat_id: string; lifecycle: string; started_at: string; ended_at: string | null; engine_json: string; usage_json: string | null; error_json: string | null }): TaskRunSummary {
   const events = listRunEvents(row.id)
   const engine = JSON.parse(row.engine_json) as EngineIdentity
   const changed = new Set<string>()
@@ -450,6 +451,7 @@ function summarizeRun(row: { id: string; chat_id: string; lifecycle: string; sta
     changedPaths: [...changed].sort().slice(0, 200),
     ...(workspaceChange ? { workspaceChange } : {}),
     errors,
+    ...(row.error_json ? { error: JSON.parse(row.error_json) as RunError } : {}),
     approvals,
     notes
   }
@@ -461,8 +463,8 @@ export function getTaskDetail(taskId: string): TaskDetail | null {
   const facts = task ? collectTaskFacts(taskId) : null
   if (!task || !facts) return null
   const rows = getChatDatabase()
-    .prepare('SELECT id, chat_id, lifecycle, started_at, ended_at, engine_json, usage_json FROM task_runs WHERE task_id = ? ORDER BY started_at, rowid')
-    .all(taskId) as Array<{ id: string; chat_id: string; lifecycle: string; started_at: string; ended_at: string | null; engine_json: string; usage_json: string | null }>
+    .prepare('SELECT id, chat_id, lifecycle, started_at, ended_at, engine_json, usage_json, error_json FROM task_runs WHERE task_id = ? ORDER BY started_at, rowid')
+    .all(taskId) as Array<{ id: string; chat_id: string; lifecycle: string; started_at: string; ended_at: string | null; engine_json: string; usage_json: string | null; error_json: string | null }>
   const checks = listTaskChecks(taskId)
   const lastChange = facts.lastChangeAt
   const obsoleteCheckIds = lastChange === null ? [] : checks.filter(check => !((check.endedAt ?? check.startedAt) > lastChange)).map(check => check.id)
