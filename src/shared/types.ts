@@ -256,6 +256,8 @@ export interface EngineIdentity {
   sandbox: SandboxMode
   effort?: string
   planMode: { active: boolean; enforced: boolean }
+  /** E4.3: API key o suscripcion (solo una conexion por API key recibe precio de la tabla). */
+  authMode?: AuthMode
 }
 
 /** E1.5 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.3): lo que recibe un panel al empezar a mostrar
@@ -373,6 +375,8 @@ export interface UsageRecord {
   inputTokens?: number
   outputTokens?: number
   cachedTokens?: number
+  /** E4.3: tokens escritos al cache (Anthropic los cobra aparte). */
+  cacheWriteTokens?: number
   /** Parte de outputTokens que fue razonamiento, si el runtime lo separa. */
   reasoningTokens?: number
   totalTokens?: number

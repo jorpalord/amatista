@@ -520,7 +520,8 @@ function engineIdentityOf(session: SessionRuntimeState, payload: RunTurnPayload)
     runtime: session.activeRuntime ?? '',
     sandbox: session.sandbox,
     ...(payload.effort ? { effort: payload.effort } : {}),
-    planMode: { active: session.planModeActive, enforced: session.planModeEnforced }
+    planMode: { active: session.planModeActive, enforced: session.planModeEnforced },
+    ...(session.provider?.authMode ? { authMode: session.provider.authMode } : {}) // E4.3
   }
 }
 

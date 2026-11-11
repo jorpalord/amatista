@@ -80,7 +80,8 @@ test('turno exitoso: una ejecucion "terminado" con la identidad del motor de la 
   assert.ok(run.endedAt, 'tiene hora de cierre')
   assert.deepEqual(run.engine, {
     providerId: 'pwa', providerType: 'deepseek-pwa', modelId: 'pwa-m', modelString: 'deepseek-web',
-    runtime: 'deepseek-pwa', sandbox: 'workspace-write', effort: 'high', planMode: { active: false, enforced: false }
+    runtime: 'deepseek-pwa', sandbox: 'workspace-write', effort: 'high', planMode: { active: false, enforced: false },
+    authMode: 'subscription' // E4.3: el modo de la conexion (solo una por API key recibe precio de la tabla)
   })
   assert.deepEqual(listRunEvents(run.id).map(ev => [ev.seq, ev.kind]), [[1, 'run_started'], [2, 'run_finished']])
 

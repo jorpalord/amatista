@@ -8,6 +8,9 @@
 import { asRecord } from '../shared/agent-event-text'
 import type { UsageRecord } from '../shared/types'
 
+/** El desglose que leen los runtimes API (api-agent-runtime.ts, UsageBreakdown), sin importar ese modulo. */
+type ApiUsageBreakdown = { total: number; input?: number; output?: number; cached?: number; reasoning?: number; cacheWrite?: number }
+
 export function unknownUsage(): UsageRecord {
   return { tokenSource: 'unknown', costSource: 'unknown', sources: [] }
 }
@@ -147,8 +150,8 @@ export function usageFromDeepSeekRounds(roundTokens: Array<number | null | undef
 
 /** E4.1: el consumo de las llamadas al modelo barato (explore, compactacion): la suma de lo que informo cada
  *  respuesta. Si alguna respuesta no informo, la fuente lo dice ("N de M respuestas"); si ninguna, desconocido. */
-export function usageFromAuxiliaryCalls(purpose: string, kind: string, responses: Array<{ total: number; input?: number; output?: number; cached?: number } | undefined>): UsageRecord {
-  const reported = responses.filter((item): item is { total: number; input?: number; output?: number; cached?: number } => Boolean(item))
+export function usageFromAuxiliaryCalls(purpose: string, kind: string, responses: Array<ApiUsageBreakdown | undefined>): UsageRecord {
+  const reported = responses.filter((item): item is ApiUsageBreakdown => Boolean(item))
   if (reported.length === 0) return unknownUsage()
   const field = (pick: (item: (typeof reported)[number]) => number | undefined): number | undefined => {
     const values = reported.map(pick).map(count).filter((value): value is number => value !== undefined)
@@ -162,6 +165,8 @@ export function usageFromAuxiliaryCalls(purpose: string, kind: string, responses
     inputTokens: input,
     outputTokens: output,
     cachedTokens: field(item => item.cached),
+    cacheWriteTokens: field(item => item.cacheWrite),
+    reasoningTokens: field(item => item.reasoning),
     totalTokens: total ?? sum(input, output),
     tokenSource: 'reported',
     costSource: 'unknown',
@@ -170,7 +175,7 @@ export function usageFromAuxiliaryCalls(purpose: string, kind: string, responses
 }
 
 /** Runtimes API: el desglose que ya acumula ApiAgentRuntime en todas las vueltas del turno (ApiAgentResult.usage). */
-export function usageFromApiResult(runtime: string, usage?: { total: number; input?: number; output?: number; cached?: number }): UsageRecord {
+export function usageFromApiResult(runtime: string, usage?: ApiUsageBreakdown): UsageRecord {
   if (!usage) return unknownUsage()
   const input = count(usage.input)
   const output = count(usage.output)
@@ -180,6 +185,8 @@ export function usageFromApiResult(runtime: string, usage?: { total: number; inp
     inputTokens: input,
     outputTokens: output,
     cachedTokens: count(usage.cached),
+    cacheWriteTokens: count(usage.cacheWrite),
+    reasoningTokens: count(usage.reasoning),
     totalTokens: total ?? sum(input, output),
     tokenSource: 'reported',
     costSource: 'unknown',

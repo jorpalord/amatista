@@ -7071,3 +7071,57 @@ Cierra `E4.1` (`docs/_arch/evolucion/PLAN.md`): la captura por runtime se hizo e
 **Encontrado y abierto (PENDING):** `explore` con un modelo barato Chat Completions falla siempre: solo distingue Foundry y Gemini, y manda todo lo demás en formato Anthropic.
 
 Archivos: `src/main/api-agent-runtime.ts`, `src/main/usage.ts`, `src/main/explore-tool.ts`, `src/main/tool-registry.ts`, `src/main/compaction-engine.ts`, `src/main/ipc-agent.ts`, `src/main/run-store.ts`, `src/main/task-store.ts`, `src/shared/types.ts`, `tests/regression/auxiliary-usage.test.ts` (nuevo).
+
+## E4.3 — Costo por una tabla de precios versionada (solo conexiones por API key)
+
+Tercer incremento del bloque 4 (`docs/_arch/evolucion/PLAN.md`). Contrato: `evolucion/CONTRACT_E4_EFICIENCIA_MEDIBLE.md` §3.1 (`costSource: 'price-table'`). Prueba del contrato: cálculo con una tabla de prueba; una conexión por suscripción nunca recibe precio.
+
+**Cambio:**
+- **`price-table-data.ts`** (nuevo): la tabla **versionada en el repo**.
+  - Contiene `version`, `currency` y una lista de entradas.
+  - Cada entrada lleva:
+    - `id`;
+    - `providerTypes`;
+    - los ids **exactos** de los modelos;
+    - el precio por millón de tokens de entrada y de salida;
+    - el precio de lectura y de escritura de caché, si aplican;
+    - `checkedAt` y `source` (fuente oficial).
+  - **Empieza vacía a propósito**: los precios reales los decide y confirma el usuario. Hasta entonces, todo queda con costo desconocido, como antes.
+- **`price-table.ts`** (nuevo): **`priceUsage(consumo, conexión, tabla)`** es una función pura. Devuelve el consumo con `costUsd` y `costSource: 'price-table'`, o **el mismo consumo sin tocar** si cualquiera de estas condiciones falla:
+  - la conexión es por **API key**: una suscripción, o una conexión sin modo conocido, **nunca** recibe precio;
+  - el costo sigue desconocido: un costo informado por el proveedor (Claude CLI, `provider-estimate`) u observado no se pisa;
+  - el consumo fue informado;
+  - el runtime tiene una forma de contar confirmada:
+    - en `anthropic-api` la entrada **no** incluye el caché (lectura y escritura van aparte);
+    - en Foundry/Responses, Chat Completions, Gemini y Codex la entrada **sí** incluye las lecturas del caché;
+    - Claude CLI, Antigravity y DeepSeek PWA quedan afuera;
+  - el modelo está en la tabla, con id exacto (sin distinguir mayúsculas) y el mismo tipo de conexión. Nunca se usa el precio de un modelo "parecido";
+  - hay entrada y salida informadas;
+  - si hubo caché, la entrada de la tabla tiene ese precio;
+  - **los tokens cierran** contra el total: un total mayor que lo desglosado son tokens sin precio conocido.
+- La fuente del costo guarda **con qué versión y qué entrada** se calculó: `price-table:<versión>:<id> (<fecha>)`.
+- **Para no subestimar**, la extracción del runtime API (`extractUsageTokens`) ahora trae:
+  - las **escrituras al caché** de Anthropic (`cache_creation_input_tokens` → `cacheWriteTokens`; se cobran aparte);
+  - el **razonamiento de Gemini** (`thoughtsTokenCount`): no está en `candidatesTokenCount` pero sí en el total, y se cobra como salida. Ahora se suma a la salida y queda como `reasoningTokens`; antes quedaba fuera del desglose;
+  - el razonamiento de Responses y de Chat Completions, que ya está dentro de la salida.
+  - El acumulador del runtime API, `usageFromApiResult` y `usageFromAuxiliaryCalls` los llevan.
+- **Dónde se aplica:**
+  - al cerrar cada ejecución: `endRun`, con la identidad del motor, que ahora guarda `authMode`;
+  - al consumo del modelo barato (`explore` y compactación, E4.1), con su propia conexión.
+- `AMATISTA_PRICE_TABLE_FILE` (un JSON con la misma forma) reemplaza la tabla, **solo para pruebas**, igual que `AMATISTA_MAIN_BACKSTOP_MS`.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas en rojo | ✅ Las 2 de punta a punta, contra una copia con los 7 archivos de antes y sin los módulos nuevos: en rojo, porque no había costo. El cálculo y la extracción son código nuevo: la prueba no compila contra el árbol anterior |
+| 2 | Pruebas en verde | ✅ `tests/regression/price-table.test.ts` (8), con la **tabla de prueba** `_fixtures/prices/tabla-de-prueba.json` (precios inventados y redondos): **Anthropic** con entrada, lectura y escritura de caché y salida = 0,006495 USD; **Chat Completions** con caché dentro de la entrada = 0,0012; **suscripción** (y modo desconocido) **sin precio** aunque el modelo esté listado; **9 casos de "no se adivina"**: costo del proveedor, modelo no listado, mismo id con otro tipo de conexión, caché sin precio, total que no cierra, sin entrada, consumo desconocido, y los 3 runtimes no confirmados; la **forma de la tabla del repo** (versión, y para cada entrada futura: precios válidos, ids, fecha, fuente https, ids únicos); la **extracción nueva** (escrituras al caché; razonamiento de Gemini sumado a la salida, que ahora cierra y se calcula). **De punta a punta:** un turno real del runtime API por API key queda con su costo, y el mismo por suscripción sin costo; `explore` y la compactación con su costo, aparte del turno principal (suscripción, sin costo) |
+| 3 | No-regresión | ✅ `run-lifecycle.test.ts` se actualizó porque compara la identidad del motor completa, que ahora suma `authMode: 'subscription'`; es un campo agregado, la comparación no se aflojó. Suite **282/282 en 3 corridas seguidas**; `npm run typecheck` y `npm run build` limpios |
+
+**No incluido:** los precios reales; la tabla está vacía y la decisión es del usuario (PENDING).
+
+**No verificado:**
+- contra facturas reales de un proveedor;
+- Codex por API key: la forma de contar es la de OpenAI; no se probó con un turno real.
+
+Archivos: `src/main/price-table.ts`, `src/main/price-table-data.ts` (nuevos), `src/main/api-agent-runtime.ts`, `src/main/usage.ts`, `src/main/run-store.ts`, `src/main/ipc-agent.ts`, `src/main/tool-registry.ts`, `src/main/compaction-engine.ts`, `src/shared/types.ts`, `tests/regression/price-table.test.ts`, `tests/regression/_fixtures/prices/tabla-de-prueba.json` (nuevos), `tests/regression/run-lifecycle.test.ts`.

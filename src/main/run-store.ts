@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto'
 import { getChatDatabase, saveChatMessage } from './chat-store'
 import { asRecord, asString, extractText } from '../shared/agent-event-text'
 import { unknownUsage } from './usage'
+import { priceUsage } from './price-table'
 import type { ApprovalDecision, ApprovalOrigin, AuxiliaryUsage, EngineIdentity, RecordedApprovalKind, RunError, RunLifecycle, StoredRun, UsageRecord, WorkspaceSnapshot } from '../shared/types'
 
 export interface RunHandle {
@@ -22,6 +23,8 @@ export interface RunHandle {
   taskId: string | null
   /** E2.3: consumo de la ejecucion, a medida que el runtime lo informa (lo ultimo manda). */
   usage?: UsageRecord
+  /** E4.3: identidad del motor (para el precio de la tabla al cerrar). */
+  engine?: EngineIdentity
 }
 
 /** E2.5: guarda la foto del workspace de la ejecucion (al empezar o al terminar). Nunca rompe el turno. */
@@ -66,7 +69,7 @@ export function activeRunFor(chatId: string | undefined): RunHandle | null {
  *  identidad del motor se toma de la SESION al empezar (E1.3), asi que cambiar despues el modelo del panel no la
  *  altera. */
 export function beginRun(chatId: string, engine: EngineIdentity, taskId: string | null = null): RunHandle {
-  const handle: RunHandle = { runId: `run_${randomUUID()}`, chatId, startedAt: new Date().toISOString(), persisted: false, nextSeq: 1, taskId }
+  const handle: RunHandle = { runId: `run_${randomUUID()}`, chatId, startedAt: new Date().toISOString(), persisted: false, nextSeq: 1, taskId, engine }
   activeRuns.set(chatId, handle)
   try {
     getChatDatabase()
@@ -94,6 +97,14 @@ export function appendRunEvent(handle: RunHandle, kind: string, payload: Record<
   }
 }
 
+/** E4.3: el consumo de la ejecucion con su costo por la tabla de precios, si corresponde (price-table.ts). */
+function pricedRunUsage(handle: RunHandle): UsageRecord {
+  const usage = handle.usage ?? unknownUsage()
+  const engine = handle.engine
+  if (!engine) return usage
+  return priceUsage(usage, { authMode: engine.authMode, providerType: engine.providerType, runtime: engine.runtime, model: engine.modelString })
+}
+
 /** Cierra la ejecucion con su ciclo final y registra `run_finished`. Devuelve la hora de cierre. */
 export function endRun(handle: RunHandle, lifecycle: RunLifecycle, failure?: string, runError?: RunError): string {
   const endedAt = new Date().toISOString()
@@ -104,7 +115,7 @@ export function endRun(handle: RunHandle, lifecycle: RunLifecycle, failure?: str
     // distinto de una ejecucion anterior a E2.3, que no tiene usage_json).
     getChatDatabase()
       .prepare('UPDATE task_runs SET lifecycle = ?, ended_at = ?, usage_json = ?, error_json = ? WHERE id = ?')
-      .run(lifecycle, endedAt, JSON.stringify(handle.usage ?? unknownUsage()), runError ? JSON.stringify(runError) : null, handle.runId)
+      .run(lifecycle, endedAt, JSON.stringify(pricedRunUsage(handle)), runError ? JSON.stringify(runError) : null, handle.runId)
   } catch (error) {
     logFailure('cerrar la ejecucion', error)
   }

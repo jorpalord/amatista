@@ -1,0 +1,10 @@
+{
+  "_origen": "Tabla de PRUEBA (E4.3): precios inventados y redondos para verificar el calculo. No son precios reales de ningun proveedor; la tabla real esta en src/main/price-table-data.ts.",
+  "version": "prueba-1",
+  "currency": "USD",
+  "entries": [
+    { "id": "prueba-anthropic", "providerTypes": ["anthropic"], "models": ["modelo-a"], "inputPerMTok": 3, "outputPerMTok": 15, "cachedInputPerMTok": 0.3, "cacheWritePerMTok": 3.75, "checkedAt": "2026-11-11", "source": "tabla de prueba" },
+    { "id": "prueba-chat", "providerTypes": ["openai-compatible"], "models": ["modelo-b"], "inputPerMTok": 1, "outputPerMTok": 4, "cachedInputPerMTok": 0.5, "checkedAt": "2026-11-11", "source": "tabla de prueba" },
+    { "id": "prueba-gemini", "providerTypes": ["google"], "models": ["gemini-prueba"], "inputPerMTok": 0.5, "outputPerMTok": 3, "checkedAt": "2026-11-11", "source": "tabla de prueba" }
+  ]
+}

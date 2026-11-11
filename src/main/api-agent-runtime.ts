@@ -330,6 +330,10 @@ export interface UsageBreakdown {
   input?: number
   output?: number
   cached?: number
+  /** E4.3: parte de `output` que fue razonamiento (Gemini lo informa aparte y se suma a output). */
+  reasoning?: number
+  /** E4.3: tokens ESCRITOS al cache (Anthropic `cache_creation_input_tokens`; se cobran aparte). */
+  cacheWrite?: number
 }
 
 /** E4.1: exportada para el consumo del modelo barato (explore-tool.ts, compaction-engine.ts). */
@@ -341,11 +345,16 @@ export function extractUsageTokens(kind: ApiAgentKind, record: Record<string, un
     // con ningun otro.
     const usage = asRecord(record.usageMetadata)
     const input = asNumber(usage.promptTokenCount) || undefined
-    const output = asNumber(usage.candidatesTokenCount) || undefined
+    // E4.3: el razonamiento de los modelos con "thinking" viene aparte (thoughtsTokenCount) y NO esta en
+    // candidatesTokenCount, pero si en totalTokenCount y se cobra como salida: se suma a output (y queda como
+    // reasoning). Antes quedaba fuera del desglose.
+    const candidates = asNumber(usage.candidatesTokenCount) || undefined
+    const thoughts = asNumber(usage.thoughtsTokenCount) || undefined
+    const output = candidates !== undefined || thoughts !== undefined ? (candidates ?? 0) + (thoughts ?? 0) : undefined
     const cached = asNumber(usage.cachedContentTokenCount) || undefined
     const total = asNumber(usage.totalTokenCount) || (input ?? 0) + (output ?? 0) || undefined
     if (total === undefined) return undefined
-    return { total, input, output, cached }
+    return { total, input, output, cached, ...(thoughts !== undefined ? { reasoning: thoughts } : {}) }
   }
 
   const usage = asRecord(record.usage)
@@ -363,9 +372,10 @@ export function extractUsageTokens(kind: ApiAgentKind, record: Record<string, un
     const output = asNumber(usage.completion_tokens) || undefined
     const promptDetails = asRecord(usage.prompt_tokens_details)
     const cached = asNumber(promptDetails.cached_tokens) || undefined
+    const reasoning = asNumber(asRecord(usage.completion_tokens_details).reasoning_tokens) || undefined // E4.3: ya dentro de output
     const total = asNumber(usage.total_tokens) || (input ?? 0) + (output ?? 0) || undefined
     if (total === undefined) return undefined
-    return { total, input, output, cached }
+    return { total, input, output, cached, ...(reasoning !== undefined ? { reasoning } : {}) }
   }
 
   // Foundry (Responses API) y Anthropic (Messages API): ambas usan
@@ -385,9 +395,12 @@ export function extractUsageTokens(kind: ApiAgentKind, record: Record<string, un
   const cached = kind === 'foundry'
     ? asNumber(inputDetails.cached_tokens) || undefined
     : asNumber(usage.cache_read_input_tokens) || undefined
+  // E4.3: Responses informa el razonamiento dentro de output; Anthropic, las ESCRITURAS al cache aparte (se cobran).
+  const reasoning = kind === 'foundry' ? asNumber(asRecord(usage.output_tokens_details).reasoning_tokens) || undefined : undefined
+  const cacheWrite = kind === 'anthropic-api' ? asNumber(usage.cache_creation_input_tokens) || undefined : undefined
   const total = asNumber(usage.total_tokens) || (input ?? 0) + (output ?? 0) || undefined
   if (total === undefined) return undefined
-  return { total, input, output, cached }
+  return { total, input, output, cached, ...(reasoning !== undefined ? { reasoning } : {}), ...(cacheWrite !== undefined ? { cacheWrite } : {}) }
 }
 
 function safeJsonParse(value: string): unknown {
@@ -1095,6 +1108,8 @@ export class ApiAgentRuntime extends EventEmitter {
   private turnInputTokens: number | undefined
   private turnOutputTokens: number | undefined
   private turnCachedTokens: number | undefined
+  private turnReasoningTokens: number | undefined // E4.3
+  private turnCacheWriteTokens: number | undefined // E4.3
   private toolCallLog: Array<{ turn: number; name: string; argsPreview: string; resultPreview: string }> = []
   /** guard/ Pieza 2 (docs/_arch/verify_guard_design.md, Tarea 3): a
    *  diferencia de toolCallLog (arriba, texto RECORTADO a 300 chars para
@@ -1154,6 +1169,8 @@ export class ApiAgentRuntime extends EventEmitter {
     this.turnInputTokens = undefined
     this.turnOutputTokens = undefined
     this.turnCachedTokens = undefined
+    this.turnReasoningTokens = undefined
+    this.turnCacheWriteTokens = undefined
     this.toolCallLog = []
     this.toolCallSignatures = []
     this.generatedAttachments = []
@@ -1193,6 +1210,8 @@ export class ApiAgentRuntime extends EventEmitter {
     if (usage.input !== undefined) this.turnInputTokens = (this.turnInputTokens ?? 0) + usage.input
     if (usage.output !== undefined) this.turnOutputTokens = (this.turnOutputTokens ?? 0) + usage.output
     if (usage.cached !== undefined) this.turnCachedTokens = (this.turnCachedTokens ?? 0) + usage.cached
+    if (usage.reasoning !== undefined) this.turnReasoningTokens = (this.turnReasoningTokens ?? 0) + usage.reasoning
+    if (usage.cacheWrite !== undefined) this.turnCacheWriteTokens = (this.turnCacheWriteTokens ?? 0) + usage.cacheWrite
     this.emit('usage', { tokens: this.turnTokens })
   }
 
@@ -1207,7 +1226,9 @@ export class ApiAgentRuntime extends EventEmitter {
       total: this.turnTokens,
       input: this.turnInputTokens,
       output: this.turnOutputTokens,
-      cached: this.turnCachedTokens
+      cached: this.turnCachedTokens,
+      ...(this.turnReasoningTokens !== undefined ? { reasoning: this.turnReasoningTokens } : {}),
+      ...(this.turnCacheWriteTokens !== undefined ? { cacheWrite: this.turnCacheWriteTokens } : {})
     }
   }
 

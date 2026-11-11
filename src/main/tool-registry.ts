@@ -52,6 +52,7 @@ import type { TerminalCommandResult } from './terminal-manager'
 import { getSkillBody } from './skill-manager'
 import { beginAction, finishAction, recordAuxiliaryUsage, recordHumanNote } from './run-store'
 import { usageFromAuxiliaryCalls } from './usage'
+import { priceUsage } from './price-table'
 import type { UsageBreakdown } from './api-agent-runtime'
 // Orquestador paralelo (docs/_arch/verify_parallel_orchestrator_design.md):
 // SOLO tipos -- `import type` se erasa por completo en la compilacion, cero
@@ -3469,7 +3470,10 @@ export class ToolRegistry {
             responses: exploreUsage.length,
             durationMs: Date.now() - exploreStarted,
             ...(exploreFailed ? { failed: true } : {}),
-            usage: usageFromAuxiliaryCalls('explore', exploreKind, exploreUsage)
+            // E4.3: con su costo por la tabla de precios, si la conexion es por API key y el modelo esta listado.
+            usage: priceUsage(usageFromAuxiliaryCalls('explore', exploreKind, exploreUsage), {
+              authMode: target.provider.authMode, providerType: target.provider.type, runtime: target.model.runtime, model: target.model.model
+            })
           })
           let summary: string
           try {

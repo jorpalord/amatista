@@ -22,6 +22,7 @@ import {
 import type { ApiAgentKind, UsageBreakdown } from './api-agent-runtime'
 import { recordOnStoredRun } from './run-store'
 import { usageFromAuxiliaryCalls } from './usage'
+import { priceUsage } from './price-table'
 import {
   asStringArray,
   EMPTY_STRUCTURED_MEMORY,
@@ -440,7 +441,9 @@ export async function maybeCompactChatInBackground(params: {
           responses: compactionUsage.length,
           durationMs: Date.now() - compactionStarted,
           ...(compactionFailed ? { failed: true } : {}),
-          usage: usageFromAuxiliaryCalls('compaction', compactionKind, compactionUsage)
+          usage: priceUsage(usageFromAuxiliaryCalls('compaction', compactionKind, compactionUsage), { // E4.3
+            authMode: provider.authMode, providerType: provider.type, runtime: model.runtime, model: model.model
+          })
         })
       }
     }
