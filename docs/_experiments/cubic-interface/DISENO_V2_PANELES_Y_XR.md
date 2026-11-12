@@ -123,7 +123,7 @@ Nota técnica: el reconocimiento de voz del navegador (`webkitSpeechRecognition`
 | K3 | (**hecho**, 2026-11-11: [K3.md](K3.md)) Arriba: tareas y evidencia (E2.7, `todo_write`); abajo: memoria y sistema (canal de lectura nuevo para el resumen de compactación) | Datos reales del chat de frente; cambian al girar |
 | K4 | (**hecho**, 2026-11-11: [K4.md](K4.md)) Accesibilidad (`inert`, foco, Escape, movimiento reducido) y medición de fluidez con 4 paneles | Lista V8 y medición en el equipo del usuario |
 | K5 | Desarrollo (editor, diff, terminal) | A definir |
-| M1 | Manipulación manual en escritorio: arrastre con inercia, alineación a la cara más cercana, click/doble click, sin envíos ni aprobaciones por gesto (§4b) | En la app real: ningún gesto envía ni aprueba; el cubo siempre termina alineado |
+| M1 | (**hecho**, 2026-11-11: [M1.md](M1.md)) Manipulación manual en escritorio: arrastre con inercia, alineación a la cara más cercana, click/doble click, sin envíos ni aprobaciones por gesto (§4b) | En la app real: ningún gesto envía ni aprueba; el cubo siempre termina alineado |
 | VZ1 | Voz en escritorio, pulsar para hablar: dictado al chat de frente con transcripción visible y editable; lectura de la respuesta sin código | Micrófono apagado por defecto; el audio no se guarda; el mensaje enviado es el texto confirmado |
 | VZ2 | Modo conversación: turnos hablados, interrupción de la lectura, "detener" cancela el turno, resumen hablado de respuestas largas | Interrumpir corta la lectura; "detener" cancela con el mismo mecanismo que el botón |
 | VZ3 | Comandos de voz para el cubo (§4c, mismas intenciones) | Ningún comando de voz aprueba nada |

@@ -137,6 +137,74 @@ export function escapeOrientation(orientation: CubeOrientation, overview: boolea
   return orientationForFace(frontFace({ yaw: orientation.yaw, pitch: 0 }), orientation)
 }
 
+/** M1 (§4b): que hace Escape, en orden. Si la cara de frente esta ampliada, la reduce; si no, como escapeOrientation. */
+export type EscapeAction = { kind: 'collapse' } | { kind: 'turn'; orientation: CubeOrientation } | null
+
+export function escapeAction(orientation: CubeOrientation, overview: boolean, expanded: boolean): EscapeAction {
+  if (expanded && !overview) return { kind: 'collapse' }
+  const next = escapeOrientation(orientation, overview)
+  return next ? { kind: 'turn', orientation: next } : null
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// M1 (§4b): inercia. Al soltar rapido, el giro sigue y frena solo; despues se alinea a la cara mas cercana (D6). Puro:
+// la misma regla sirve para el mouse hoy y para las manos en XR.
+
+/** Una muestra del puntero durante un arrastre: tiempo (ms) y posicion (px). */
+export interface PointerSample {
+  t: number
+  x: number
+  y: number
+}
+
+/** Velocidad de giro, en grados por ms. */
+export interface AngularVelocity {
+  yaw: number
+  pitch: number
+}
+
+/** La velocidad al soltar sale de los ultimos 80 ms del arrastre: si el puntero se detuvo antes de soltar, es 0. */
+export const RELEASE_WINDOW_MS = 80
+/** Freno por cuadro de 16,7 ms. Un lanzamiento recorre v / (1 - 0,92) cuadros: unos 210 ms de la velocidad inicial. */
+export const INERTIA_FRICTION = 0.92
+/** Por debajo de esta velocidad (grados/ms) la inercia se detiene. */
+export const INERTIA_MIN_SPEED = 0.03
+/** Tope de la velocidad de un lanzamiento (grados/ms): uno muy brusco no da vueltas de mas. */
+export const INERTIA_MAX_SPEED = 1.5
+const FRAME_MS = 1000 / 60
+
+const clampSpeed = (value: number): number => Math.max(-INERTIA_MAX_SPEED, Math.min(INERTIA_MAX_SPEED, value))
+
+export function releaseVelocity(samples: readonly PointerSample[], releaseAt: number, degreesPerPx: number = DEGREES_PER_PX): AngularVelocity {
+  const recent = samples.filter(sample => releaseAt - sample.t <= RELEASE_WINDOW_MS)
+  if (recent.length < 2) return { yaw: 0, pitch: 0 }
+  const first = recent[0]
+  const last = recent[recent.length - 1]
+  const dt = last.t - first.t
+  if (dt <= 0) return { yaw: 0, pitch: 0 }
+  // Mismo signo que dragOrientation: horizontal suma al giro; vertical resta a la inclinacion.
+  return { yaw: clampSpeed(((last.x - first.x) / dt) * degreesPerPx), pitch: clampSpeed((-(last.y - first.y) / dt) * degreesPerPx) }
+}
+
+export function hasInertia(velocity: AngularVelocity): boolean {
+  return Math.hypot(velocity.yaw, velocity.pitch) >= INERTIA_MIN_SPEED
+}
+
+/** Un paso de la inercia (dtMs desde el anterior). La inclinacion se frena en el tope de +-90, como al arrastrar. */
+export function inertiaStep(orientation: CubeOrientation, velocity: AngularVelocity, dtMs: number, friction: number = INERTIA_FRICTION): { orientation: CubeOrientation; velocity: AngularVelocity; done: boolean } {
+  const pitch = Math.max(-90, Math.min(90, orientation.pitch + velocity.pitch * dtMs))
+  const decay = Math.pow(friction, dtMs / FRAME_MS)
+  const next: AngularVelocity = { yaw: velocity.yaw * decay, pitch: Math.abs(pitch) === 90 ? 0 : velocity.pitch * decay }
+  return { orientation: { yaw: orientation.yaw + velocity.yaw * dtMs, pitch }, velocity: next, done: !hasInertia(next) }
+}
+
+/** Donde termina un lanzamiento: la inercia hasta frenar y, despues, la cara mas cercana. */
+export function inertiaRest(orientation: CubeOrientation, velocity: AngularVelocity): CubeOrientation {
+  let state = { orientation, velocity, done: !hasInertia(velocity) }
+  for (let step = 0; step < 2000 && !state.done; step++) state = inertiaStep(state.orientation, state.velocity, FRAME_MS)
+  return snapOrientation(state.orientation)
+}
+
 /** Que hacer para que el panel de frente y el enfocado de la app sean el mismo (K2). */
 export type FrontFocusAction = { kind: 'bring'; panelId: string } | { kind: 'focus'; panelId: string } | null
 

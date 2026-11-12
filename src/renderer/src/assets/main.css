@@ -2184,6 +2184,10 @@ body,
 .cube-face-cover { border: 0; background: transparent; cursor: pointer; }
 .cube-face-cover:hover { box-shadow: inset 0 0 0 2px #cf6614; }
 .cube-overview { cursor: grab; }
+/* M1: de frente, el fondo del escenario tambien se agarra para girar; el contenido de las caras conserva su cursor. */
+.panels-grid.cube-stage { cursor: grab; }
+.cube-stage:not(.cube-overview) .panel-slot, .cube-stage:not(.cube-overview) .cube-face { cursor: auto; }
+.panels-grid.cube-stage.cube-dragging, .cube-dragging .panel-slot, .cube-dragging .cube-face { cursor: grabbing; user-select: none; }
 .cube-controls {
   position: absolute;
   left: 50%;

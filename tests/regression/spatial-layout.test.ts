@@ -6,10 +6,15 @@ import assert from 'node:assert/strict'
 import {
   cubeTransform,
   dragOrientation,
+  escapeAction,
   escapeOrientation,
   faceForShortcut,
   faceTransform,
   frontFace,
+  hasInertia,
+  INERTIA_MAX_SPEED,
+  inertiaRest,
+  inertiaStep,
   INITIAL_ORIENTATION,
   isCubeKeyAllowed,
   isDrag,
@@ -17,6 +22,7 @@ import {
   layoutFaces,
   orientationForFace,
   reconcileFrontAndFocus,
+  releaseVelocity,
   rotateRing,
   snapOrientation
 } from '../../src/shared/spatial-layout'
@@ -174,4 +180,47 @@ test('K4: Escape sale de la vista general y de arriba o abajo (al panel de debaj
   assert.equal(fromBottom.pitch, 0)
   // En el anillo, la tecla queda libre (null).
   for (const face of ['front', 'right', 'back', 'left'] as const) assert.equal(escapeOrientation(orientationForFace(face), false), null, face)
+})
+
+test('M1: la velocidad al soltar sale de los ultimos 80 ms; si el puntero se detuvo antes, no hay inercia', () => {
+  // 60 px a la derecha y 20 px abajo en 40 ms, y se suelta enseguida: 1,5 px/ms -> 0,525 grados/ms de giro.
+  const throwSamples = [{ t: 1000, x: 0, y: 0 }, { t: 1020, x: 30, y: 10 }, { t: 1040, x: 60, y: 20 }]
+  const velocity = releaseVelocity(throwSamples, 1045)
+  assert.ok(Math.abs(velocity.yaw - 0.525) < 1e-9, String(velocity.yaw))
+  assert.ok(Math.abs(velocity.pitch + 0.175) < 1e-9, String(velocity.pitch)) // hacia abajo inclina como al arrastrar
+  assert.equal(hasInertia(velocity), true)
+  // Mismo recorrido, pero se quedo quieto 200 ms antes de soltar: sin inercia.
+  assert.deepEqual(releaseVelocity(throwSamples, 1240), { yaw: 0, pitch: 0 })
+  assert.deepEqual(releaseVelocity([{ t: 0, x: 0, y: 0 }], 10), { yaw: 0, pitch: 0 })
+  // Un lanzamiento brusco tiene tope.
+  assert.equal(releaseVelocity([{ t: 0, x: 0, y: 0 }, { t: 10, x: 100, y: 0 }], 10).yaw, INERTIA_MAX_SPEED)
+})
+
+test('M1: la inercia frena sola, no pasa el tope de inclinacion y siempre termina alineada', () => {
+  const step = inertiaStep({ yaw: 0, pitch: 0 }, { yaw: 0.5, pitch: 0 }, 1000 / 60)
+  assert.ok(step.orientation.yaw > 0 && step.velocity.yaw < 0.5, 'avanza y frena')
+  const atLimit = inertiaStep({ yaw: 0, pitch: 85 }, { yaw: 0, pitch: 1 }, 1000 / 60)
+  assert.equal(atLimit.orientation.pitch, 90)
+  assert.equal(atLimit.velocity.pitch, 0, 'en el tope la inclinacion se detiene')
+  assert.equal(inertiaStep({ yaw: 0, pitch: 0 }, { yaw: 0.031, pitch: 0 }, 1000 / 60).done, true, 'por debajo del minimo, termina')
+  // Soltar despacio a 21 grados: vuelve a la misma cara. Lanzar desde ahi a 0,525 grados/ms: llega a la siguiente.
+  assert.deepEqual(inertiaRest({ yaw: 21, pitch: 0 }, { yaw: 0, pitch: 0 }), { yaw: 0, pitch: 0 })
+  assert.deepEqual(inertiaRest({ yaw: 21, pitch: 0 }, { yaw: 0.525, pitch: 0 }), { yaw: 90, pitch: 0 })
+  assert.deepEqual(inertiaRest({ yaw: -21, pitch: 0 }, { yaw: -0.525, pitch: 0 }), { yaw: -90, pitch: 0 })
+  // El lanzamiento mas fuerte posible no da mas de una vuelta; y cualquier lanzamiento termina en una cara.
+  for (const velocity of [{ yaw: INERTIA_MAX_SPEED, pitch: 0 }, { yaw: -INERTIA_MAX_SPEED, pitch: INERTIA_MAX_SPEED }, { yaw: 0.2, pitch: -0.7 }]) {
+    const rest = inertiaRest({ yaw: 13, pitch: -7 }, velocity)
+    assert.ok(Math.abs(rest.yaw) <= 360, JSON.stringify(rest))
+    assert.equal(Math.abs(rest.yaw) % 90, 0, JSON.stringify(rest))
+    assert.ok([-90, 0, 90].includes(rest.pitch), JSON.stringify(rest))
+  }
+})
+
+test('M1: Escape primero reduce la cara ampliada; despues, lo de siempre', () => {
+  const ring = orientationForFace('right')
+  assert.deepEqual(escapeAction(ring, false, true), { kind: 'collapse' })
+  assert.equal(escapeAction(ring, false, false), null)
+  assert.deepEqual(escapeAction(ring, true, true), { kind: 'turn', orientation: escapeOrientation(ring, true) }, 'en la vista general no hay enfoque')
+  const top = orientationForFace('top', ring)
+  assert.deepEqual(escapeAction(top, false, false), { kind: 'turn', orientation: escapeOrientation(top, false) })
 })

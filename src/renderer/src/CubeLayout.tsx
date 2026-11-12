@@ -6,15 +6,17 @@
 // La grilla y el cubo comparten la MISMA estructura (escenario > rotor > una ranura por panel > ChatPanel): en la
 // grilla, rotor y ranuras usan `display: contents`. Cambiar de vista no vuelve a montar ningun ChatPanel (cada uno
 // sigue enganchado a su sesion) -- criterio V11 del diseno.
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DOMAttributes, type ReactNode, type RefObject } from 'react'
 import {
   cubeTransform,
   dragOrientation,
-  escapeOrientation,
+  escapeAction,
   faceForShortcut,
   faceTransform,
   frontFace,
   INITIAL_ORIENTATION,
+  hasInertia,
+  inertiaStep,
   isCubeKeyAllowed,
   isDrag,
   isFaceInteractive,
@@ -22,10 +24,14 @@ import {
   layoutFaces,
   orientationForFace,
   reconcileFrontAndFocus,
+  releaseVelocity,
   rotateRing,
   SHORTCUT_FACES,
+  snapOrientation,
+  type AngularVelocity,
   type CubeFace,
-  type CubeOrientation
+  type CubeOrientation,
+  type PointerSample
 } from '../../shared/spatial-layout'
 
 export interface CubePanel {
@@ -42,7 +48,7 @@ export interface CubeView {
   stageAria: { role?: 'region'; 'aria-label'?: string }
   stageClassName: string
   stageStyle: CSSProperties | undefined
-  stageHandlers: Partial<Record<'onPointerDown' | 'onPointerMove' | 'onPointerUp' | 'onPointerCancel', (event: ReactPointerEvent<HTMLDivElement>) => void>>
+  stageHandlers: Pick<DOMAttributes<HTMLDivElement>, 'onPointerDown' | 'onPointerMove' | 'onPointerUp' | 'onPointerCancel' | 'onPointerDownCapture' | 'onMouseDownCapture' | 'onClickCapture' | 'onDoubleClickCapture'>
   rotorStyle: CSSProperties | undefined
   /** Props de la ranura de un panel (posicion en su cara, y `inert` si no esta de frente). */
   slotProps(index: number): { style?: CSSProperties; inert?: boolean; 'data-face'?: CubeFace; tabIndex?: number; role?: 'group'; 'aria-label'?: string }
@@ -60,6 +66,12 @@ export interface CubeView {
 const ANIMATION_MS = 450
 const FACE_MARGIN_X = 88
 const FACE_MARGIN_Y = 64
+/** M1: enfoque ("Ampliar"). La cara de frente ocupa todo el ancho; arriba y abajo quedan la barra y el aviso. */
+const FACE_MARGIN_X_EXPANDED = 16
+/** M1: despues de traer una cara con un click, ningun click llega a su contenido durante este tiempo: el segundo click
+ *  de un doble click no puede apretar Enviar, Aprobar ni cerrar en el panel que acaba de quedar de frente. */
+const GESTURE_GUARD_MS = 450
+const DOUBLE_CLICK_MS = 500
 /** K4 (C5): con cualquiera de estos abiertos, los atajos del cubo no actuan. */
 const MODAL_SELECTOR = '.approval-overlay, .task-overlay, .settings-panel, .image-viewer, .context-menu, [aria-modal="true"]'
 const SHORTCUTS_HINT_ID = 'cube-shortcuts-hint'
@@ -111,15 +123,23 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
   const [overview, setOverview] = useState(false)
   const [animating, setAnimating] = useState(false)
   const [dragging, setDragging] = useState(false)
+  const [expanded, setExpanded] = useState(false) // M1: enfoque (la cara de frente ampliada)
   // K4 (C6): el arrastre no pasa por React. Cada movimiento guarda la orientacion (`latest`) y, una vez por cuadro, se
   // aplica directo al DOM; React se entera una sola vez, al soltar. Antes cada movimiento volvia a dibujar la app entera
   // (con sus paneles): con la CPU frenada x4 el arrastre caia a 13 cuadros por segundo.
-  const drag = useRef<{ x: number; y: number; start: CubeOrientation; moved: boolean; pointerId: number; latest: CubeOrientation; frame: number | null } | null>(null)
+  // M1: `samples`, los ultimos movimientos para medir la velocidad al soltar; `grabbed`, el arrastre empezo frenando una
+  // inercia en curso (si se suelta sin moverse, el cubo se alinea donde quedo).
+  const drag = useRef<{ x: number; y: number; start: CubeOrientation; moved: boolean; pointerId: number; latest: CubeOrientation; frame: number | null; samples: PointerSample[]; grabbed: boolean } | null>(null)
+  // M1: la inercia en curso (tambien directo en el DOM, un paso por cuadro).
+  const inertia = useRef<{ orientation: CubeOrientation; velocity: AngularVelocity; last: number; frame: number } | null>(null)
+  const guardUntil = useRef(0)
+  const lastSelect = useRef(0)
   const rotorRef = useRef<HTMLDivElement | null>(null)
   const suppressClick = useRef(false)
   const reducedMotion = useReducedMotion()
 
-  const width = Math.max(360, stage.width - FACE_MARGIN_X * 2)
+  const marginX = expanded && !overview ? FACE_MARGIN_X_EXPANDED : FACE_MARGIN_X
+  const width = Math.max(360, stage.width - marginX * 2)
   const height = Math.max(320, stage.height - FACE_MARGIN_Y * 2)
   const faces = useMemo(() => layoutFaces(panels.map(panel => panel.panelId)), [panels])
   const front = frontFace(orientation)
@@ -127,15 +147,28 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
   // Cada cambio de orientacion o de vista anima (salvo movimiento reducido o arrastre): mientras dura, ninguna cara
   // esta plana (la vista nativa del navegador se oculta).
   const move = useCallback((next: CubeOrientation, nextOverview: boolean): void => {
+    // Una tecla o un boton durante la inercia la cortan (si no, la inercia seguiria pintando encima del giro pedido).
+    if (inertia.current) {
+      window.cancelAnimationFrame(inertia.current.frame)
+      inertia.current = null
+      setDragging(false)
+    }
     setOrientation(next)
     setOverview(nextOverview)
+    if (nextOverview) setExpanded(false) // la vista general es lo contrario del enfoque
     if (!reducedMotion) setAnimating(true)
   }, [reducedMotion])
   useEffect(() => {
     if (!animating) return
     const timer = window.setTimeout(() => setAnimating(false), ANIMATION_MS + 30)
     return () => window.clearTimeout(timer)
-  }, [animating, orientation, overview])
+  }, [animating, orientation, overview, expanded])
+  // M1: ampliar o reducir cambia el tamano y la profundidad del cubo: tambien es una animacion (mientras dura, ninguna
+  // cara esta plana y la vista nativa del navegador se saca de la pantalla).
+  const toggleExpanded = useCallback((next?: boolean): void => {
+    setExpanded(value => next ?? !value)
+    if (!reducedMotion) setAnimating(true)
+  }, [reducedMotion])
 
   // El panel de frente y el enfocado de la app son el mismo (la barra de estado sigue a quien se mira). K2: en las dos
   // direcciones, con la regla de reconcileFrontAndFocus() (spatial-layout.ts). `options` se lee por referencia: el
@@ -146,6 +179,8 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
   orientationRef.current = orientation
   const overviewRef = useRef(overview)
   overviewRef.current = overview
+  const expandedRef = useRef(expanded)
+  expandedRef.current = expanded
   const frontContent = faces[front]
   const frontPanelId = frontContent.kind === 'panel' ? frontContent.panelId : null
   const focusedPanelId = options.focusedPanelId
@@ -186,8 +221,10 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
       if (!isCubeKeyAllowed({ ctrlKey: event.ctrlKey, altKey: event.altKey, metaKey: event.metaKey, editing, modalOpen, defaultPrevented: event.defaultPrevented })) return
       const current = orientationRef.current
       if (event.key === 'Escape') {
-        const next = escapeOrientation(current, overviewRef.current)
-        if (next) { event.preventDefault(); move(next, false) }
+        const action = escapeAction(current, overviewRef.current, expandedRef.current)
+        if (action) event.preventDefault()
+        if (action?.kind === 'collapse') toggleExpanded(false)
+        else if (action?.kind === 'turn') move(action.orientation, false)
         return
       }
       const face = faceForShortcut(event.key)
@@ -195,7 +232,7 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [enabled, move])
+  }, [enabled, move, toggleExpanded])
 
   // K4: si el elemento con foco quedo en una cara que ya no esta de frente (inert) o desaparecio (las tapas de la vista
   // general, el aviso de una aprobacion), el foco pasa a la cara de frente: el teclado nunca queda en algo que no se ve.
@@ -209,8 +246,17 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
 
   const selectFace = (face: CubeFace): void => {
     if (suppressClick.current) { suppressClick.current = false; return }
+    const now = performance.now()
+    guardUntil.current = now + GESTURE_GUARD_MS
+    lastSelect.current = now
     move(orientationForFace(face, orientation), false)
   }
+
+  // La inercia no sobrevive a apagar el cubo.
+  useEffect(() => () => { if (inertia.current) window.cancelAnimationFrame(inertia.current.frame) }, [])
+  useEffect(() => {
+    if (!enabled && inertia.current) { window.cancelAnimationFrame(inertia.current.frame); inertia.current = null }
+  }, [enabled])
 
   if (!enabled) {
     return {
@@ -247,55 +293,125 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
   const paintDrag = (next: CubeOrientation): void => {
     const rotor = rotorRef.current
     if (!rotor) return
-    rotor.style.transform = cubeTransform(next, width, height, true)
+    rotor.style.transform = cubeTransform(next, width, height, overview)
     rotor.querySelectorAll<HTMLElement>('[data-face="top"], [data-face="bottom"]').forEach(element => {
       const face = element.dataset.face as CubeFace
       element.style.transform = `${faceTransform(face, width, height, next.yaw)}${element.classList.contains('cube-face-cover') ? ' translateZ(1px)' : ''}`
     })
   }
-  const endDrag = (commit: boolean): boolean => {
-    const current = drag.current
-    drag.current = null
-    if (!current?.moved) return false
-    if (current.frame !== null) window.cancelAnimationFrame(current.frame)
-    if (commit) setOrientation(current.latest)
+  // D6: todo termina alineado a la cara mas cercana (con una transicion corta, salvo movimiento reducido). El destino se
+  // escribe tambien en el DOM: si es la misma cara donde empezo el arrastre, React no ve ningun cambio y el cubo quedaria
+  // donde lo dejo el arrastre (torcido).
+  const settle = (at: CubeOrientation): void => {
+    const target = snapOrientation(at)
+    const rotor = rotorRef.current
+    if (rotor) {
+      rotor.style.transition = reducedMotion ? 'none' : `transform ${ANIMATION_MS}ms cubic-bezier(.2,.7,.2,1)`
+      paintDrag(target)
+    }
     setDragging(false)
-    return true
+    move(target, overviewRef.current)
   }
+  // M1: la inercia, un paso por cuadro directo en el DOM; cuando frena, se alinea.
+  const stopInertia = (): CubeOrientation | null => {
+    const flying = inertia.current
+    if (!flying) return null
+    window.cancelAnimationFrame(flying.frame)
+    inertia.current = null
+    return flying.orientation
+  }
+  const startInertia = (from: CubeOrientation, velocity: AngularVelocity): void => {
+    const tick = (now: number): void => {
+      const flying = inertia.current
+      if (!flying) return
+      const step = inertiaStep(flying.orientation, flying.velocity, Math.min(48, Math.max(0, now - flying.last)))
+      flying.orientation = step.orientation
+      flying.velocity = step.velocity
+      flying.last = now
+      paintDrag(step.orientation)
+      if (step.done) { inertia.current = null; settle(step.orientation) } else flying.frame = window.requestAnimationFrame(tick)
+    }
+    inertia.current = { orientation: from, velocity, last: performance.now(), frame: window.requestAnimationFrame(tick) }
+  }
+  const isBackground = (target: EventTarget, stageElement: EventTarget): boolean => target === stageElement || target === rotorRef.current
 
-  // Arrastrar gira solo en la vista general: de frente, el panel se usa normalmente (escribir, seleccionar texto).
-  const stageHandlers: CubeView['stageHandlers'] = overview
-    ? {
-        onPointerDown: event => {
-          if (event.button !== 0) return
-          drag.current = { x: event.clientX, y: event.clientY, start: orientation, moved: false, pointerId: event.pointerId, latest: orientation, frame: null }
-        },
-        onPointerMove: event => {
-          const current = drag.current
-          if (!current) return
-          const dx = event.clientX - current.x
-          const dy = event.clientY - current.y
-          if (!current.moved && !isDrag(dx, dy)) return
-          if (!current.moved) {
-            current.moved = true
-            setDragging(true) // un solo render: sin transicion mientras dura el arrastre
-            event.currentTarget.setPointerCapture(current.pointerId)
-          }
-          current.latest = dragOrientation(current.start, dx, dy)
-          if (current.frame === null) {
-            current.frame = window.requestAnimationFrame(() => { current.frame = null; paintDrag(current.latest) })
-          }
-        },
-        onPointerUp: event => {
-          const pointerId = drag.current?.pointerId
-          if (!endDrag(true)) return
-          suppressClick.current = true // el click que sigue a un arrastre no elige cara
-          window.setTimeout(() => { suppressClick.current = false }, 0)
-          if (pointerId !== undefined && event.currentTarget.hasPointerCapture(pointerId)) event.currentTarget.releasePointerCapture(pointerId)
-        },
-        onPointerCancel: () => { endDrag(true) }
+  // M1 (§4b): se gira arrastrando el fondo del escenario (de frente) o cualquier punto (en la vista general); el
+  // contenido de un panel nunca empieza un giro (escribir, seleccionar texto y desplazar no giran: C5).
+  const stageHandlers: CubeView['stageHandlers'] = {
+    onPointerDown: event => {
+      if (event.button !== 0) return
+      const flying = stopInertia() // agarrar de nuevo frena la inercia y sigue desde donde quedo
+      if (!overview && !flying && !isBackground(event.target, event.currentTarget)) return
+      if (!overview || flying) event.preventDefault() // el fondo no empieza una seleccion de texto
+      const start = flying ?? orientation
+      drag.current = { x: event.clientX, y: event.clientY, start, moved: false, pointerId: event.pointerId, latest: start, frame: null, samples: [{ t: event.timeStamp, x: event.clientX, y: event.clientY }], grabbed: Boolean(flying) }
+    },
+    onPointerMove: event => {
+      const current = drag.current
+      if (!current) return
+      const dx = event.clientX - current.x
+      const dy = event.clientY - current.y
+      current.samples.push({ t: event.timeStamp, x: event.clientX, y: event.clientY })
+      if (current.samples.length > 24) current.samples.splice(0, current.samples.length - 24)
+      if (!current.moved && !isDrag(dx, dy)) return
+      if (!current.moved) {
+        current.moved = true
+        if (!current.grabbed) setDragging(true) // un solo render: sin transicion mientras dura el arrastre
+        event.currentTarget.setPointerCapture(current.pointerId)
       }
-    : {}
+      current.latest = dragOrientation(current.start, dx, dy)
+      if (current.frame === null) {
+        current.frame = window.requestAnimationFrame(() => { current.frame = null; paintDrag(current.latest) })
+      }
+    },
+    onPointerUp: event => {
+      const current = drag.current
+      drag.current = null
+      if (!current) return
+      if (current.frame !== null) window.cancelAnimationFrame(current.frame)
+      if (event.currentTarget.hasPointerCapture(current.pointerId)) event.currentTarget.releasePointerCapture(current.pointerId)
+      if (!current.moved) {
+        if (current.grabbed) settle(current.start) // se agarro una inercia y se solto sin mover: se alinea ahi
+        return
+      }
+      suppressClick.current = true // el click que sigue a un arrastre no elige cara
+      window.setTimeout(() => { suppressClick.current = false }, 0)
+      const velocity = reducedMotion ? { yaw: 0, pitch: 0 } : releaseVelocity(current.samples, event.timeStamp)
+      if (hasInertia(velocity)) startInertia(current.latest, velocity)
+      else settle(current.latest)
+    },
+    onPointerCancel: () => {
+      const current = drag.current
+      drag.current = null
+      if (current?.frame != null) window.cancelAnimationFrame(current.frame)
+      if (current?.moved || current?.grabbed) settle(current.latest)
+    },
+    // M1: la guarda de gesto (ver GESTURE_GUARD_MS). Solo el contenido de las caras; las tapas y la barra, no.
+    onPointerDownCapture: event => guardGesture(event),
+    onMouseDownCapture: event => guardGesture(event),
+    onClickCapture: event => guardGesture(event),
+    // M1: doble click. Sobre una tapa recien elegida (el segundo click ya cae en la cara), enfoca esa cara; sobre el
+    // fondo, de frente, amplia o reduce. Sobre el contenido de un panel no hace nada (seleccionar una palabra).
+    onDoubleClickCapture: event => {
+      if (performance.now() - lastSelect.current <= DOUBLE_CLICK_MS) {
+        event.preventDefault()
+        event.stopPropagation()
+        toggleExpanded(true)
+        return
+      }
+      if (!overview && isBackground(event.target, event.currentTarget)) {
+        event.preventDefault()
+        toggleExpanded()
+      }
+    }
+  }
+  function guardGesture(event: { target: EventTarget; preventDefault(): void; stopPropagation(): void }): void {
+    if (performance.now() > guardUntil.current) return
+    const target = event.target instanceof Element ? event.target : null
+    if (!target?.closest('[data-face]') || target.closest('.cube-face-cover')) return
+    event.preventDefault()
+    event.stopPropagation()
+  }
 
   const rotorStyle: CSSProperties = {
     transform: cubeTransform(orientation, width, height, overview),
@@ -365,8 +481,19 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
       <button className="cube-control cube-control-wide" aria-keyshortcuts={overview ? 'Escape' : undefined} onClick={() => move(overview ? orientationForFace(front, orientation) : orientation, !overview)}>
         {overview ? 'Volver (Esc)' : 'Vista general'}
       </button>
+      {!overview && (
+        <button
+          className="cube-control cube-control-wide"
+          aria-pressed={expanded}
+          aria-keyshortcuts={expanded ? 'Escape' : undefined}
+          title={expanded ? 'Volver al tamaño normal (también doble click en el fondo)' : 'Ampliar la cara de frente (también doble click en el fondo o en una cara de la vista general)'}
+          onClick={() => toggleExpanded()}
+        >
+          {expanded ? 'Reducir (Esc)' : 'Ampliar'}
+        </button>
+      )}
       <span id={SHORTCUTS_HINT_ID} className="cube-sr-only">
-        Atajos, fuera de los campos de texto: 1 a 4 traen cada panel, 5 arriba, 6 abajo. Escape sale de la vista general y de arriba o abajo.
+        Atajos, fuera de los campos de texto: 1 a 4 traen cada panel, 5 arriba, 6 abajo. Escape reduce la cara ampliada y sale de la vista general y de arriba o abajo. Se gira arrastrando el fondo.
       </span>
     </div>
     </>
@@ -376,7 +503,7 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
     stageRef,
     rotorRef,
     stageAria: { role: 'region', 'aria-label': 'Espacio cúbico de paneles' },
-    stageClassName: overview ? 'panels-grid cube-stage cube-overview' : 'panels-grid cube-stage',
+    stageClassName: ['panels-grid cube-stage', overview ? 'cube-overview' : '', dragging ? 'cube-dragging' : '', expanded && !overview ? 'cube-expanded' : ''].filter(Boolean).join(' '),
     stageStyle: undefined,
     stageHandlers,
     rotorStyle,
