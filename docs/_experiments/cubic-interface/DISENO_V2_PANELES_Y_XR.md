@@ -109,6 +109,8 @@ Objetivo: mantener una conversación hablada con el chat de frente — hablar en
 | Lectura en voz alta con las **voces del sistema** (Windows) | Local | Gratis | Calidad según las voces instaladas; funciona sin red |
 | Lectura con voces **neurales en la nube** | El texto sale al proveedor | Por uso o gratis según el servicio | Más natural |
 
+**Decidido (usuario, 2026-11-11):** transcripción **local** con Whisper (whisper.cpp) y lectura con **ElevenLabs** opcional; sin key o sin red, las voces de Windows. Ver [VZ1.md](VZ1.md).
+
 Nota técnica: el reconocimiento de voz del navegador (`webkitSpeechRecognition`) depende de un servicio de Google que Electron no trae configurado: no se usa como base. La lectura (`speechSynthesis`) sí funciona con las voces de Windows.
 
 **En VR y lentes:** la voz viaja por el mismo puente remoto (E5). Si el visor o los lentes transcriben en el dispositivo, mandan texto; si no, mandan audio y la PC transcribe. Se decide en X1 con pruebas reales.
@@ -124,7 +126,7 @@ Nota técnica: el reconocimiento de voz del navegador (`webkitSpeechRecognition`
 | K4 | (**hecho**, 2026-11-11: [K4.md](K4.md)) Accesibilidad (`inert`, foco, Escape, movimiento reducido) y medición de fluidez con 4 paneles | Lista V8 y medición en el equipo del usuario |
 | K5 | Desarrollo (editor, diff, terminal) | A definir |
 | M1 | (**hecho**, 2026-11-11: [M1.md](M1.md)) Manipulación manual en escritorio: arrastre con inercia, alineación a la cara más cercana, click/doble click, sin envíos ni aprobaciones por gesto (§4b) | En la app real: ningún gesto envía ni aprueba; el cubo siempre termina alineado |
-| VZ1 | Voz en escritorio, pulsar para hablar: dictado al chat de frente con transcripción visible y editable; lectura de la respuesta sin código | Micrófono apagado por defecto; el audio no se guarda; el mensaje enviado es el texto confirmado |
+| VZ1 | (**hecho**, 2026-11-11: [VZ1.md](VZ1.md)) Voz en escritorio, pulsar para hablar: dictado al chat de frente con transcripción visible y editable; lectura de la respuesta sin código | Micrófono apagado por defecto; el audio no se guarda; el mensaje enviado es el texto confirmado |
 | VZ2 | Modo conversación: turnos hablados, interrupción de la lectura, "detener" cancela el turno, resumen hablado de respuestas largas | Interrumpir corta la lectura; "detener" cancela con el mismo mecanismo que el botón |
 | VZ3 | Comandos de voz para el cubo (§4c, mismas intenciones) | Ningún comando de voz aprueba nada |
 | VZ4 | Voz en visores y lentes por el puente remoto (después de X2) | Mismas reglas que E5 |

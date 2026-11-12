@@ -7,6 +7,7 @@ import type {
   CliStatus,
   ConversationMessage,
   ConversationRole,
+  ElevenLabsVoice,
   ProjectEntry,
   ProjectRoot,
   RemoteAccessStatus,
@@ -17,7 +18,12 @@ import type {
   TaskContract,
   TaskDetail,
   TaskResult,
-  ToolApprovalRequest
+  ToolApprovalRequest,
+  VoiceInstallProgress,
+  VoiceSpeakResult,
+  VoiceStatus,
+  VoiceTranscribeResult,
+  WhisperModelId
 } from '../shared/types'
 
 export {}
@@ -310,6 +316,18 @@ interface UniversalAgentApi {
   revokeRemoteDevice(deviceId: string): Promise<{ success: boolean }>
   revokeAllRemoteDevices(): Promise<{ success: boolean; revoked: number }>
   onRemoteAccessStatus(callback: (status: RemoteAccessStatus) => void): () => void
+
+  /** Voz, VZ1: dictado local (whisper.cpp) y lectura en voz alta (ElevenLabs), ver ipc-voice.ts. */
+  voiceStatus(): Promise<VoiceStatus>
+  voiceInstall(model?: WhisperModelId): Promise<{ ok: boolean; error?: string }>
+  voiceCancelInstall(): Promise<{ ok: boolean }>
+  voiceUninstall(): Promise<{ ok: boolean; error?: string }>
+  onVoiceInstallProgress(callback: (progress: VoiceInstallProgress | null) => void): () => void
+  voiceTranscribe(wav: Uint8Array, partial: boolean): Promise<VoiceTranscribeResult>
+  voiceCancelTranscription(): Promise<{ ok: boolean }>
+  voiceSpeak(text: string): Promise<VoiceSpeakResult>
+  voiceCancelSpeak(): Promise<{ ok: boolean }>
+  voiceElevenLabsVoices(): Promise<{ ok: true; voices: ElevenLabsVoice[] } | { ok: false; error: string }>
 
   /** Fase Paneles-1: unica forma de llegar a las funciones de sesion --
    *  panelId lo genera el renderer (crypto.randomUUID()) al crear cada

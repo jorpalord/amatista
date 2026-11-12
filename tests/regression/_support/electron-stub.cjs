@@ -52,6 +52,14 @@ module.exports = {
     unregister: (accelerator) => { registeredShortcuts.delete(accelerator) },
     __registered: registeredShortcuts
   },
+  // Voz, VZ1: el permiso de microfono de la ventana principal (installMediaPermissionGuard() en ipc-voice.ts).
+  // `__request`/`__check` dejan invocar los handlers registrados.
+  session: {
+    defaultSession: {
+      setPermissionRequestHandler(fn) { this.__request = fn },
+      setPermissionCheckHandler(fn) { this.__check = fn }
+    }
+  },
   dialog: {
     showErrorBox: () => {},
     showMessageBox: () => Promise.resolve({ response: 0 })

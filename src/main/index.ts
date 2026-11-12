@@ -22,6 +22,7 @@ import { registerVideoFrameProtocolScheme } from './video-frame-reader'
 import { registerModel3DProtocolScheme } from './model-3d-reader'
 import { waitForProcessTreeKills } from './process-tree'
 import { registerRemoteAccessIpc } from './ipc-remote-access'
+import { installMediaPermissionGuard, registerVoiceIpc, stopVoice } from './ipc-voice'
 import { stopRemoteAccess } from './remote-server'
 import { closeChatDatabase } from './chat-store'
 import { purgeTasklessRunEvents, recoverInterruptedRuns, RUN_EVENTS_RETENTION_DAYS } from './run-store'
@@ -74,6 +75,7 @@ registerGeminiCatalogIpc()
 // Acceso remoto F0 (docs/_experiments/remote-control/CONTRACT.md): solo registra el IPC local. El servidor NO
 // arranca solo: esta apagado en cada inicio y se enciende a mano desde Configuracion, con consentimiento previo.
 registerRemoteAccessIpc()
+registerVoiceIpc()
 
 app.whenReady().then(() => {
   // Reintegracion de claude-cli: preferSubscriptionFallback=true SOLO al
@@ -101,6 +103,8 @@ app.whenReady().then(() => {
   } catch (error) {
     console.error('[amatista] no se pudo aplicar la retencion del registro de ejecuciones', error)
   }
+  // Voz, VZ1: el microfono de la ventana principal se limita a audio (antes de crearla).
+  installMediaPermissionGuard()
   createAppWindow()
   // Fase Paneles-1: windowRegistry (Fase 22a) se retiro por completo -- la
   // pregunta "hay alguna ventana abierta" ahora se responde con la API
@@ -119,6 +123,7 @@ app.whenReady().then(() => {
 // window-all-closed si no hay ventanas para cerrar).
 app.on('before-quit', () => {
   stopMcpApprovalPipeServer()
+  stopVoice()
   void stopRemoteAccess('app-quit')
   try {
     clearAntigravityHomeDir()

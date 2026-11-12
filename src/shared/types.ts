@@ -715,7 +715,14 @@ export interface AppSettings {
       /** E1.8: igual que ProviderProfile.apiKeyUnreadable. */
       apiKeyUnreadable?: boolean
     }
+    /** Voz, VZ1: lectura de respuestas con voces de ElevenLabs. Mismo cifrado que Tavily. */
+    elevenlabs?: {
+      apiKey?: string
+      apiKeyUnreadable?: boolean
+    }
   }
+  /** Voz, VZ1: preferencias de dictado y lectura (no son secretos; la key de ElevenLabs va en `integrations`). */
+  voice?: VoiceSettings
   /** Presets simples (docs/_arch/verify_simple_presets_design.md): sin
    *  credenciales, sin composicion dinamica de plugins ni filtrado de
    *  tools -- solo nombre + texto de persona/instruccion + provider/modelo
@@ -796,4 +803,65 @@ export interface RemoteAccessStatus {
   pairing: { active: boolean; expiresAt?: number }
   pendingPairings: Array<{ pairingId: string; deviceName: string; sas: string; expiresAt: number }>
   error?: string
+}
+
+/** Voz, VZ1: modelos de Whisper que se pueden instalar para el dictado local. */
+export type WhisperModelId = 'small-q5_1' | 'base'
+
+/** Voz, VZ1 (docs/_experiments/cubic-interface/VZ1.md): preferencias de dictado y lectura. Todo opcional: ausente =
+ *  valores por defecto (modelo small, espanol, voces del sistema, sin lectura automatica). */
+export interface VoiceSettings {
+  dictationModel?: WhisperModelId
+  /** Idioma que se le indica a Whisper; 'auto' lo detecta (mas lento y menos preciso en frases cortas). */
+  dictationLanguage?: 'es' | 'en' | 'auto'
+  readEngine?: 'system' | 'elevenlabs'
+  /** Nombre de la voz del sistema (speechSynthesis); ausente = la primera en espanol. */
+  systemVoiceName?: string
+  /** Velocidad de lectura, 0.7 a 1.6. */
+  readRate?: number
+  elevenlabsVoiceId?: string
+  elevenlabsVoiceName?: string
+  elevenlabsModelId?: string
+  /** Leer en voz alta cada respuesta nueva del chat de frente. Apagado por defecto. */
+  autoRead?: boolean
+}
+
+/** Voz, VZ1: estado del dictado local y de la lectura, visto desde main. */
+export interface VoiceStatus {
+  /** Motor de whisper.cpp instalado (whisper-cli). */
+  engineInstalled: boolean
+  /** Tamano de la descarga del motor (para avisar antes de instalar). */
+  engineSizeBytes: number
+  models: Array<{ id: WhisperModelId; installed: boolean; sizeBytes: number }>
+  /** Modelo elegido en la configuracion. */
+  model: WhisperModelId
+  /** Hay motor y el modelo elegido: se puede dictar. */
+  ready: boolean
+  installing: VoiceInstallProgress | null
+  /** Motor de prueba activo (AMATISTA_VOICE_TEST_ENGINE): solo en pruebas. */
+  testEngine?: boolean
+  elevenlabsConfigured: boolean
+}
+
+export interface VoiceInstallProgress {
+  file: string
+  receivedBytes: number
+  totalBytes: number
+  /** Archivo actual y total de archivos a descargar. */
+  index: number
+  count: number
+}
+
+export type VoiceTranscribeResult =
+  | { ok: true; text: string; ms: number }
+  | { ok: false; code: 'busy' | 'cancelled' | 'not-installed' | 'invalid-audio' | 'failed'; error: string }
+
+export type VoiceSpeakResult =
+  | { ok: true; audio: Uint8Array; mime: string }
+  | { ok: false; error: string }
+
+export interface ElevenLabsVoice {
+  voiceId: string
+  name: string
+  category?: string
 }

@@ -21,6 +21,10 @@ interface StoredIntegrations {
   tavily?: {
     encryptedApiKey?: string
   }
+  /** Voz, VZ1: lectura con ElevenLabs. Mismo cifrado. */
+  elevenlabs?: {
+    encryptedApiKey?: string
+  }
 }
 
 interface StoredSettings {
@@ -54,6 +58,8 @@ interface StoredSettings {
   deepseekPwaAcknowledged?: boolean
   /** Espacio cubico (K1): grilla o cubo (plano, no es secreto). */
   layoutMode?: 'grid' | 'cube'
+  /** Voz, VZ1: preferencias de dictado y lectura (plano, no es secreto; la key de ElevenLabs va cifrada aparte). */
+  voice?: AppSettings['voice']
 }
 
 /** Fase 14: descarta cualquier valor invalido (no numerico, 0, negativo,
@@ -294,30 +300,44 @@ export function loadSettings(): AppSettings {
     computerUseAcknowledged: stored.computerUseAcknowledged ?? false,
     browserControlAcknowledged: stored.browserControlAcknowledged ?? false,
     deepseekPwaAcknowledged: stored.deepseekPwaAcknowledged ?? false,
-    layoutMode: stored.layoutMode === 'cube' ? 'cube' : 'grid'
+    layoutMode: stored.layoutMode === 'cube' ? 'cube' : 'grid',
+    voice: stored.voice && typeof stored.voice === 'object' ? stored.voice : undefined
   }
 }
 
-function loadIntegrations(stored?: StoredIntegrations): AppSettings['integrations'] {
-  const encrypted = stored?.tavily?.encryptedApiKey
+/** Una integracion con API key cifrada (Tavily, ElevenLabs): ilegible se marca, nunca se pierde (E1.8). */
+function loadIntegrationKey(key: 'tavily' | 'elevenlabs', encrypted?: string): { apiKey?: string; apiKeyUnreadable?: boolean } | undefined {
   if (!encrypted) {
-    unreadableSecrets.delete('tavily')
+    unreadableSecrets.delete(key)
     return undefined
   }
-  const secret = readStoredSecret('tavily', encrypted)
-  return { tavily: secret.unreadable ? { apiKeyUnreadable: true } : { apiKey: secret.value } }
+  const secret = readStoredSecret(key, encrypted)
+  return secret.unreadable ? { apiKeyUnreadable: true } : { apiKey: secret.value }
+}
+
+function loadIntegrations(stored?: StoredIntegrations): AppSettings['integrations'] {
+  const tavily = loadIntegrationKey('tavily', stored?.tavily?.encryptedApiKey)
+  const elevenlabs = loadIntegrationKey('elevenlabs', stored?.elevenlabs?.encryptedApiKey)
+  if (!tavily && !elevenlabs) return undefined
+  return { ...(tavily ? { tavily } : {}), ...(elevenlabs ? { elevenlabs } : {}) }
 }
 
 /** E1.8: la clave de Tavily a guardar. Una ilegible se conserva mientras la seccion siga presente (si el usuario la
  *  vacia y guarda, `tavily` llega undefined: eso la descarta a proposito). */
-function storeIntegrations(integrations: AppSettings['integrations']): StoredIntegrations | undefined {
-  const tavily = integrations?.tavily
-  if (!tavily) {
-    unreadableSecrets.delete('tavily')
+function storeIntegrationKey(key: 'tavily' | 'elevenlabs', integration?: { apiKey?: string }): { encryptedApiKey: string } | undefined {
+  if (!integration) {
+    unreadableSecrets.delete(key)
     return undefined
   }
-  const encryptedApiKey = secretToStore('tavily', tavily.apiKey?.trim() ? tavily.apiKey : undefined)
-  return encryptedApiKey ? { tavily: { encryptedApiKey } } : undefined
+  const encryptedApiKey = secretToStore(key, integration.apiKey?.trim() ? integration.apiKey : undefined)
+  return encryptedApiKey ? { encryptedApiKey } : undefined
+}
+
+function storeIntegrations(integrations: AppSettings['integrations']): StoredIntegrations | undefined {
+  const tavily = storeIntegrationKey('tavily', integrations?.tavily)
+  const elevenlabs = storeIntegrationKey('elevenlabs', integrations?.elevenlabs)
+  if (!tavily && !elevenlabs) return undefined
+  return { ...(tavily ? { tavily } : {}), ...(elevenlabs ? { elevenlabs } : {}) }
 }
 
 /** E1.8, solo para pruebas: olvida los secretos ilegibles registrados. */
@@ -356,7 +376,8 @@ export function saveSettings(settings: AppSettings): void {
     computerUseAcknowledged: settings.computerUseAcknowledged ?? false,
     browserControlAcknowledged: settings.browserControlAcknowledged ?? false,
     deepseekPwaAcknowledged: settings.deepseekPwaAcknowledged ?? false,
-    layoutMode: settings.layoutMode === 'cube' ? 'cube' : 'grid'
+    layoutMode: settings.layoutMode === 'cube' ? 'cube' : 'grid',
+    voice: settings.voice
   }
 
   writeFileSync(settingsPath(), JSON.stringify(stored, null, 2), 'utf8')

@@ -20,7 +20,9 @@ import type { AppSettings } from '../shared/types'
 
 /** E1.8: el guardado lleva alguna clave para cifrar (API key de una conexion o de Tavily). */
 function hasSecretsToEncrypt(next: AppSettings): boolean {
-  return next.providers.some(provider => Boolean(provider.apiKey?.trim())) || Boolean(next.integrations?.tavily?.apiKey?.trim())
+  return next.providers.some(provider => Boolean(provider.apiKey?.trim())) ||
+    Boolean(next.integrations?.tavily?.apiKey?.trim()) ||
+    Boolean(next.integrations?.elevenlabs?.apiKey?.trim())
 }
 
 export function registerSettingsIpc(): void {
@@ -118,7 +120,9 @@ export function registerSettingsIpc(): void {
     // en esto para permitir conectar -- connectSessionForWindow() lo vuelve a chequear (guard doble).
     deepseekPwaAcknowledged: 'renderer',
     // Espacio cubico (K1): preferencia de vista, la escribe solo el interruptor de la barra superior.
-    layoutMode: 'renderer'
+    layoutMode: 'renderer',
+    // Voz, VZ1: preferencias de dictado y lectura, las escribe solo Configuracion > Voz.
+    voice: 'renderer'
   }
 
   /** Asignacion generica campo por campo -- una funcion aparte (en vez de

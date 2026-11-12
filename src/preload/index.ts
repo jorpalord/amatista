@@ -7,6 +7,7 @@ import type {
   ChatDatabaseSnapshot,
   ConversationMessage,
   ConversationRole,
+  ElevenLabsVoice,
   RemoteAccessStatus,
   SandboxMode,
   StoredChatMessage,
@@ -15,7 +16,12 @@ import type {
   TaskContract,
   TaskDetail,
   TaskResult,
-  ToolApprovalRequest
+  ToolApprovalRequest,
+  VoiceInstallProgress,
+  VoiceSpeakResult,
+  VoiceStatus,
+  VoiceTranscribeResult,
+  WhisperModelId
 } from '../shared/types'
 
 /**
@@ -419,6 +425,24 @@ const api = {
     ipcRenderer.on('remote:status', listener)
     return () => ipcRenderer.removeListener('remote:status', listener)
   },
+
+  // Voz, VZ1 (docs/_experiments/cubic-interface/VZ1.md): dictado local y lectura en voz alta (ipc-voice.ts).
+  voiceStatus: (): Promise<VoiceStatus> => ipcRenderer.invoke('voice:status'),
+  voiceInstall: (model?: WhisperModelId): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('voice:install', model),
+  voiceCancelInstall: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('voice:cancelInstall'),
+  voiceUninstall: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('voice:uninstall'),
+  onVoiceInstallProgress: (callback: (progress: VoiceInstallProgress | null) => void) => {
+    const listener = (_event: IpcRendererEvent, data: VoiceInstallProgress | null) => callback(data)
+    ipcRenderer.on('voice:installProgress', listener)
+    return () => ipcRenderer.removeListener('voice:installProgress', listener)
+  },
+  voiceTranscribe: (wav: Uint8Array, partial: boolean): Promise<VoiceTranscribeResult> =>
+    ipcRenderer.invoke('voice:transcribe', { wav, partial }),
+  voiceCancelTranscription: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('voice:cancelTranscription'),
+  voiceSpeak: (text: string): Promise<VoiceSpeakResult> => ipcRenderer.invoke('voice:speak', text),
+  voiceCancelSpeak: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('voice:cancelSpeak'),
+  voiceElevenLabsVoices: (): Promise<{ ok: true; voices: ElevenLabsVoice[] } | { ok: false; error: string }> =>
+    ipcRenderer.invoke('voice:elevenlabsVoices'),
 
   // Fase Paneles-1: unica forma de llegar a las funciones de sesion -- ver
   // forPanel() arriba.

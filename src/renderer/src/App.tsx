@@ -27,6 +27,8 @@ import amatistaLogo from './assets/logoamatista.png'
 import { TaskControl } from './TaskPanel'
 import { useCubeView } from './CubeLayout'
 import { MemoryFace, TasksFace } from './CubeFaces'
+import { DictationStatus, MicButton, readAloud, SpeakButton, useDictation, VoiceSettingsSection } from './Voice'
+import { insertDictation, isDictationShortcut } from '../../shared/voice'
 
 /**
  * Mascota Q (decorativa) -- window.Mascot lo expone mascot.js, un script
@@ -1782,6 +1784,20 @@ function ChatPanel(props: ChatPanelProps) {
   const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null)
   const copiedMessageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  // Voz, VZ1: lo dictado entra en el borrador, en la posicion del cursor, editable. Nunca se envia solo. Si el
+  // panel deja de estar de frente, el dictado en curso se descarta (el microfono no queda abierto atras).
+  const dictation = useDictation(text => {
+    const element = textareaRef.current
+    const draft = element?.value ?? ''
+    const next = insertDictation(draft, element?.selectionStart ?? draft.length, element?.selectionEnd ?? draft.length, text)
+    setPrompt(next.value)
+    requestAnimationFrame(() => {
+      const target = textareaRef.current
+      if (!target) return
+      target.focus()
+      target.setSelectionRange(next.caret, next.caret)
+    })
+  }, spatiallyHidden)
   const activeChatIdRef = useRef(chatId)
   const assistantOutputSeenRef = useRef(false)
   // E1.2 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.1): id de respaldo del mensaje del asistente
@@ -3206,6 +3222,12 @@ function ChatPanel(props: ChatPanelProps) {
       setQueuedMessage(null)
       void submitNow(queued.text, queued.attachments)
     }
+    // Voz, VZ1: con "leer cada respuesta nueva" prendido, se lee la respuesta que acaba de terminar, solo si este
+    // panel es el chat de frente (enfocado y, en el cubo, de frente). Mismo commit: currentMessages ya la tiene.
+    if (was && !turnActive && settings.voice?.autoRead && isFocused && !spatiallyHidden) {
+      const last = currentMessages[currentMessages.length - 1]
+      if (last?.role === 'assistant' && last.text.trim()) void readAloud(last.id, last.text, settings.voice)
+    }
   }, [turnActive])
 
   /** F0 del rediseño de sesiones en segundo plano (docs/_arch/verify_background_sessions_redesign.md):
@@ -3381,6 +3403,17 @@ function ChatPanel(props: ChatPanelProps) {
       className={isFocused ? 'chat-panel focused' : 'chat-panel'}
       style={{ borderLeft: `3px solid ${panelAccent}` }}
       onMouseDown={onFocus}
+      onKeyDown={event => {
+        // Voz, VZ1: Ctrl+Shift+Espacio abre o cierra el microfono; Escape descarta un dictado en curso (y no gira el
+        // cubo: preventDefault, que el teclado del cubo respeta).
+        if (isDictationShortcut(event)) {
+          event.preventDefault()
+          if (!event.repeat) dictation.toggle()
+        } else if (event.key === 'Escape' && dictation.view.phase !== 'idle') {
+          event.preventDefault()
+          dictation.cancel()
+        }
+      }}
     >
       <div className="panel-header">
         <div className="panel-header-identity">
@@ -3664,6 +3697,9 @@ function ChatPanel(props: ChatPanelProps) {
                     onClick={() => void regenerateFrom(message)}
                   >⟳</button>
                 )}
+                {message.role === 'assistant' && message.text.trim() && (
+                  <SpeakButton messageId={message.id} text={message.text} voice={settings.voice} />
+                )}
               </div>
             </div>
           ))}
@@ -3934,6 +3970,7 @@ function ChatPanel(props: ChatPanelProps) {
                 </button>
               </div>
             )}
+            <DictationStatus view={dictation.view} />
             <textarea
               ref={textareaRef}
               value={prompt}
@@ -3995,6 +4032,8 @@ function ChatPanel(props: ChatPanelProps) {
               )}
 
               <div className="grow" />
+
+              <MicButton dictation={dictation} />
 
               {agentState !== 'connected' && (
                 <button
@@ -4493,7 +4532,8 @@ export default function App() {
   const [secretWarningDismissed, setSecretWarningDismissed] = useState(false)
   const unreadableSecretLabels = [
     ...settings.providers.filter(provider => provider.apiKeyUnreadable && !provider.apiKey).map(provider => `API key de «${provider.name}»`),
-    ...(settings.integrations?.tavily?.apiKeyUnreadable && !settings.integrations.tavily.apiKey ? ['API key de Tavily'] : [])
+    ...(settings.integrations?.tavily?.apiKeyUnreadable && !settings.integrations.tavily.apiKey ? ['API key de Tavily'] : []),
+    ...(settings.integrations?.elevenlabs?.apiKeyUnreadable && !settings.integrations.elevenlabs.apiKey ? ['API key de ElevenLabs'] : [])
   ]
   const [remotePairing, setRemotePairing] = useState<{ url: string; svg: string; expiresAt: number } | null>(null)
   useEffect(() => {
@@ -6907,6 +6947,16 @@ export default function App() {
                       <button onClick={() => void purgeTasklessRunEvents()}>Borrar ahora el registro de turnos sin tarea</button>
                     </div>
                   </>
+                )}
+              </section>
+
+              <section className="settings-section">
+                <button className="settings-section-toggle" onClick={() => toggleSettingsSection('voz')}>
+                  <h3>Voz (dictado y lectura)</h3>
+                  <span className={expandedSettingsSections.has('voz') ? 'settings-section-chevron expanded' : 'settings-section-chevron'}>›</span>
+                </button>
+                {expandedSettingsSections.has('voz') && (
+                  <VoiceSettingsSection settings={settings} mutateSettings={mutateSettings} setNotice={setNotice} />
                 )}
               </section>
 
