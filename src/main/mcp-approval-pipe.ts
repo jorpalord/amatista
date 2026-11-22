@@ -115,6 +115,7 @@ import { unlinkSync } from 'node:fs'
 import { createServer, type Server, type Socket } from 'node:net'
 import { MCP_APPROVAL_PIPE_PATH } from './mcp-pipe-name'
 import { isPrincipalChat } from './chat-store'
+import { isQChat, Q_TOOL_NAME_SET } from '../shared/q-assistant'
 import {
   beginComputerUseAction,
   endComputerUseAction,
@@ -282,6 +283,14 @@ interface ProposeComposedToolRequest {
   args: Record<string, unknown>
 }
 
+/** Q1: una herramienta de memoria de Q desde Claude Code (servidor MCP amatista-q). Solo el chat de Q. */
+interface QToolRequest {
+  panelId: string
+  action: 'qTool'
+  name: string
+  args: Record<string, unknown>
+}
+
 interface RunComposedToolRequest {
   panelId: string
   action: 'runComposedTool'
@@ -309,6 +318,7 @@ type PipeRequest =
   | ListComposedToolsRequest
   | ProposeComposedToolRequest
   | RunComposedToolRequest
+  | QToolRequest
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0
@@ -419,6 +429,11 @@ function parseRequest(raw: string): PipeRequest | null {
         const p = parsed as Partial<ProposeComposedToolRequest>
         if (!isPlainRecord(p.args)) return null
         return { panelId: parsed.panelId, action: 'proposeComposedTool', args: p.args }
+      }
+      case 'qTool': {
+        const p = parsed as Partial<QToolRequest>
+        if (!isNonEmptyString(p.name) || !isPlainRecord(p.args)) return null
+        return { panelId: parsed.panelId, action: 'qTool', name: p.name, args: p.args }
       }
       case 'runComposedTool': {
         const p = parsed as Partial<RunComposedToolRequest>
@@ -910,6 +925,25 @@ function handleRunComposedTool(request: RunComposedToolRequest): Promise<{ ok: b
   return runComposedFlow(request.panelId, `${COMPOSED_TOOL_PREFIX}${request.name}`, request.args)
 }
 
+/** Q1: la memoria de Q por Claude Code. El mismo ToolRegistry.execute() que por API, con el contexto de la sesion
+ *  viva: el rol 'q' sale del chatId (nunca de lo que diga el proceso hijo), asi que otro panel no puede usarla. */
+async function handleQTool(request: QToolRequest): Promise<{ ok: boolean; text?: string; error?: string }> {
+  if (!isQChat(request.panelId)) return { ok: false, error: 'La memoria personal es solo de Q.' }
+  if (!Q_TOOL_NAME_SET.has(request.name)) return { ok: false, error: `Herramienta desconocida: ${request.name}` }
+  const session = sessionRegistry.get(request.panelId)
+  if (!session || !connectedSessionFor(request.panelId)) return { ok: false, error: NO_CONNECTED_SESSION_ERROR }
+  sendSessionEvent(request.panelId, { kind: 'notification', method: 'item/toolCall/status', params: { name: request.name, phase: 'start' } })
+  try {
+    const { buildSessionToolContext } = await import('./ipc-agent.js')
+    const result = await toolRegistry.execute(request.name, request.args, buildSessionToolContext(request.panelId, session))
+    return { ok: result.ok, text: result.output }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  } finally {
+    sendSessionEvent(request.panelId, { kind: 'notification', method: 'item/toolCall/status', params: { name: request.name, phase: 'done' } })
+  }
+}
+
 function handleConnection(socket: Socket): void {
   let buffer = ''
 
@@ -966,7 +1000,9 @@ function handleConnection(socket: Socket): void {
                                       ? handleProposeComposedTool(request)
                                       : request.action === 'runComposedTool'
                                         ? handleRunComposedTool(request)
-                                        : handleBrowserScreenshot(request)
+                                        : request.action === 'qTool'
+                                          ? handleQTool(request)
+                                          : handleBrowserScreenshot(request)
 
     handler
       .then(response => socket.end(JSON.stringify(response) + '\n'))

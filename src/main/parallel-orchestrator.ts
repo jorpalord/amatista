@@ -29,6 +29,7 @@ import { getChatTitle, panelAliasForTitle } from './chat-store'
 import type { RunTurnPayload } from './ipc-agent'
 import { runTurnForWindow } from './ipc-agent'
 import { cancelSessionTurn, sessionRegistry, type SessionRuntimeState } from './runtime-state'
+import { isQChat } from '../shared/q-assistant'
 
 export interface ParallelSubtaskAssignment {
   subtask: string
@@ -81,6 +82,7 @@ function idlePanels(originPanelId: string): Array<{ panelId: string; session: Se
   const result: Array<{ panelId: string; session: SessionRuntimeState }> = []
   for (const [panelId, session] of sessionRegistry) {
     if (panelId === originPanelId) continue
+    if (isQChat(panelId) || isQChat(session.activeChatId)) continue // Q1: Q no es un trabajador del taller
     if (!session.activeRuntime) continue
     if (!session.activeChatId) continue
     if (session.turnInFlight) continue

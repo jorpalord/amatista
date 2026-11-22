@@ -64,6 +64,8 @@ import type { UsageBreakdown } from './api-agent-runtime'
 // import de solo-tipos nunca genera esa arista en tiempo de ejecucion.
 import type { ParallelAskOutcome, ParallelSubtaskAssignment } from './parallel-orchestrator'
 import type { ChatAttachment, ModelProfile, ProviderProfile, SandboxMode, TodoItem, TodoList } from '../shared/types'
+import { executeQTool } from './q-assistant'
+import { Q_TOOL_NAME_SET, type QToolName } from '../shared/q-assistant'
 
 /**
  * Tool "todo_write" (docs/_arch/verify_todo_write_design.md): primera tool
@@ -322,6 +324,13 @@ export interface ExecuteContext {
    * Sin esta funcion, esas herramientas se rechazan (falla cerrada).
    */
   canOrchestrate?: () => boolean
+
+  /**
+   * Q1 (docs/_experiments/cubic-interface/Q1.md): 'q' solo en el chat de Q. Las herramientas de memoria de Q solo
+   * corren con este rol, y con este rol no corre ninguna otra (falla cerrada en los dos sentidos, comprobado al
+   * ejecutar: esconderlas del catalogo no alcanza, igual que canOrchestrate).
+   */
+  assistantRole?: 'q'
 
   /**
    * Feature "generacion de imagenes": SOLO para la tool generate_image.
@@ -2735,6 +2744,16 @@ export class ToolRegistry {
       // antes -- una llamada normal a write_file/apply_patch/etc. sigue llegando a su case en el mismo tramo
       // sincronico de siempre. Aca adentro (y no en ApiAgentRuntime.runTool()) para que funcione IGUAL desde el
       // camino API y desde DeepSeek PWA, que llama a execute() directo.
+      // Q1: la memoria de Q es solo de Q, y Q no usa las herramientas del taller.
+      if (Q_TOOL_NAME_SET.has(name)) {
+        if (ctx.assistantRole !== 'q') return { ok: false, output: 'La memoria personal es solo de Q: este chat no puede usarla.' }
+        // Dialogo "duro": sin "confiar en la sesion" y nunca salteado por ella (cada recuerdo se confirma, decision del
+        // usuario). Sin hardConfirm, falla cerrada: nunca cae al confirm comun.
+        return await executeQTool(name as QToolName, args, ctx.hardConfirm ?? (async () => false))
+      }
+      if (ctx.assistantRole === 'q') {
+        return { ok: false, output: `Q no usa herramientas del taller (${name}): solo su memoria personal.` }
+      }
       if (name.startsWith(COMPOSED_TOOL_PREFIX)) {
         return await this.runComposedTool(name.slice(COMPOSED_TOOL_PREFIX.length), args, ctx)
       }

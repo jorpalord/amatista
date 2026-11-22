@@ -100,6 +100,8 @@ import { refreshTaskEvidence, resolveTaskForRun } from './task-store'
 import { chatOverview } from './chat-overview'
 import { AssistantOutputWriter, STOPPED_MARK, codexMessageKey, persistInjectedUserMessage, persistSystemNotice } from './turn-output'
 import { asRecord, extractAssistantText } from '../shared/agent-event-text'
+import { isQChat, isQRuntimeSupported } from '../shared/q-assistant'
+import { ensureQChat, qWorkspaceDir } from './q-assistant'
 
 const DEBUG_TOOLS = process.env.AMATISTA_DEBUG_TOOLS === '1'
 
@@ -180,6 +182,7 @@ export function buildSessionToolContext(chatId: string, session: SessionRuntimeS
     sessionId: chatId,
     confirm: (title, detail) => requestSessionToolApproval(chatId, title, detail),
     hardConfirm: (title, detail) => requestHardToolApproval(chatId, title, detail),
+    ...(isQChat(chatId) ? { assistantRole: 'q' as const } : {}),
     computerUseActive: session.computerUseActive,
     computerUseAbortSignal: session.turnAbortSignal?.signal,
     computerUseBegin: () => beginComputerUseAction(chatId),
@@ -1259,6 +1262,16 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
     // si el tope ya esta lleno. excludeChatId=chatId: reconectar la MISMA
     // sesion (cambio de proveedor/modelo, retry) nunca cuenta contra su
     // propio cupo.
+    // Q1 (docs/_experiments/cubic-interface/Q1.md): el chat de Q piensa solo con runtimes que Amatista controla
+    // herramienta por herramienta, trabaja en su carpeta vacia y en solo lectura, sin importar lo que pida el renderer.
+    if (isQChat(chatId)) {
+      if (!isQRuntimeSupported(model.runtime)) {
+        throw new Error('Q necesita un modelo por API o Claude Code (suscripción). Codex, Antigravity y DeepSeek PWA traen herramientas propias que no se pueden limitar a su memoria.')
+      }
+      ensureQChat(provider.id, model.id)
+      payload = { ...payload, workspace: qWorkspaceDir(), sandbox: 'read-only', chatId }
+    }
+
     if (countConnectedSessions(chatId) >= MAX_CONCURRENT_SESSIONS) {
       throw new Error(
         `Ya hay ${MAX_CONCURRENT_SESSIONS} chats conectados en simultaneo (el maximo actual) -- ` +
@@ -1403,6 +1416,8 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
       // identico al de antes: se construye un literal nuevo por llamada, igual que siempre.
       const buildApiToolContext = (): ExecuteContext => ({
         workspace: toolWorkspace!,
+        // Q1: el chat de Q solo corre su memoria (toolRegistry.execute lo comprueba).
+        ...(isQChat(chatId) ? { assistantRole: 'q' as const } : {}),
         // Fix real de TOCTOU (docs/_arch/verify_toctou_fix_design.md):
         // mismo chatId ya usado abajo para requestSessionToolApproval()
         // -- identificador real y estable de ESTA sesion, para que
@@ -1647,7 +1662,8 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
         // conexion requiere reconectar el panel para que el catalogo lo
         // refleje, mismo criterio ya aceptado para un cambio de
         // proveedor/modelo (ver Fase 22c, disconnectAllPanels()).
-        hasWebSearchIntegration: hasTavilyIntegration(settings)
+        hasWebSearchIntegration: hasTavilyIntegration(settings),
+        ...(isQChat(chatId) ? { assistantRole: 'q' as const } : {})
       })
       session.activeRuntime =
         model.runtime === 'foundry'
@@ -1724,7 +1740,8 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
         // Navegador embebido: mismo criterio que computerUseActive de
         // arriba -- updateBrowserControlActive() (CliAgentRuntime) lo muta
         // despues en caliente si el usuario togglea sin reconectar.
-        browserControlActive: session.browserControlActive
+        browserControlActive: session.browserControlActive,
+        ...(isQChat(chatId) ? { assistantRole: 'q' as const } : {})
       })
       session.activeRuntime = kind
     }

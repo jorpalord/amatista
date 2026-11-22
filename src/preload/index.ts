@@ -23,6 +23,9 @@ import type {
   VoiceTranscribeResult,
   WhisperModelId
 } from '../shared/types'
+import type { QMemoryItem, QMemoryKind } from '../shared/q-assistant'
+
+type QMemoryResult<T> = { ok: true; value: T } | { ok: false; error: string }
 
 /**
  * Fase Paneles-1: wrapper que devuelve las funciones relacionadas a UNA
@@ -443,6 +446,21 @@ const api = {
   voiceCancelSpeak: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('voice:cancelSpeak'),
   voiceElevenLabsVoices: (): Promise<{ ok: true; voices: ElevenLabsVoice[] } | { ok: false; error: string }> =>
     ipcRenderer.invoke('voice:elevenlabsVoices'),
+
+  // Q1 (docs/_experiments/cubic-interface/Q1.md): el chat de Q y la vista de su memoria (ipc-q.ts).
+  qPrepare: (providerId?: string, modelId?: string): Promise<{ workspacePath: string }> =>
+    ipcRenderer.invoke('q:prepare', { providerId, modelId }),
+  qMemoryList: (): Promise<QMemoryItem[]> => ipcRenderer.invoke('q:memory:list'),
+  qMemoryAdd: (text: string, kind: QMemoryKind): Promise<QMemoryResult<QMemoryItem>> => ipcRenderer.invoke('q:memory:add', { text, kind }),
+  qMemoryUpdate: (id: string, text: string, kind: QMemoryKind): Promise<QMemoryResult<QMemoryItem>> =>
+    ipcRenderer.invoke('q:memory:update', { id, text, kind }),
+  qMemoryDelete: (id: string): Promise<QMemoryResult<boolean>> => ipcRenderer.invoke('q:memory:delete', id),
+  qMemoryExport: (): Promise<{ ok: boolean; path?: string; cancelled?: boolean }> => ipcRenderer.invoke('q:memory:export'),
+  onQMemoryChanged: (callback: () => void) => {
+    const listener = (): void => callback()
+    ipcRenderer.on('q:memory:changed', listener)
+    return () => ipcRenderer.removeListener('q:memory:changed', listener)
+  },
 
   // Fase Paneles-1: unica forma de llegar a las funciones de sesion -- ver
   // forPanel() arriba.

@@ -31,7 +31,8 @@
   function scheduleFun() {
     const entry = FUN_STATES[funIdx % FUN_STATES.length];
     funIdx++;
-    if (window.Mascot) Mascot.setAnim(entry.state);
+    // Q1: mientras Q escucha, piensa, trabaja o habla, la mascota muestra eso y no una animacion al azar.
+    if (window.Mascot && !window.__mascotHold) Mascot.setAnim(entry.state);
     setTimeout(scheduleFun, entry.dur);
   }
 

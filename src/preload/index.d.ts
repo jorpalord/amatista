@@ -25,6 +25,9 @@ import type {
   VoiceTranscribeResult,
   WhisperModelId
 } from '../shared/types'
+import type { QMemoryItem, QMemoryKind } from '../shared/q-assistant'
+
+type QMemoryResult<T> = { ok: true; value: T } | { ok: false; error: string }
 
 export {}
 
@@ -328,6 +331,15 @@ interface UniversalAgentApi {
   voiceSpeak(text: string): Promise<VoiceSpeakResult>
   voiceCancelSpeak(): Promise<{ ok: boolean }>
   voiceElevenLabsVoices(): Promise<{ ok: true; voices: ElevenLabsVoice[] } | { ok: false; error: string }>
+
+  /** Q1: el chat de Q y la vista de su memoria (ipc-q.ts). */
+  qPrepare(providerId?: string, modelId?: string): Promise<{ workspacePath: string }>
+  qMemoryList(): Promise<QMemoryItem[]>
+  qMemoryAdd(text: string, kind: QMemoryKind): Promise<QMemoryResult<QMemoryItem>>
+  qMemoryUpdate(id: string, text: string, kind: QMemoryKind): Promise<QMemoryResult<QMemoryItem>>
+  qMemoryDelete(id: string): Promise<QMemoryResult<boolean>>
+  qMemoryExport(): Promise<{ ok: boolean; path?: string; cancelled?: boolean }>
+  onQMemoryChanged(callback: () => void): () => void
 
   /** Fase Paneles-1: unica forma de llegar a las funciones de sesion --
    *  panelId lo genera el renderer (crypto.randomUUID()) al crear cada

@@ -27,7 +27,9 @@ import amatistaLogo from './assets/logoamatista.png'
 import { TaskControl } from './TaskPanel'
 import { useCubeView } from './CubeLayout'
 import { MemoryFace, TasksFace } from './CubeFaces'
-import { DictationStatus, MicButton, readAloud, SpeakButton, useDictation, VoiceSettingsSection } from './Voice'
+import { DictationStatus, MicButton, readAloud, SpeakButton, useDictation, useReader, VoiceSettingsSection } from './Voice'
+import { findQModel, QDrawer, QMemoryView, qModelLabel, QModelPicker } from './QAssistant'
+import { isQChat, Q_CHAT_ID, Q_CHAT_TITLE, Q_PANEL_ID } from '../../shared/q-assistant'
 import { insertDictation, isDictationShortcut } from '../../shared/voice'
 
 /**
@@ -49,6 +51,8 @@ declare global {
      *  contenedor ya estaba inicializado (StrictMode/remount real, ver su
      *  propio guard `dataset.dragInit`). */
     initMascotDrag?: (container: HTMLElement) => (() => void) | null
+    /** Q1: true mientras Q escucha, piensa, trabaja o habla (mascot-embed.js no pisa ese estado con animaciones al azar). */
+    __mascotHold?: boolean
   }
 }
 
@@ -396,6 +400,10 @@ interface PanelStatus {
   agentRuntime: string
   providerId?: string
   modelId?: string
+  /** Q1: turno en curso, herramienta en marcha y microfono abierto (la mascota Q los refleja). */
+  turnActive?: boolean
+  toolRunning?: boolean
+  listening?: boolean
 }
 
 interface CodexAccountView {
@@ -442,7 +450,11 @@ const TOOL_STEP_LABELS: Record<string, { one: string; many: string }> = {
   write_file: { one: 'editó 1 archivo', many: 'editó {n} archivos' },
   list_dir: { one: 'exploró 1 carpeta', many: 'exploró {n} carpetas' },
   git_status: { one: 'consultó git status', many: 'consultó git status ({n}x)' },
-  git_diff: { one: 'consultó git diff', many: 'consultó git diff ({n}x)' }
+  git_diff: { one: 'consultó git diff', many: 'consultó git diff ({n}x)' },
+  // Q1: la memoria de Q (cuenta pedidos: recordar y olvidar los confirma el usuario).
+  q_buscar_memoria: { one: 'buscó en su memoria', many: 'buscó en su memoria ({n}x)' },
+  q_recordar: { one: 'propuso 1 recuerdo', many: 'propuso {n} recuerdos' },
+  q_olvidar: { one: 'propuso olvidar 1 recuerdo', many: 'propuso olvidar {n} recuerdos' }
 }
 
 /** "Ejecutado 1 comando, editó 2 archivos" a partir de las lineas crudas
@@ -1582,6 +1594,9 @@ interface ChatPanelProps {
   /** Espacio cubico (K2, D3): el panel no esta en la cara de frente (o el cubo esta en la vista general). Main lo
    *  trata como desenganchado: apaga el control de escritorio, el navegador y la confianza, y oculta DeepSeek. */
   spatiallyHidden?: boolean
+  /** Q1 (docs/_experiments/cubic-interface/Q1.md): 'q' = el chat de Q en el globo de la mascota. Oculta los controles
+   *  del taller (workspace, sandbox, modo plan, control de escritorio, adjuntos, menu de modelo). */
+  variant?: 'q'
 }
 
 /**
@@ -1636,8 +1651,10 @@ function ChatPanel(props: ChatPanelProps) {
     onAutoConnectResult,
     onOpenSettings,
     spatialTransformed = false,
-    spatiallyHidden = false
+    spatiallyHidden = false,
+    variant
   } = props
+  const isQ = variant === 'q'
 
   const api = useMemo(() => window.universalAgent.forPanel(panelId), [panelId])
 
@@ -3340,10 +3357,13 @@ function ChatPanel(props: ChatPanelProps) {
       agentState,
       agentRuntime,
       providerId: activeProvider?.id,
-      modelId: activeModel?.id
+      modelId: activeModel?.id,
+      turnActive,
+      toolRunning: Boolean(toolStatus),
+      listening: dictation.view.phase !== 'idle'
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [panelId, activeChat.id, activeChat.title, activeChat.workspacePath, activeChat.workspaceName, agentState, agentRuntime, activeProvider?.id, activeModel?.id])
+  }, [panelId, activeChat.id, activeChat.title, activeChat.workspacePath, activeChat.workspaceName, agentState, agentRuntime, activeProvider?.id, activeModel?.id, turnActive, toolStatus, dictation.view.phase])
 
   // Reporte de aprobaciones pendientes hacia App() -- ver ApprovalHandle.
   useEffect(() => {
@@ -3400,8 +3420,8 @@ function ChatPanel(props: ChatPanelProps) {
 
   return (
     <div
-      className={isFocused ? 'chat-panel focused' : 'chat-panel'}
-      style={{ borderLeft: `3px solid ${panelAccent}` }}
+      className={`${isFocused ? 'chat-panel focused' : 'chat-panel'}${isQ ? ' q-variant' : ''}`}
+      style={isQ ? undefined : { borderLeft: `3px solid ${panelAccent}` }}
       onMouseDown={onFocus}
       onKeyDown={event => {
         // Voz, VZ1: Ctrl+Shift+Espacio abre o cierra el microfono; Escape descarta un dictado en curso (y no gira el
@@ -3606,11 +3626,18 @@ function ChatPanel(props: ChatPanelProps) {
       <section className={dragActive ? 'chat drag-active' : 'chat'}>
         <div className="messages" ref={messagesRef} onScroll={checkScrollToBottomVisibility}>
           {currentMessages.length === 0 ? (
+            isQ ? (
+              <div className="empty-chat q-empty">
+                <h1>Hola, soy Q.</h1>
+                <p>Contame lo que necesites. Si querés que recuerde algo para la próxima, decime «acordate que…»: te pido confirmación antes de guardarlo, y todo queda en esta PC.</p>
+              </div>
+            ) : (
             <div className="empty-chat">
               <img className="empty-logo" src={amatistaLogo} alt="" />
               <h1>{activeWorkspaceName ? `Trabajar en ${activeWorkspaceName}` : activeChat.title}</h1>
               <p>Puedes chatear sin workspace y cambiar de modelo sin perder contexto.</p>
             </div>
+            )
           ) : currentMessages.map(message => (
             <div
               key={message.id}
@@ -4352,6 +4379,8 @@ export default function App() {
     function onWindowPointerDown(event: PointerEvent): void {
       const container = mascotContainerRef.current
       if (!container) return
+      // Q1: el boton de globo recibe su propio click (si se reenviara, la captura del arrastre se lo quitaria).
+      if (event.target instanceof Element && event.target.closest('.mascot-q-bubble')) return
       const rect = container.getBoundingClientRect()
       const inside = event.clientX >= rect.left && event.clientX <= rect.right &&
         event.clientY >= rect.top && event.clientY <= rect.bottom
@@ -4371,11 +4400,19 @@ export default function App() {
     function onWindowPointerUp(event: PointerEvent): void {
       const container = mascotContainerRef.current
       if (!container) return
+      if (event.target instanceof Element && event.target.closest('.mascot-q-bubble')) return
       if (container.classList.contains('mascot-dragging')) return
       const rect = container.getBoundingClientRect()
       const inside = event.clientX >= rect.left && event.clientX <= rect.right &&
         event.clientY >= rect.top && event.clientY <= rect.bottom
       if (!inside) return
+      // Q1: un click sobre el cuerpo del robot (elipse central) abre Q; fuera de el, el click sigue pasando a lo de abajo.
+      const nx = (event.clientX - (rect.left + rect.width / 2)) / (rect.width * 0.17)
+      const ny = (event.clientY - (rect.top + rect.height * 0.52)) / (rect.height * 0.42)
+      if (nx * nx + ny * ny <= 1) {
+        openQRef.current('chat')
+        return
+      }
       forwardClickToRealTarget(event.clientX, event.clientY)
     }
 
@@ -4388,6 +4425,17 @@ export default function App() {
   }, [])
 
   const [focusedPanelId, setFocusedPanelId] = useState<string | null>(null)
+  // Q1 (docs/_experiments/cubic-interface/Q1.md): el globo de Q (su chat o su memoria) junto a la mascota.
+  const [qOpen, setQOpen] = useState(false)
+  const [qView, setQView] = useState<'chat' | 'memory'>('chat')
+  const [qWorkspace, setQWorkspace] = useState<string | null>(null)
+  const [qStatus, setQStatus] = useState<PanelStatus | null>(null)
+  const openQ = (view: 'chat' | 'memory' = 'chat'): void => {
+    setQView(view)
+    setQOpen(true)
+  }
+  const openQRef = useRef(openQ)
+  openQRef.current = openQ
   const [panelStatuses, setPanelStatuses] = useState<Record<string, PanelStatus>>({})
   const [panelApprovals, setPanelApprovals] = useState<Record<string, ApprovalHandle | null>>({})
   const [panelToolApprovals, setPanelToolApprovals] = useState<Record<string, ToolApprovalHandle | null>>({})
@@ -4482,6 +4530,7 @@ export default function App() {
   // En el cubo (K2, D3), solo el del panel de frente: los de las otras caras van al aviso "Traer al frente" del cubo,
   // para no responder algo sin ver de que panel viene.
   function pickApproval<T>(byPanel: Record<string, T | null>): T | null {
+    if (qOpen && byPanel[Q_PANEL_ID]) return byPanel[Q_PANEL_ID] ?? null
     if (cubeEnabled) {
       const front = openPanels.find((_entry, index) => cube.isPanelInteractive(index))
       return front ? byPanel[front.panelId] ?? null : null
@@ -4492,6 +4541,59 @@ export default function App() {
   }
   const visibleApproval = pickApproval(panelApprovals)
   const visibleToolApproval = pickApproval(panelToolApprovals)
+
+  // Q1: modelo de Q, su chat (con su carpeta propia, que prepara main) y el estado de la mascota.
+  const qModel = findQModel(settings)
+  useEffect(() => {
+    if (!qOpen || !qModel) return
+    let cancelled = false
+    void window.universalAgent.qPrepare(qModel.provider.id, qModel.model.id).then(result => {
+      if (!cancelled) setQWorkspace(result.workspacePath)
+    })
+    return () => { cancelled = true }
+  }, [qOpen, qModel?.provider.id, qModel?.model.id])
+  const qChatSessions = useMemo((): ChatSession[] => [
+    {
+      id: Q_CHAT_ID,
+      title: Q_CHAT_TITLE,
+      workspacePath: qWorkspace ?? undefined,
+      workspaceName: 'Q',
+      providerId: qModel?.provider.id,
+      modelId: qModel?.model.id
+    },
+    ...chatSessions.filter(chat => !isQChat(chat.id))
+  ], [chatSessions, qWorkspace, qModel?.provider.id, qModel?.model.id])
+  const reader = useReader()
+  const qSpeaking = Boolean(reader.messageId && (chats[Q_CHAT_ID] ?? []).some(message => message.id === reader.messageId))
+  const [qCelebrating, setQCelebrating] = useState(false)
+  const qWasActiveRef = useRef(false)
+  useEffect(() => {
+    const active = Boolean(qStatus?.turnActive)
+    if (qWasActiveRef.current && !active && qStatus?.agentState !== 'error') {
+      setQCelebrating(true)
+      const timer = window.setTimeout(() => setQCelebrating(false), 2500)
+      qWasActiveRef.current = active
+      return () => window.clearTimeout(timer)
+    }
+    qWasActiveRef.current = active
+  }, [qStatus?.turnActive, qStatus?.agentState])
+  const qMascotState: string | null = qStatus?.listening ? 'listening'
+    : qStatus?.toolRunning ? 'working'
+      : qStatus?.turnActive ? 'thinking'
+        : qSpeaking ? 'speaking'
+          : qStatus?.agentState === 'error' && qOpen ? 'scared'
+            : qCelebrating ? 'happy'
+              : null
+  useEffect(() => {
+    window.__mascotHold = Boolean(qMascotState)
+    window.Mascot?.setState(qMascotState ?? 'idle')
+  }, [qMascotState])
+  // Al abrir el chat de Q, el foco va a su composer.
+  useEffect(() => {
+    if (!qOpen || qView !== 'chat' || !qWorkspace) return
+    const timer = window.setTimeout(() => document.querySelector<HTMLTextAreaElement>('.q-drawer .composer textarea')?.focus(), 60)
+    return () => window.clearTimeout(timer)
+  }, [qOpen, qView, qWorkspace])
 
   useEffect(() => {
     void bootstrap()
@@ -5921,8 +6023,10 @@ export default function App() {
     setSettings(next)
 
     let bootChatId: string
-    if (storedChats.sessions.length > 0) {
-      const restored = storedChats.sessions.map(chat => ({
+    // Q1: el chat de Q vive en el globo de la mascota, nunca en la lista de chats ni en un panel del taller.
+    const workshopChats = storedChats.sessions.filter(chat => !isQChat(chat.id))
+    if (workshopChats.length > 0) {
+      const restored = workshopChats.map(chat => ({
         id: chat.id,
         title: chat.title,
         workspacePath: chat.workspacePath,
@@ -5941,7 +6045,7 @@ export default function App() {
       ))
       bootChatId = BOOT_CHAT_ID && restored.some(chat => chat.id === BOOT_CHAT_ID)
         ? BOOT_CHAT_ID
-        : storedChats.sessions[0].id
+        : workshopChats[0].id
 
       // Migracion: chats creados antes de que todo chat quedara atado a un
       // workspace desde su nacimiento (modelo viejo, "chat sin workspace").
@@ -5999,7 +6103,69 @@ export default function App() {
           involucrado. */}
       <div className="mascot-container" ref={mascotContainerRef}>
         <canvas id="mascot-canvas" />
+        <button
+          type="button"
+          className={qOpen ? 'mascot-q-bubble active' : 'mascot-q-bubble'}
+          aria-label={qOpen ? 'Cerrar Q' : 'Hablar con Q'}
+          title={qOpen ? 'Cerrar Q' : 'Hablar con Q (o click en el robot)'}
+          aria-expanded={qOpen}
+          onClick={() => (qOpen ? setQOpen(false) : openQ('chat'))}
+        >
+          Q
+        </button>
       </div>
+
+      {qOpen && (
+        <QDrawer
+          view={qView}
+          onViewChange={setQView}
+          onClose={() => setQOpen(false)}
+          modelLabel={qModelLabel(qModel)}
+          busy={Boolean(qStatus?.turnActive)}
+        >
+          {qView === 'memory' ? (
+            <QMemoryView />
+          ) : !qModel ? (
+            <div className="q-setup">
+              <p>Elegí con qué modelo piensa Q. Su memoria y su conversación quedan en esta PC; a ese modelo le llegan tus mensajes a Q y los recuerdos relevantes.</p>
+              <QModelPicker settings={settings} mutateSettings={mutateSettings} />
+            </div>
+          ) : !qWorkspace ? (
+            <p className="q-setup">Preparando a Q…</p>
+          ) : (
+            <ChatPanel
+              key={`${qModel.provider.id}::${qModel.model.id}`}
+              variant="q"
+              panelId={Q_PANEL_ID}
+              panelIndex={0}
+              chatId={Q_CHAT_ID}
+              chatSessions={qChatSessions}
+              setChatSessions={setChatSessions}
+              chats={chats}
+              setChats={setChats}
+              settings={settings}
+              defaultWorkspace={defaultWorkspace}
+              codexAccountConnected={codexAccount.connected}
+              cliStatus={cliStatus}
+              isFocused
+              canClose={false}
+              catalogChangeSignal={catalogChangeSignal}
+              onFocus={() => undefined}
+              onClose={() => setQOpen(false)}
+              onAddPanelForThisChat={() => undefined}
+              onOpenImage={setImagePreview}
+              onContextMenuRequest={setContextMenu}
+              onWorkspaceConnected={() => undefined}
+              onStatusChange={(_panelId, status) => setQStatus(status)}
+              onApprovalChange={(panelId, handle) => setPanelApprovals(current => ({ ...current, [panelId]: handle }))}
+              onToolApprovalChange={(panelId, handle) => setPanelToolApprovals(current => ({ ...current, [panelId]: handle }))}
+              autoConnectRequestId={null}
+              onAutoConnectResult={() => undefined}
+              onOpenSettings={() => setSettingsOpen(true)}
+            />
+          )}
+        </QDrawer>
+      )}
 
       {imagePreview && (
         <div className="image-viewer" onClick={() => setImagePreview(null)}>
@@ -6134,7 +6300,7 @@ export default function App() {
 
         <div className="sidebar-scroll">
           <div className="section-label">CHATS</div>
-          {buildChatRows(chatSessions).map(({ chat, depth }) => {
+          {buildChatRows(chatSessions.filter(chat => !isQChat(chat.id))).map(({ chat, depth }) => {
             const openEntry = openPanels.find(entry => entry.chatId === chat.id)
             const isFocusedChat = Boolean(openEntry && openEntry.panelId === focusedPanelId)
             const rowClassName = [
@@ -6947,6 +7113,27 @@ export default function App() {
                       <button onClick={() => void purgeTasklessRunEvents()}>Borrar ahora el registro de turnos sin tarea</button>
                     </div>
                   </>
+                )}
+              </section>
+
+              <section className="settings-section">
+                <button className="settings-section-toggle" onClick={() => toggleSettingsSection('q')}>
+                  <h3>Q (asistente personal)</h3>
+                  <span className={expandedSettingsSections.has('q') ? 'settings-section-chevron expanded' : 'settings-section-chevron'}>›</span>
+                </button>
+                {expandedSettingsSections.has('q') && (
+                  <div className="q-settings">
+                    <p className="settings-hint">
+                      Q es la mascota: tu interlocutor personal, con una memoria que persiste entre conversaciones. Su
+                      memoria vive en esta PC; a su modelo le llegan tus mensajes a Q y solo los recuerdos relevantes para
+                      cada uno. Los paneles del taller nunca ven tu memoria. Q no trabaja sobre archivos ni comandos.
+                    </p>
+                    <QModelPicker settings={settings} mutateSettings={mutateSettings} />
+                    <div className="settings-actions-row">
+                      <button onClick={() => { setSettingsOpen(false); openQ('chat') }}>Hablar con Q</button>
+                      <button onClick={() => { setSettingsOpen(false); openQ('memory') }}>Ver la memoria de Q</button>
+                    </div>
+                  </div>
                 )}
               </section>
 

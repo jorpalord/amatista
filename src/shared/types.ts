@@ -241,6 +241,8 @@ export interface RuntimeContextEnvelope {
    *  turno" que agentsMd. undefined = chat sin preset aplicado, sin cambio
    *  de comportamiento. */
   personaText?: string
+  /** Q1: encabezado del bloque de personaText. Ausente = el de los presets; el chat de Q usa el suyo (no es un preset). */
+  personaLabel?: string
   /** Sistema de skills (docs/_arch/verify_skills_design.md): catalogo
    *  NIVEL 1 (solo nombre+descripcion, nunca el cuerpo completo -- eso es
    *  nivel 2, via la tool load_skill) -- mismo criterio de "2 puntos de
@@ -723,6 +725,9 @@ export interface AppSettings {
   }
   /** Voz, VZ1: preferencias de dictado y lectura (no son secretos; la key de ElevenLabs va en `integrations`). */
   voice?: VoiceSettings
+  /** Q1: con que conexion y modelo piensa Q (el asistente personal). Ausente = Q sin modelo (pide elegir uno). */
+  qProviderId?: string
+  qModelId?: string
   /** Presets simples (docs/_arch/verify_simple_presets_design.md): sin
    *  credenciales, sin composicion dinamica de plugins ni filtrado de
    *  tools -- solo nombre + texto de persona/instruccion + provider/modelo

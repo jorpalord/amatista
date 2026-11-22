@@ -5,6 +5,7 @@ import { listComposedToolDefinitions } from './composed-tools'
 import type { McpManager } from './mcp-client'
 import { kindFromHttpStatus, RunFailure } from './run-error'
 import type { ChatAttachment, ConversationMessage, ProviderProfile, RuntimeContextEnvelope, SandboxMode } from '../shared/types'
+import { Q_TOOL_DEFINITIONS } from './q-assistant'
 
 export type ApiAgentKind = 'foundry' | 'gemini-api' | 'anthropic-api' | 'openai-chat'
 
@@ -80,6 +81,9 @@ interface ConfigureOptions {
    *  (updatePlanModeActive(), no solo al conectar) -- a diferencia de los 2
    *  campos de arriba, este SI cambia a mitad de conexion. */
   planModeActive?: boolean
+  /** Q1 (docs/_experiments/cubic-interface/Q1.md): 'q' en el chat de Q. Su catalogo es SOLO su memoria personal
+   *  (ni herramientas del taller, ni MCP, ni recetas). */
+  assistantRole?: 'q'
 }
 
 export interface ApiAgentResult {
@@ -741,7 +745,7 @@ function memoryBlockText(context?: RuntimeContextEnvelope): string {
   // documentada arriba para AGENTS.md/topics/summary/todos/modo plan.
   const personaText = context.personaText?.trim()
   if (personaText) {
-    parts.push('Persona/instruccion de este chat (preset elegido al crearlo):')
+    parts.push(context.personaLabel ?? 'Persona/instruccion de este chat (preset elegido al crearlo):')
     parts.push(personaText)
   }
   if (agentsMd) {
@@ -1278,6 +1282,8 @@ export class ApiAgentRuntime extends EventEmitter {
    *  -- ningun otro consumidor real depende de que el catalogo sea
    *  siempre completo. */
   private toolCatalog(): ToolDefinition[] {
+    // Q1: Q solo ve su memoria. El ejecutor (toolRegistry.execute) lo vuelve a comprobar al ejecutar.
+    if (this.config?.assistantRole === 'q') return [...Q_TOOL_DEFINITIONS]
     const excluded = (process.env.AMATISTA_EXCLUDED_TOOLS ?? '')
       .split(',')
       .map(name => name.trim())

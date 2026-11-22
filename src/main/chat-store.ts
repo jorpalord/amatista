@@ -13,6 +13,7 @@ import type {
   TodoItem,
   TodoList
 } from '../shared/types'
+import { isQChat, Q_CHAT_ID } from '../shared/q-assistant'
 
 let database: DatabaseSync | null = null
 /** E1.6: la base se cerro al salir de la app; no se vuelve a abrir en este proceso. */
@@ -327,10 +328,10 @@ function parseCrossWindow(value: string | null): CrossWindowMeta | undefined {
 export function findChatSessionByTitle(title: string): { id: string; providerId?: string; modelId?: string } | null {
   const row = db().prepare(`
     SELECT id, provider_id, model_id FROM chat_sessions
-    WHERE title = ? COLLATE NOCASE AND deleted_at IS NULL
+    WHERE title = ? COLLATE NOCASE AND deleted_at IS NULL AND id <> ?
     ORDER BY updated_at DESC
     LIMIT 1
-  `).get(title.trim()) as { id: string; provider_id: string | null; model_id: string | null } | undefined
+  `).get(title.trim(), Q_CHAT_ID) as { id: string; provider_id: string | null; model_id: string | null } | undefined
   if (!row) return null
   return {
     id: row.id,
@@ -366,6 +367,8 @@ export function panelAliasForTitle(title: string): string | null {
  *  borrado): sin evidencia real de que SEA el principal, no se le da el
  *  beneficio de la duda. */
 export function isPrincipalChat(chatId: string): boolean {
+  // Q1: Q no orquesta el taller en esta fase (Q2 lo hara con sus propias reglas).
+  if (isQChat(chatId)) return false
   const row = db().prepare('SELECT title FROM chat_sessions WHERE id = ?').get(chatId) as { title: string } | undefined
   if (!row) return false
   return panelAliasForTitle(row.title) === null
@@ -454,10 +457,10 @@ export interface ChatSessionForDiscovery {
 export function listChatSessionsForWindowDiscovery(): ChatSessionForDiscovery[] {
   const rows = db().prepare(`
     SELECT id, title, provider_id, model_id FROM chat_sessions
-    WHERE deleted_at IS NULL
+    WHERE deleted_at IS NULL AND id <> ?
     ORDER BY updated_at DESC
     LIMIT ${WINDOW_DISCOVERY_LIMIT}
-  `).all() as Array<{ id: string; title: string; provider_id: string | null; model_id: string | null }>
+  `).all(Q_CHAT_ID) as Array<{ id: string; title: string; provider_id: string | null; model_id: string | null }>
   return rows.map(row => ({
     id: row.id,
     title: row.title,

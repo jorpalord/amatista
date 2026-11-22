@@ -196,8 +196,16 @@ export function formatToolDoneStep(params: Record<string, unknown>): string {
 
 /** E1.5: estado "herramienta en curso" (`item/toolCall/status` con phase 'start'). Misma logica que el renderer usaba
  *  inline; main lo guarda para la foto al reconectar. */
+/** Q1: la memoria de Q, en palabras (recordar y olvidar esperan la confirmacion del usuario). */
+const Q_TOOL_STATUS: Record<string, string> = {
+  q_buscar_memoria: 'Buscando en la memoria',
+  q_recordar: 'Esperando que confirmes el recuerdo',
+  q_olvidar: 'Esperando que confirmes el olvido'
+}
+
 export function formatToolRunningStatus(params: Record<string, unknown>): string {
   const toolName = asString(params.name) || 'tool'
+  if (Q_TOOL_STATUS[toolName]) return Q_TOOL_STATUS[toolName]
   const target = toolCallTargetLabel(params)
   return target ? `Ejecutando: ${toolName} (${target})` : `Ejecutando: ${toolName}`
 }

@@ -60,6 +60,9 @@ interface StoredSettings {
   layoutMode?: 'grid' | 'cube'
   /** Voz, VZ1: preferencias de dictado y lectura (plano, no es secreto; la key de ElevenLabs va cifrada aparte). */
   voice?: AppSettings['voice']
+  /** Q1: modelo de Q (plano, no es secreto). */
+  qProviderId?: string
+  qModelId?: string
 }
 
 /** Fase 14: descarta cualquier valor invalido (no numerico, 0, negativo,
@@ -301,7 +304,9 @@ export function loadSettings(): AppSettings {
     browserControlAcknowledged: stored.browserControlAcknowledged ?? false,
     deepseekPwaAcknowledged: stored.deepseekPwaAcknowledged ?? false,
     layoutMode: stored.layoutMode === 'cube' ? 'cube' : 'grid',
-    voice: stored.voice && typeof stored.voice === 'object' ? stored.voice : undefined
+    voice: stored.voice && typeof stored.voice === 'object' ? stored.voice : undefined,
+    qProviderId: typeof stored.qProviderId === 'string' ? stored.qProviderId : undefined,
+    qModelId: typeof stored.qModelId === 'string' ? stored.qModelId : undefined
   }
 }
 
@@ -377,7 +382,9 @@ export function saveSettings(settings: AppSettings): void {
     browserControlAcknowledged: settings.browserControlAcknowledged ?? false,
     deepseekPwaAcknowledged: settings.deepseekPwaAcknowledged ?? false,
     layoutMode: settings.layoutMode === 'cube' ? 'cube' : 'grid',
-    voice: settings.voice
+    voice: settings.voice,
+    qProviderId: settings.qProviderId,
+    qModelId: settings.qModelId
   }
 
   writeFileSync(settingsPath(), JSON.stringify(stored, null, 2), 'utf8')

@@ -122,7 +122,10 @@ export function registerSettingsIpc(): void {
     // Espacio cubico (K1): preferencia de vista, la escribe solo el interruptor de la barra superior.
     layoutMode: 'renderer',
     // Voz, VZ1: preferencias de dictado y lectura, las escribe solo Configuracion > Voz.
-    voice: 'renderer'
+    voice: 'renderer',
+    // Q1: el modelo de Q lo elige solo Configuracion > Q.
+    qProviderId: 'renderer',
+    qModelId: 'renderer'
   }
 
   /** Asignacion generica campo por campo -- una funcion aparte (en vez de

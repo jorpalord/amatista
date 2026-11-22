@@ -115,6 +115,24 @@ Nota técnica: el reconocimiento de voz del navegador (`webkitSpeechRecognition`
 
 **En VR y lentes:** la voz viaja por el mismo puente remoto (E5). Si el visor o los lentes transcriben en el dispositivo, mandan texto; si no, mandan audio y la PC transcribe. Se decide en X1 con pruebas reales.
 
+## 4d. Q, el asistente personal (pedido del usuario, 2026-11-22)
+
+La mascota Q deja de ser decorativa: es **el anfitrión**, el intermediario entre el usuario y los modelos de Amatista, con
+una memoria personal que persiste entre conversaciones. Los paneles son **el taller**. Viene de revisar OpenJarvis
+(Stanford): se toman sus ideas (memoria en SQLite con FTS5, conectores, programador, voz), no su pila (Python, Rust,
+Ollama, sus propias reglas de herramientas). Encaja con XR y lentes: ahí se le habla a uno, no a cuatro paneles.
+
+Decisiones del usuario (2026-11-22):
+1. Q piensa con un modelo elegido en Configuración, entre los que Amatista controla herramienta por herramienta (API o
+   Claude Code por suscripción).
+2. Recuerdos solo cuando el usuario lo pide o Q los propone y el usuario confirma (la extracción automática queda para
+   después).
+3. Los paneles del taller nunca ven la memoria: solo lo que Q les pase al delegar.
+4. En esta rama.
+
+Reglas: Q nunca aprueba nada por el usuario (las aprobaciones de los paneles le llegan al usuario directo); la memoria
+vive en la PC y nunca guarda credenciales; al modelo de Q le llegan solo los recuerdos relevantes, marcados como datos.
+
 ## 5. Incrementos
 
 | Id | Qué | Prueba |
@@ -130,6 +148,8 @@ Nota técnica: el reconocimiento de voz del navegador (`webkitSpeechRecognition`
 | VZ2 | Modo conversación: turnos hablados, interrupción de la lectura, "detener" cancela el turno, resumen hablado de respuestas largas | Interrumpir corta la lectura; "detener" cancela con el mismo mecanismo que el botón |
 | VZ3 | Comandos de voz para el cubo (§4c, mismas intenciones) | Ningún comando de voz aprueba nada |
 | VZ4 | Voz en visores y lentes por el puente remoto (después de X2) | Mismas reglas que E5 |
+| Q1 | (**hecho**, 2026-11-22: [Q1.md](Q1.md)) Q, el asistente personal (§4d): chat de Q en la mascota, modelo propio, memoria personal (buscar, recordar y olvidar con confirmación; vista para ver, editar, borrar y exportar) | Q no usa herramientas del taller ni el taller su memoria; cada recuerdo se confirma; nada de la memoria sale salvo los recuerdos relevantes al modelo de Q |
+| Q2 | Q delega al taller: ve los paneles, delega con aprobación pasando el contexto mínimo y resume el resultado con enlace al panel | Q nunca aprueba por el usuario; cada delegación pide aprobación |
 | X1 | Investigación XR: WebXR en Electron; navegadores de visores; lentes como monitor | Informe con pruebas reales, sin promesas |
 | X2 | Cliente XR mínimo **de solo lectura** sobre el puente remoto (necesita E5.1 y E5.2) | Ver los paneles y su estado en el visor |
 | X3 | Interacción en XR (intenciones de §4.1) con las reglas de E5 (aprobaciones blandas sí, duras no) | Las mismas pruebas de E5.3/E5.5, desde el visor |

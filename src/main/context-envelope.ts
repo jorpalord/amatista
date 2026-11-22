@@ -68,7 +68,7 @@ export function formatContextEnvelope(envelope: RuntimeContextEnvelope): string 
   // mas abajo -- esto es identidad estatica, no estado de tareas.
   const personaText = envelope.personaText?.trim()
   if (personaText) {
-    lines.push('', 'Persona/instruccion de este chat (preset elegido al crearlo):', personaText)
+    lines.push('', envelope.personaLabel ?? 'Persona/instruccion de este chat (preset elegido al crearlo):', personaText)
   }
 
   // Fase 7: AGENTS.md va PRIMERO de todo el bloque de memoria/contexto —

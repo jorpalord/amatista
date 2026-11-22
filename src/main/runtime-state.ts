@@ -54,6 +54,8 @@ import type {
   SandboxMode,
   ToolApprovalKind
 } from '../shared/types'
+import { qPersonaText } from './q-assistant'
+import { isQChat } from '../shared/q-assistant'
 
 /** E5.0: una aprobacion pendiente con su tipo. `allowTrust` sale del tipo (solo 'session') y se guarda aparte para
  *  que el handler de respuesta lo compruebe sin volver a derivarlo. */
@@ -1542,7 +1544,10 @@ export function buildRuntimeContext(payload: {
   // condicion que summaryState/todos de arriba -- fijado UNA vez al crear
   // el chat, releido aca (barato, misma fila) pero NUNCA recalculado ni
   // reescrito en este flujo.
-  const personaText = payload.chatId ? getPersonaText(payload.chatId) : undefined
+  // Q1: el chat de Q lleva su persona y los recuerdos relevantes para ESTE mensaje (recalculados en cada turno).
+  const personaText = isQChat(payload.chatId)
+    ? qPersonaText(payload.text)
+    : payload.chatId ? getPersonaText(payload.chatId) : undefined
   // Sistema de skills (docs/_arch/verify_skills_design.md): catalogo nivel
   // 1, escaneado real por workspace (skill-manager.ts ya cachea con
   // invalidacion por firma real, barato llamarlo en cada turno). NO
@@ -1566,6 +1571,7 @@ export function buildRuntimeContext(payload: {
     topics: summaryState?.topics,
     todos: todos.length > 0 ? todos : undefined,
     personaText,
+    ...(isQChat(payload.chatId) ? { personaLabel: 'Quién sos y lo que recordás del usuario (Q, su asistente personal):' } : {}),
     skills: skills.length > 0 ? skills : undefined,
     planModeActive: payload.planModeActive,
     planModeEnforced: payload.planModeEnforced,

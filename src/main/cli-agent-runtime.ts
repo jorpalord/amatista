@@ -103,6 +103,9 @@ interface ConfigureOptions {
    * riesgo distinto ya confirmado en el diseño).
    */
   browserControlActive: boolean
+  /** Q1 (docs/_experiments/cubic-interface/Q1.md): 'q' en el chat de Q. Claude Code ve SOLO el servidor MCP de Q
+   *  (su memoria), con las herramientas propias del CLI bloqueadas. */
+  assistantRole?: 'q'
 }
 
 export interface CliAgentResult {
@@ -362,6 +365,27 @@ function mcpLspServerSpawnSpec(
   }
 }
 
+function mcpQServerScriptPath(): string | null {
+  const appPath = app.getAppPath()
+  const base = appPath.includes('app.asar') ? appPath.replace('app.asar', 'app.asar.unpacked') : appPath
+  const entry = path.join(base, 'out', 'main', 'mcp-q-server.cjs')
+  return existsSync(entry) ? entry : null
+}
+
+/** Q1: servidor MCP de Q (solo memoria). Mismo pipe por proceso que el de LSP. */
+function mcpQServerSpawnSpec(panelId: string): { command: string; args: string[]; env: Record<string, string> } | null {
+  const scriptPath = mcpQServerScriptPath()
+  if (!scriptPath) return null
+  return {
+    command: process.execPath,
+    args: [scriptPath],
+    env: { ELECTRON_RUN_AS_NODE: '1', AMATISTA_PANEL_ID: panelId, AMATISTA_MCP_PIPE: MCP_APPROVAL_PIPE_PATH }
+  }
+}
+
+/** Q1: herramientas propias de Claude Code que el chat de Q nunca usa (no trabaja sobre archivos ni la web). */
+export const Q_CLAUDE_BLOCKED_TOOLS = ['Bash', 'Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Task', 'Read', 'Glob', 'Grep', 'LS']
+
 export class CliAgentRuntime extends EventEmitter {
   private config: ConfigureOptions | null = null
   private sessionId?: string
@@ -511,10 +535,30 @@ export class CliAgentRuntime extends EventEmitter {
     return env
   }
 
+  /** `--mcp-config` del turno. Q1: el chat de Q usa SOLO su servidor (amatista-q) y `--strict-mcp-config`, asi no
+   *  ve ningun MCP del usuario ni el de LSP del taller. */
+  private claudeMcpArgs(): string[] {
+    if (!this.config) return []
+    if (this.config.assistantRole === 'q') {
+      const qSpec = mcpQServerSpawnSpec(this.config.panelId)
+      return qSpec ? ['--mcp-config', JSON.stringify({ mcpServers: { 'amatista-q': qSpec } }), '--strict-mcp-config'] : ['--strict-mcp-config']
+    }
+    const mcpSpec = mcpLspServerSpawnSpec(this.config.workspace, this.config.panelId, this.config.isPrincipalChat, this.config.computerUseActive, this.config.browserControlActive)
+    return mcpSpec ? ['--mcp-config', JSON.stringify({ mcpServers: { 'amatista-lsp': mcpSpec } })] : []
+  }
+
   private permissionArgs(): string[] {
     if (!this.config) return []
 
     if (this.config.kind === 'claude') {
+      // Q1: solo su memoria (servidor amatista-q); todo lo demas del CLI, bloqueado. Sin modo plan: Q conversa.
+      if (this.config.assistantRole === 'q') {
+        return [
+          '--permission-mode', 'default',
+          '--allowedTools', 'mcp__amatista-q__q_buscar_memoria', 'mcp__amatista-q__q_recordar', 'mcp__amatista-q__q_olvidar',
+          '--disallowedTools', ...Q_CLAUDE_BLOCKED_TOOLS
+        ]
+      }
       if (this.config.sandbox === 'danger-full-access') return ['--dangerously-skip-permissions']
 
       // Fix real del gate de permisos (docs/_arch/verify_claude_permission_
@@ -672,8 +716,7 @@ export class CliAgentRuntime extends EventEmitter {
     // que el usuario ya tenga configurado por su cuenta -- claude mcp add,
     // .mcp.json de su proyecto -- nunca lo reemplaza). Sin bloquear el
     // turno si el bundle no existe todavia (mcpLspServerSpawnSpec() null).
-    const mcpSpec = mcpLspServerSpawnSpec(this.config.workspace, this.config.panelId, this.config.isPrincipalChat, this.config.computerUseActive, this.config.browserControlActive)
-    if (mcpSpec) args.push('--mcp-config', JSON.stringify({ mcpServers: { 'amatista-lsp': mcpSpec } }))
+    args.push(...this.claudeMcpArgs())
 
     if (this.config.model.trim()) args.push('--model', this.config.model.trim())
     // Bug real encontrado en la verificacion en vivo (no anticipado en el
@@ -823,8 +866,7 @@ export class CliAgentRuntime extends EventEmitter {
 
     // Servidor MCP de LSP: mismo mecanismo que sendClaude() (sin imagenes)
     // de arriba -- ver el comentario completo ahi.
-    const mcpSpec = mcpLspServerSpawnSpec(this.config.workspace, this.config.panelId, this.config.isPrincipalChat, this.config.computerUseActive, this.config.browserControlActive)
-    if (mcpSpec) args.push('--mcp-config', JSON.stringify({ mcpServers: { 'amatista-lsp': mcpSpec } }))
+    args.push(...this.claudeMcpArgs())
 
     if (this.config.model.trim()) args.push('--model', this.config.model.trim())
     // Mismo bug real que sendClaude() de arriba -- --resume nunca funciona

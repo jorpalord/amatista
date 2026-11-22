@@ -23,6 +23,7 @@ import { registerModel3DProtocolScheme } from './model-3d-reader'
 import { waitForProcessTreeKills } from './process-tree'
 import { registerRemoteAccessIpc } from './ipc-remote-access'
 import { installMediaPermissionGuard, registerVoiceIpc, stopVoice } from './ipc-voice'
+import { registerQIpc } from './ipc-q'
 import { stopRemoteAccess } from './remote-server'
 import { closeChatDatabase } from './chat-store'
 import { purgeTasklessRunEvents, recoverInterruptedRuns, RUN_EVENTS_RETENTION_DAYS } from './run-store'
@@ -76,6 +77,7 @@ registerGeminiCatalogIpc()
 // arranca solo: esta apagado en cada inicio y se enciende a mano desde Configuracion, con consentimiento previo.
 registerRemoteAccessIpc()
 registerVoiceIpc()
+registerQIpc()
 
 app.whenReady().then(() => {
   // Reintegracion de claude-cli: preferSubscriptionFallback=true SOLO al
