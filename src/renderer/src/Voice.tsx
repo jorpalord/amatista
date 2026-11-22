@@ -50,6 +50,68 @@ class AmatistaPcmCapture extends AudioWorkletProcessor {
 registerProcessor('amatista-pcm-capture', AmatistaPcmCapture)
 `
 
+export interface OpenMicrophone {
+  sampleRate: number
+  /** Corta las pistas (se apaga el indicador del sistema) y suelta el grafo de audio. */
+  stop: () => void
+}
+
+/** Abre el microfono (solo audio) y entrega cada tramo a la frecuencia del sistema. Lo usan el dictado y VZ2. */
+export async function openMicrophone(onFrame: (data: Float32Array) => void): Promise<OpenMicrophone> {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    video: false
+  })
+  let context: AudioContext | null = null
+  try {
+    context = new AudioContext()
+    const source = context.createMediaStreamSource(stream)
+    const sink = context.createGain()
+    sink.gain.value = 0
+    sink.connect(context.destination)
+    let capture: AudioNode
+    try {
+      const url = URL.createObjectURL(new Blob([WORKLET_SOURCE], { type: 'application/javascript' }))
+      try {
+        await context.audioWorklet.addModule(url)
+      } finally {
+        URL.revokeObjectURL(url)
+      }
+      const worklet = new AudioWorkletNode(context, 'amatista-pcm-capture', { channelCount: 1, channelCountMode: 'explicit' })
+      worklet.port.onmessage = event => onFrame(event.data as Float32Array)
+      capture = worklet
+    } catch {
+      // Sin AudioWorklet: el procesador clasico (mismo resultado, en el hilo principal).
+      const processor = context.createScriptProcessor(4096, 1, 1)
+      processor.onaudioprocess = event => onFrame(event.inputBuffer.getChannelData(0).slice(0))
+      capture = processor
+    }
+    source.connect(capture)
+    capture.connect(sink)
+    if (context.state === 'suspended') await context.resume()
+    const opened = context
+    const nodes = [source, capture, sink]
+    return {
+      sampleRate: opened.sampleRate,
+      stop: () => {
+        stream.getTracks().forEach(track => track.stop())
+        for (const node of nodes) {
+          try {
+            node.disconnect()
+          } catch {
+            // ya desconectado
+          }
+        }
+        void opened.close().catch(() => undefined)
+      }
+    }
+  } catch (error) {
+    stream.getTracks().forEach(track => track.stop())
+    void context?.close()
+    throw error
+  }
+}
+
 /** Graba el microfono a la frecuencia del sistema; `snapshot()` lo entrega como WAV de 16 kHz (solo en memoria). */
 export class DictationRecorder {
   private chunks: Float32Array[] = []
@@ -58,57 +120,17 @@ export class DictationRecorder {
   level = 0
   peak = 0
 
-  private constructor(
-    private readonly stream: MediaStream,
-    private readonly context: AudioContext,
-    private readonly nodes: AudioNode[]
-  ) {}
+  private constructor(private readonly mic: OpenMicrophone) {}
 
   get durationMs(): number {
-    return (this.samples / this.context.sampleRate) * 1000
+    return (this.samples / this.mic.sampleRate) * 1000
   }
 
   static async start(): Promise<DictationRecorder> {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      video: false
-    })
-    let context: AudioContext | null = null
-    try {
-      context = new AudioContext()
-      const source = context.createMediaStreamSource(stream)
-      const sink = context.createGain()
-      sink.gain.value = 0
-      sink.connect(context.destination)
-      let recorder: DictationRecorder | null = null
-      const push = (data: Float32Array): void => recorder?.push(data)
-      let capture: AudioNode
-      try {
-        const url = URL.createObjectURL(new Blob([WORKLET_SOURCE], { type: 'application/javascript' }))
-        try {
-          await context.audioWorklet.addModule(url)
-        } finally {
-          URL.revokeObjectURL(url)
-        }
-        const worklet = new AudioWorkletNode(context, 'amatista-pcm-capture', { channelCount: 1, channelCountMode: 'explicit' })
-        worklet.port.onmessage = event => push(event.data as Float32Array)
-        capture = worklet
-      } catch {
-        // Sin AudioWorklet: el procesador clasico (mismo resultado, en el hilo principal).
-        const processor = context.createScriptProcessor(4096, 1, 1)
-        processor.onaudioprocess = event => push(event.inputBuffer.getChannelData(0).slice(0))
-        capture = processor
-      }
-      source.connect(capture)
-      capture.connect(sink)
-      recorder = new DictationRecorder(stream, context, [source, capture, sink])
-      if (context.state === 'suspended') await context.resume()
-      return recorder
-    } catch (error) {
-      stream.getTracks().forEach(track => track.stop())
-      void context?.close()
-      throw error
-    }
+    let recorder: DictationRecorder | null = null
+    const mic = await openMicrophone(data => recorder?.push(data))
+    recorder = new DictationRecorder(mic)
+    return recorder
   }
 
   private push(data: Float32Array): void {
@@ -119,25 +141,30 @@ export class DictationRecorder {
   }
 
   snapshot(): Uint8Array {
-    return encodeWav(resampleTo16k(joinChunks(this.chunks), this.context.sampleRate))
+    return encodeWav(resampleTo16k(joinChunks(this.chunks), this.mic.sampleRate))
   }
 
   /** Corta el microfono y suelta el audio. */
   stop(): void {
-    this.stream.getTracks().forEach(track => track.stop())
-    for (const node of this.nodes) {
-      try {
-        node.disconnect()
-      } catch {
-        // ya desconectado
-      }
-    }
-    void this.context.close().catch(() => undefined)
+    this.mic.stop()
     this.chunks = []
   }
 }
 
-function micErrorText(error: unknown): string {
+// VZ2: un solo uso del microfono a la vez en toda la ventana. Quien lo abre (un dictado o una conversacion) avisa, y
+// los demas se cierran: una conversacion abierta en otro panel no puede escuchar (ni mandar) lo que se dicta aca.
+const micClaimListeners = new Set<(owner: object) => void>()
+
+export function onMicClaimed(listener: (owner: object) => void): () => void {
+  micClaimListeners.add(listener)
+  return () => micClaimListeners.delete(listener)
+}
+
+export function claimMic(owner: object): void {
+  micClaimListeners.forEach(listener => listener(owner))
+}
+
+export function micErrorText(error: unknown): string {
   const name = error instanceof DOMException ? error.name : ''
   if (name === 'NotAllowedError' || name === 'SecurityError') return 'Sin permiso para usar el micrófono (Windows: Configuración > Privacidad > Micrófono).'
   if (name === 'NotFoundError' || name === 'OverconstrainedError') return 'No se encontró ningún micrófono.'
@@ -179,6 +206,7 @@ export function useDictation(onText: (text: string) => void, blocked: boolean): 
   const partialInFlight = useRef(false)
   const pendingFinish = useRef(false)
   const hitMax = useRef(false)
+  const micOwner = useRef({})
   const onTextRef = useRef(onText)
   onTextRef.current = onText
   const blockedRef = useRef(blocked)
@@ -242,6 +270,7 @@ export function useDictation(onText: (text: string) => void, blocked: boolean): 
     const id = ++session.current
     pendingFinish.current = false
     hitMax.current = false
+    claimMic(micOwner.current) // VZ2: una conversacion abierta en otro panel se cierra
     stopReading()
     phase.current = 'starting'
     setView({ ...IDLE_VIEW, phase: 'starting' })
@@ -297,6 +326,10 @@ export function useDictation(onText: (text: string) => void, blocked: boolean): 
   useEffect(() => {
     if (blocked) cancel()
   }, [blocked, cancel])
+  // VZ2: si otro panel abre el microfono (dictado o conversacion), este dictado se descarta.
+  useEffect(() => onMicClaimed(owner => {
+    if (owner !== micOwner.current) cancel()
+  }), [cancel])
   useEffect(() => () => {
     session.current++
     release()
@@ -399,9 +432,25 @@ const readerListeners = new Set<() => void>()
 let readToken = 0
 let currentAudio: HTMLAudioElement | null = null
 
+// VZ2: lo que se leyo ultimo y desde cuando suena, para interrumpir la lectura y reconocer su eco en el microfono.
+let lastSpokenText = ''
+let speakingSince: number | null = null
+let readingEndedAt = Number.NEGATIVE_INFINITY
+
 function setReader(next: ReaderState): void {
+  if (next.status === 'speaking' && readerState.status !== 'speaking') speakingSince = performance.now()
+  if (next.status !== 'speaking' && readerState.status === 'speaking') {
+    speakingSince = null
+    readingEndedAt = performance.now()
+  }
   readerState = next
   readerListeners.forEach(listener => listener())
+}
+
+/** VZ2: si suena una lectura (y hace cuanto), cuanto hace que termino la ultima y que texto era. */
+export function readingSnapshot(): { speakingMs: number | null; msSinceEnd: number; lastSpokenText: string } {
+  const now = performance.now()
+  return { speakingMs: speakingSince === null ? null : now - speakingSince, msSinceEnd: now - readingEndedAt, lastSpokenText }
 }
 
 export function useReader(): ReaderState {
@@ -513,6 +562,7 @@ export async function readAloud(messageId: string, markdown: string, voice?: Voi
   const token = ++readToken
   const chunks = splitForSpeech(speakableText(markdown).text)
   if (chunks.length === 0) return
+  lastSpokenText = chunks.join(' ')
   setReader({ messageId, status: 'loading', error: null })
   try {
     if (voice?.readEngine === 'elevenlabs') await readWithElevenLabs(chunks, token, messageId)

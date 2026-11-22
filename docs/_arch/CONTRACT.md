@@ -7126,7 +7126,7 @@ Tercer incremento del bloque 4 (`docs/_arch/evolucion/PLAN.md`). Contrato: `evol
 
 Archivos: `src/main/price-table.ts`, `src/main/price-table-data.ts` (nuevos), `src/main/api-agent-runtime.ts`, `src/main/usage.ts`, `src/main/run-store.ts`, `src/main/ipc-agent.ts`, `src/main/tool-registry.ts`, `src/main/compaction-engine.ts`, `src/shared/types.ts`, `tests/regression/price-table.test.ts`, `tests/regression/_fixtures/prices/tabla-de-prueba.json` (nuevos), `tests/regression/run-lifecycle.test.ts`.
 
-## Espacio cúbico (rama experiment/amatista-cubic) — K1 a Q2
+## Espacio cúbico (rama experiment/amatista-cubic)
 
 Rama experimental `experiment/amatista-cubic`, creada desde `master` en `d3b49c7` (con `dc6f369`, 0.17.0, integrado en `4ed62d5`). Diseño vigente: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` (decisiones D1–D7 en §1, incrementos en §5, aceptación en §6); el contrato del experimento es `docs/_experiments/cubic-interface/CONTRACT.md`. Cada subsección fija las interfaces y las invariantes de una etapa; **el detalle de cada verificación está en el doc de su etapa** (`docs/_experiments/cubic-interface/<ETAPA>.md`). Lo abierto de la rama está en PENDING.md ("Espacio cúbico").
 
@@ -7354,3 +7354,72 @@ Archivos (commit `3b97046`): `src/shared/q-assistant.ts`, `src/main/q-memory.ts`
 **No verificado:** un modelo real como Q delegando (cómo elige el panel, calidad del pedido y del resumen); Claude Code real como modelo de Q; la delegación en el cubo con el panel en una cara de atrás (la aprobación iría al aviso "Traer al frente" de K2); cancelar a Q a mitad de una delegación (usa la cascada de E3.0, probada para `send_to_window`, no para Q).
 
 Archivos (commit "Espacio cubico Q2: Q delega al taller"): `src/main/q-assistant.ts`, `src/main/cross-window-messaging.ts`, `src/main/ipc-agent.ts`, `src/main/tool-registry.ts`, `src/main/chat-store.ts`, `src/main/cli-agent-runtime.ts`, `src/main/mcp-q-server.ts`, `src/shared/q-assistant.ts`, `src/shared/types.ts`, `src/shared/agent-event-text.ts`, `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`, `tests/regression/q-workshop.test.ts` (nuevo), `tests/regression/q-memory.test.ts`.
+
+### VZ2 — Modo conversación por voz
+
+**Contrato:**
+- **Reglas puras** (`src/shared/voice-conversation.ts`, sin DOM, para reutilizar en XR):
+  - `UtteranceDetector`: `push(level, frameMs, readingMs: number | null): DetectorEvent`, `threshold(reading)`, `reset()`, `noiseFloor`, `echoPeak`, `inSpeech`.
+    - `DetectorEvent = { type: 'start'; duringReading } | { type: 'end'; reason: 'silence' | 'max'; utteranceMs; voicedMs } | null`.
+    - `DEFAULT_DETECTOR_OPTIONS` (`DetectorOptions`): `minRms` 0,012, `noiseFactor` 3, `startMs` 150, `endSilenceMs` 900, `maxUtteranceMs` 30 000, `bargeInMinRms` 0,03, `bargeInFactor` 1,5, `bargeInStartMs` 300, `readingGraceMs` 700, `candidateGapMs` 80.
+  - `parseVoiceCommand(text): 'stop' | 'cancel' | 'exit' | null`: solo si la frase entera, pasada por `normalizeSpoken`, es el comando (se acepta el nombre adelante y "por favor").
+  - `isLikelyEcho(transcript, spoken)` (`ECHO_OVERLAP` 0,6) y `ECHO_TAIL_MS` 800.
+  - `autoSendDecision({ draftBefore, attachments, approvalPending }): 'countdown' | 'hold-draft' | 'hold-approval'`, con `AUTO_SEND_DELAY_MS` 2000.
+  - **Resumen:**
+    - `needsSpokenSummary(markdown)` (`SUMMARY_THRESHOLD_CHARS` 900, medido sobre `proseOf(markdown)`);
+    - `summaryRequestText(markdown)` (prosa con tope `SUMMARY_INPUT_MAX_CHARS` 12 000) y `SUMMARY_SYSTEM_PROMPT`;
+    - `spokenSummary(summary)` (`SPOKEN_SUMMARY_MAX_CHARS` 600, entre `SUMMARY_LEAD` y `SUMMARY_TAIL`);
+    - `speechExtract(markdown)` (`EXTRACT_LEAD`);
+    - `SUMMARY_TIMEOUT_MS` 12 000.
+  - Tramos: `PREROLL_MS` 400, `MIN_UTTERANCE_MS` 300, `MAX_UTTERANCE_MS` 30 000.
+- **IPC:** `voice:summarize` (`{ chatId, markdown }`) → `VoiceSummaryResult` = `{ ok: true, summary, providerName } | { ok: false, code: 'private' | 'no-model' | 'empty' | 'failed', error }`. Solo la ventana principal (`assertMainWindow`). Preload: `voiceSummarize(chatId, markdown)`.
+- **main** (`src/main/voice-summary.ts`), `summarizeForSpeech({ chatId, markdown, settings })`:
+  - el chat de Q → `private`;
+  - el modelo, solo `resolveConfiguredCompactionModel`, sin respaldo → `no-model`;
+  - manda `summaryRequestText(markdown)`;
+  - registra `aux_usage` con `purpose: 'voice-summary'` en la última ejecución del chat, con `priceUsage` (E4.3), también si la llamada falla.
+  - `callCompactionModel` (`compaction-engine.ts`) pasa a exportarse.
+- **Tipos:** `AuxiliaryUsage.purpose` suma `'voice-summary'`.
+- **Compactación del chat de Q** (hallazgo sobre Q1, `maybeCompactChatInBackground`): si `isQChat(chatId)`, el destino es solo la conexión del propio chat cuando sirve por API (`ownApiConnection`). Nunca el modelo barato ni otra conexión. La regla está en el motor, no en quien lo llama.
+- **Renderer:**
+  - **`src/renderer/src/VoiceConversation.tsx`:**
+    - `useConversation(host: ConversationHost): Conversation`, con `ConversationHost { chatId, blocked, turnActive, approvalPending, voice?, readComposer, insertText, submit, cancelTurn }` y `Conversation { view, active, toggle, stop, hold, speakAnswer, escape }`;
+    - `ConversationButton` y `ConversationStatus`.
+  - **`Voice.tsx`:**
+    - `openMicrophone(onFrame): Promise<OpenMicrophone>`, que ahora usa también el dictado de VZ1;
+    - `claimMic(owner)` y `onMicClaimed(listener)`: un solo uso del micrófono a la vez en la ventana;
+    - `readingSnapshot()`: si suena una lectura, hace cuánto terminó la última y qué texto era;
+    - `micErrorText` se exporta.
+  - **En `ChatPanel`:**
+    - `submit` = `sendPrompt` (el mismo envío que Enviar) y `cancelTurn` = `cancelAgent` (el mismo Detener);
+    - `turnCancelledRef`: una respuesta cancelada no se lee, tampoco con `autoRead`;
+    - la mascota escucha solo en `hearing` y `transcribing`;
+    - el botón exige lo mismo que Enviar (`readiness()`).
+- **Invariantes:**
+  - **La voz no aprueba nada.** Con una aprobación pendiente nada se manda solo, y ningún comando aprueba.
+  - **Lo dicho se manda con el mismo envío que Enviar**, solo con el composer vacío y sin adjuntos. Esc, "Frenar", escribir o "cancelar" lo frenan, y mientras se vuelve a hablar la cuenta espera.
+  - **"detener" usa el mismo mecanismo que el botón Detener.** La respuesta cortada no se lee.
+  - **Un comando es la frase entera**; nunca se escribe ni se manda.
+  - **Al modelo barato le llega solo la prosa**, recortada en main. Sin modelo barato elegido, no se usa otra conexión.
+  - **El texto del chat de Q no sale a otro modelo**, ni por el resumen hablado ni por la compactación.
+  - **Un solo uso del micrófono a la vez.** La conversación se apaga (y se cortan las pistas):
+    - si el panel deja de estar de frente;
+    - si se cierra el globo de Q;
+    - si otro uso toma el micrófono.
+  - **El audio no se guarda**: el mismo camino de VZ1, que valida el WAV en main.
+  - Lo que se escucha mientras se lee y repite lo leído no se usa.
+
+**Verificación:**
+- `tests/regression/voice-conversation.test.ts`: 17 pruebas y **18 mutaciones** de las guardas, todas detectadas.
+- App real (almacenamiento aislado, sin acceso a cuentas, modelo falso para el panel, Q y el modelo barato, motor falso y micrófono sintético): **34/34**.
+- Después de la prueba: 2 consumos `voice-summary` (uno fallido a propósito), ninguno en Q, ningún archivo de audio y nada de Codex ni Claude.
+- Detalle y no-regresión en [VZ2.md](../_experiments/cubic-interface/VZ2.md).
+
+**No verificado:**
+- Whisper real y un micrófono físico: los umbrales se probaron con audio sintético.
+- El eco real con parlantes: las voces de Windows no pasan por la cancelación de eco, y una lectura fuerte puede cortarse sola, aunque lo que repite no se manda.
+- ElevenLabs.
+- Un modelo barato real.
+- Los comandos con Whisper real.
+
+Archivos: `src/shared/voice-conversation.ts`, `src/main/voice-summary.ts`, `src/renderer/src/VoiceConversation.tsx`, `tests/regression/voice-conversation.test.ts` (nuevos), `src/main/ipc-voice.ts`, `src/main/compaction-engine.ts`, `src/renderer/src/Voice.tsx`, `src/renderer/src/App.tsx`, `src/renderer/src/CubeLayout.tsx` (el aviso "Aprobación pendiente", con tilde), `src/renderer/src/assets/main.css`, `src/shared/types.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`.

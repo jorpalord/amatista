@@ -26,6 +26,7 @@ import type {
   WhisperModelId
 } from '../shared/types'
 import type { QMemoryItem, QMemoryKind } from '../shared/q-assistant'
+import type { VoiceSummaryResult } from '../shared/voice-conversation'
 
 type QMemoryResult<T> = { ok: true; value: T } | { ok: false; error: string }
 
@@ -330,6 +331,7 @@ interface UniversalAgentApi {
   voiceCancelTranscription(): Promise<{ ok: boolean }>
   voiceSpeak(text: string): Promise<VoiceSpeakResult>
   voiceCancelSpeak(): Promise<{ ok: boolean }>
+  voiceSummarize(chatId: string, markdown: string): Promise<VoiceSummaryResult>
   voiceElevenLabsVoices(): Promise<{ ok: true; voices: ElevenLabsVoice[] } | { ok: false; error: string }>
 
   /** Q1: el chat de Q y la vista de su memoria (ipc-q.ts). */

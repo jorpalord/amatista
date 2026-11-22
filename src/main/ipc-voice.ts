@@ -19,6 +19,8 @@ import {
   whisperInstallState
 } from './voice-whisper'
 import { listElevenLabsVoices, synthesizeElevenLabs } from './voice-elevenlabs'
+import { summarizeForSpeech } from './voice-summary'
+import type { VoiceSummaryResult } from '../shared/voice-conversation'
 import { isAudioOnlyMediaRequest, MAX_DICTATION_MS, parseWav } from '../shared/voice'
 import type {
   ElevenLabsVoice,
@@ -222,6 +224,16 @@ export function registerVoiceIpc(): void {
     assertMainWindow(event)
     speakController?.abort()
     return { ok: true }
+  })
+
+  // VZ2: resumen hablado de una respuesta larga. main recorta la prosa (el codigo nunca sale) y elige solo el modelo
+  // barato de Configuracion; el chat de Q no sale (voice-summary.ts).
+  ipcMain.handle('voice:summarize', async (event, payload: { chatId?: unknown; markdown?: unknown }): Promise<VoiceSummaryResult> => {
+    assertMainWindow(event)
+    const chatId = typeof payload?.chatId === 'string' ? payload.chatId : ''
+    const markdown = typeof payload?.markdown === 'string' ? payload.markdown : ''
+    if (!chatId || !markdown.trim()) return { ok: false, code: 'empty', error: 'No hay texto para resumir.' }
+    return summarizeForSpeech({ chatId, markdown, settings })
   })
 
   ipcMain.handle('voice:elevenlabsVoices', async (event): Promise<{ ok: true; voices: ElevenLabsVoice[] } | { ok: false; error: string }> => {

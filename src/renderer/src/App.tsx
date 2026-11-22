@@ -28,6 +28,7 @@ import { TaskControl } from './TaskPanel'
 import { useCubeView } from './CubeLayout'
 import { MemoryFace, TasksFace } from './CubeFaces'
 import { DictationStatus, MicButton, readAloud, SpeakButton, useDictation, useReader, VoiceSettingsSection } from './Voice'
+import { ConversationButton, ConversationStatus, useConversation } from './VoiceConversation'
 import { findQModel, QDrawer, QMemoryView, qModelLabel, QModelPicker } from './QAssistant'
 import { isQChat, Q_CHAT_ID, Q_CHAT_TITLE, Q_PANEL_ID } from '../../shared/q-assistant'
 import { insertDictation, isDictationShortcut } from '../../shared/voice'
@@ -1809,7 +1810,7 @@ function ChatPanel(props: ChatPanelProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   // Voz, VZ1: lo dictado entra en el borrador, en la posicion del cursor, editable. Nunca se envia solo. Si el
   // panel deja de estar de frente, el dictado en curso se descarta (el microfono no queda abierto atras).
-  const dictation = useDictation(text => {
+  function insertSpokenText(text: string): void {
     const element = textareaRef.current
     const draft = element?.value ?? ''
     const next = insertDictation(draft, element?.selectionStart ?? draft.length, element?.selectionEnd ?? draft.length, text)
@@ -1820,7 +1821,10 @@ function ChatPanel(props: ChatPanelProps) {
       target.focus()
       target.setSelectionRange(next.caret, next.caret)
     })
-  }, spatiallyHidden)
+  }
+  const dictation = useDictation(insertSpokenText, spatiallyHidden)
+  /** VZ2: el turno en curso se cancelo (boton Detener o "detener" por voz): su respuesta a medias no se lee. */
+  const turnCancelledRef = useRef(false)
   const activeChatIdRef = useRef(chatId)
   const assistantOutputSeenRef = useRef(false)
   // E1.2 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.1): id de respaldo del mensaje del asistente
@@ -1860,6 +1864,20 @@ function ChatPanel(props: ChatPanelProps) {
   const catalogChangeSignalRef = useRef(catalogChangeSignal)
 
   const activeChat = chatSessions.find(chat => chat.id === chatId) ?? chatSessions[0] ?? generalChatSession()
+  // Voz, VZ2: modo conversacion (manos libres). Lo dicho entra al composer como el dictado y se manda con el MISMO
+  // envio que Enviar (encola si hay un turno); "detener" usa el MISMO Detener. Con una aprobacion pendiente nada se
+  // manda solo: la voz no aprueba. Si el panel deja de estar de frente, se apaga.
+  const conversation = useConversation({
+    chatId: activeChat.id,
+    blocked: spatiallyHidden,
+    turnActive,
+    approvalPending: Boolean(approval || toolApproval),
+    voice: settings.voice,
+    readComposer: () => ({ text: textareaRef.current?.value ?? prompt, attachments: pendingAttachments.length }),
+    insertText: insertSpokenText,
+    submit: () => void sendPrompt(),
+    cancelTurn: () => cancelAgent()
+  })
   const activeProvider = useMemo(
     () => pickProvider(settings, activeChat.providerId),
     [settings, activeChat.providerId]
@@ -2996,6 +3014,7 @@ function ChatPanel(props: ChatPanelProps) {
   }
 
   async function cancelAgent(): Promise<void> {
+    if (turnActive) turnCancelledRef.current = true
     await api.cancelAgent()
   }
 
@@ -3245,11 +3264,17 @@ function ChatPanel(props: ChatPanelProps) {
       setQueuedMessage(null)
       void submitNow(queued.text, queued.attachments)
     }
+    if (!was && turnActive) turnCancelledRef.current = false
     // Voz, VZ1: con "leer cada respuesta nueva" prendido, se lee la respuesta que acaba de terminar, solo si este
     // panel es el chat de frente (enfocado y, en el cubo, de frente). Mismo commit: currentMessages ya la tiene.
-    if (was && !turnActive && settings.voice?.autoRead && isFocused && !spatiallyHidden) {
+    // VZ2: con el modo conversacion prendido en este panel, se lee siempre (resumida si es larga). Una respuesta
+    // cortada con Detener (o "detener") no se lee.
+    if (was && !turnActive && !spatiallyHidden && !turnCancelledRef.current) {
       const last = currentMessages[currentMessages.length - 1]
-      if (last?.role === 'assistant' && last.text.trim()) void readAloud(last.id, last.text, settings.voice)
+      if (last?.role === 'assistant' && last.text.trim()) {
+        if (conversation.active) conversation.speakAnswer(last.id, last.text)
+        else if (settings.voice?.autoRead && isFocused) void readAloud(last.id, last.text, settings.voice)
+      }
     }
   }, [turnActive])
 
@@ -3366,10 +3391,11 @@ function ChatPanel(props: ChatPanelProps) {
       modelId: activeModel?.id,
       turnActive,
       toolRunning: Boolean(toolStatus),
-      listening: dictation.view.phase !== 'idle'
+      // VZ2: en conversacion, la mascota escucha solo mientras se habla o se transcribe (no todo el tiempo).
+      listening: dictation.view.phase !== 'idle' || conversation.view.phase === 'hearing' || conversation.view.phase === 'transcribing'
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [panelId, activeChat.id, activeChat.title, activeChat.workspacePath, activeChat.workspaceName, agentState, agentRuntime, activeProvider?.id, activeModel?.id, turnActive, toolStatus, dictation.view.phase])
+  }, [panelId, activeChat.id, activeChat.title, activeChat.workspacePath, activeChat.workspaceName, agentState, agentRuntime, activeProvider?.id, activeModel?.id, turnActive, toolStatus, dictation.view.phase, conversation.view.phase])
 
   // Reporte de aprobaciones pendientes hacia App() -- ver ApprovalHandle.
   useEffect(() => {
@@ -3438,6 +3464,9 @@ function ChatPanel(props: ChatPanelProps) {
         } else if (event.key === 'Escape' && dictation.view.phase !== 'idle') {
           event.preventDefault()
           dictation.cancel()
+        } else if (event.key === 'Escape' && conversation.active) {
+          // VZ2: Escape frena el envio, si no corta la lectura, si no termina la conversacion (y no gira el cubo).
+          if (conversation.escape()) event.preventDefault()
         }
       }}
     >
@@ -4014,6 +4043,7 @@ function ChatPanel(props: ChatPanelProps) {
               </div>
             )}
             <DictationStatus view={dictation.view} />
+            <ConversationStatus conversation={conversation} />
             <textarea
               ref={textareaRef}
               value={prompt}
@@ -4032,7 +4062,10 @@ function ChatPanel(props: ChatPanelProps) {
                 })
               }}
               onPaste={event => void handleComposerPaste(event)}
-              onChange={event => setPrompt(event.target.value)}
+              onChange={event => {
+                setPrompt(event.target.value)
+                conversation.hold('Envío frenado: lo estás editando.') // VZ2: escribir frena el envío automático
+              }}
               onKeyDown={event => {
                 if (event.key === 'Enter' && !event.shiftKey) {
                   event.preventDefault()
@@ -4076,7 +4109,9 @@ function ChatPanel(props: ChatPanelProps) {
 
               <div className="grow" />
 
-              <MicButton dictation={dictation} />
+              <MicButton dictation={dictation} disabled={conversation.active} />
+              {/* Mismo requisito que Enviar: un modelo listo (el envio conecta solo si hace falta). */}
+              <ConversationButton conversation={conversation} disabled={Boolean(missing)} />
 
               {agentState !== 'connected' && (
                 <button

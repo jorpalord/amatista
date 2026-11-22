@@ -33,6 +33,7 @@ import {
   type StructuredMemory
 } from './chat-store'
 import { CONTEXT_TOKEN_BUDGET, estimateTokens } from '../shared/context-budget'
+import { isQChat } from '../shared/q-assistant'
 import { isApiCapableModel } from '../shared/model-capabilities'
 import type { AppSettings, ModelProfile, ProviderProfile, StoredChatMessage } from '../shared/types'
 
@@ -108,6 +109,11 @@ function resolveCompactionTarget(
   // Fallback de 2do nivel (nuevo): cualquier otra conexion real del
   // usuario que sirva. undefined si no hay ninguna.
   return findAnyApiCapableConnection(settings)
+}
+
+/** La conexion del propio chat, solo si sirve para una llamada HTTP real (API key y runtime API). */
+function ownApiConnection(provider: ProviderProfile, model: ModelProfile): { provider: ProviderProfile; model: ModelProfile } | undefined {
+  return provider.apiKey?.trim() && isApiCapableModel(provider, model) ? { provider, model } : undefined
 }
 
 function messageBlockText(messages: StoredChatMessage[]): string {
@@ -235,7 +241,8 @@ function parseCompactionResponse(raw: string): ParsedCompactionResult | null {
  * cliente HTTP — misma construccion de URL y misma lectura de respuesta que
  * ya estan probadas ahi, solo sin el loop de tool-calling.
  */
-async function callCompactionModel(
+/** Una llamada de una vuelta al modelo barato. Exportada para el resumen hablado de VZ2 (voice-summary.ts). */
+export async function callCompactionModel(
   provider: ProviderProfile,
   model: ModelProfile,
   system: string,
@@ -411,7 +418,12 @@ export async function maybeCompactChatInBackground(params: {
     // ninguna otra real del usuario) -- no intenta la llamada, no finge
     // haber compactado. Mismo backlog/watermark quedan intactos para la
     // proxima pasada, igual que cualquier otro early-return de arriba.
-    const target = resolveCompactionTarget(params.settings, params.fallbackProvider, params.fallbackModel)
+    // VZ2 (hallazgo sobre Q1): el texto del chat de Q puede repetir la memoria personal, que solo le llega al modelo
+    // de Q. Su compactacion usa solo esa misma conexion (si sirve para una llamada por API); nunca el modelo barato
+    // ni otra conexion del usuario. Por Claude Code (suscripcion), el chat de Q no se compacta.
+    const target = isQChat(params.chatId)
+      ? ownApiConnection(params.fallbackProvider, params.fallbackModel)
+      : resolveCompactionTarget(params.settings, params.fallbackProvider, params.fallbackModel)
     if (!target) {
       if (DEBUG_TOOLS) {
         console.log(`[compaction] chat=${params.chatId} sin ninguna conexion API-capable usable -- pasada saltada, backlog sin tocar`)

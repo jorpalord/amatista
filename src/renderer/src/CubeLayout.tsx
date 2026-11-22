@@ -466,7 +466,7 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
     {waiting.length > 0 && (
       <div className="cube-attention" role="alert" onPointerDown={event => event.stopPropagation()}>
         <span>
-          Aprobacion pendiente en Panel {waiting[0] + 1} · {panels[waiting[0]]?.title ?? ''}
+          Aprobación pendiente en Panel {waiting[0] + 1} · {panels[waiting[0]]?.title ?? ''}
           {waiting.length > 1 ? ` (y ${waiting.length - 1} mas)` : ''}
         </span>
         <button className="cube-attention-action" onClick={() => bringPanelToFront(panels[waiting[0]].panelId)}>Traer al frente</button>

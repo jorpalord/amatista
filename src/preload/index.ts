@@ -24,6 +24,7 @@ import type {
   WhisperModelId
 } from '../shared/types'
 import type { QMemoryItem, QMemoryKind } from '../shared/q-assistant'
+import type { VoiceSummaryResult } from '../shared/voice-conversation'
 
 type QMemoryResult<T> = { ok: true; value: T } | { ok: false; error: string }
 
@@ -444,6 +445,8 @@ const api = {
   voiceCancelTranscription: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('voice:cancelTranscription'),
   voiceSpeak: (text: string): Promise<VoiceSpeakResult> => ipcRenderer.invoke('voice:speak', text),
   voiceCancelSpeak: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('voice:cancelSpeak'),
+  // VZ2: resumen hablado de una respuesta larga (modelo barato; sin el, el renderer lee un extracto).
+  voiceSummarize: (chatId: string, markdown: string): Promise<VoiceSummaryResult> => ipcRenderer.invoke('voice:summarize', { chatId, markdown }),
   voiceElevenLabsVoices: (): Promise<{ ok: true; voices: ElevenLabsVoice[] } | { ok: false; error: string }> =>
     ipcRenderer.invoke('voice:elevenlabsVoices'),
 

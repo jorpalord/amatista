@@ -1,6 +1,6 @@
 # Contrato propuesto — Interfaz cúbica
 
-Fecha: 2026-11-11. Estado (2026-11-22): **implementado por incrementos, K1 a Q2**, en la rama `experiment/amatista-cubic`, sin integrar en `master`. El contrato de lo implementado (tipos, canales, invariantes) está en [`docs/_arch/CONTRACT.md`](../../_arch/CONTRACT.md) → "Espacio cúbico (rama experiment/amatista-cubic) — K1 a Q2". El diseño vigente es [DISENO_V2_PANELES_Y_XR.md](DISENO_V2_PANELES_Y_XR.md): cambia el reparto de caras (D1–D7) y la aceptación (§6). C0–C9 quedan como el contrato de diseño original; qué cumplió cada etapa está en "Estado de implementación", al final.
+Fecha: 2026-11-11. Estado (2026-11-22): **implementado por incrementos, K1 a VZ2**, en la rama `experiment/amatista-cubic`, sin integrar en `master`. El contrato de lo implementado (tipos, canales, invariantes) está en [`docs/_arch/CONTRACT.md`](../../_arch/CONTRACT.md) → "Espacio cúbico (rama experiment/amatista-cubic)". El diseño vigente es [DISENO_V2_PANELES_Y_XR.md](DISENO_V2_PANELES_Y_XR.md): cambia el reparto de caras (D1–D7) y la aceptación (§6). C0–C9 quedan como el contrato de diseño original; qué cumplió cada etapa está en "Estado de implementación", al final.
 
 ## C0 — Alcance y evidencia
 
@@ -130,15 +130,19 @@ Implementado en M1 ([M1.md](M1.md)). Diseño: §4b.
 
 ## C12 — Voz
 
-- El micrófono está apagado por defecto, se abre solo mientras se dicta y tiene un indicador siempre visible.
-- Lo dictado va al composer del chat de frente, visible y editable. Nunca se envía solo: se manda el texto que el usuario confirma.
+- El micrófono está apagado por defecto, se abre solo mientras se dicta o mientras dura el modo conversación, y tiene un indicador siempre visible. Un solo uso del micrófono a la vez en la ventana.
+- Lo dictado (VZ1) va al composer del chat de frente, visible y editable. Nunca se envía solo: se manda el texto que el usuario confirma.
+- En el modo conversación (VZ2), lo dicho entra igual al composer y se manda a los 2 s con el mismo envío que Enviar, **solo** con el composer vacío, sin adjuntos y sin una aprobación pendiente. Esc, "Frenar", escribir o decir "cancelar" lo frenan; mientras se vuelve a hablar, la cuenta espera.
+- Un comando de voz es la frase entera y nunca se escribe ni se manda.
+- Mientras Amatista lee, hablar corta la lectura. Lo que se escucha mientras lee y repite lo leído (su eco) no se usa.
+- Una respuesta larga se lee resumida. Al modelo barato le llega solo la prosa; sin él, se lee un extracto local, sin elegir otra conexión.
 - El audio no se guarda y, para transcribir, no sale de la PC: motor local, con archivos fijados por SHA-256 y sin puertos abiertos. Queda solo el texto del mensaje, como cualquier mensaje escrito.
 - La lectura en voz alta no lee código, diffs, tablas ni URLs. A un servicio en la nube solo le llega el texto que se lee, con la key guardada en main.
-- La voz no aprueba nada. Cancelar por voz es la dirección segura (VZ2).
+- La voz no aprueba nada. Cancelar por voz sí, porque es la dirección segura: "detener" usa el mismo mecanismo que el botón Detener (VZ2).
 - En el cubo, se dicta solo en la cara de frente: girar descarta el dictado.
 - Solo la ventana principal usa el micrófono y los canales de voz, y nunca la cámara ni la pantalla.
 
-Implementado en VZ1 ([VZ1.md](VZ1.md)), salvo cancelar por voz (VZ2). Diseño: §4c.
+Implementado en VZ1 ([VZ1.md](VZ1.md)) y VZ2 ([VZ2.md](VZ2.md)). Diseño: §4c.
 
 ## C13 — Q, el asistente personal
 
@@ -148,6 +152,7 @@ Implementado en VZ1 ([VZ1.md](VZ1.md)), salvo cancelar por voz (VZ2). Diseño: �
 - La memoria vive en la PC y nunca guarda credenciales ni datos de pago. El usuario la ve, la edita, la borra y la exporta sin pasar por un modelo.
 - Al modelo de Q le llegan solo los recuerdos relevantes, marcados como datos y no como instrucciones.
 - Q nunca aprueba nada por el usuario.
+- El texto del chat de Q no sale a otro modelo: ni el resumen hablado ni la compactación usan otra conexión (VZ2 corrigió la compactación).
 
 Implementado en Q1 ([Q1.md](Q1.md)). Diseño: §4d.
 
@@ -180,8 +185,8 @@ Rama `experiment/amatista-cubic`. Cada etapa tiene su doc en esta carpeta; el co
 | C9 · Entrega y revisión | Parcial | todas | La captura original no cambió desde `23e90ec`. Capturas por etapa en `assets/` (`k1-*`, `k2-*`, `k3-*`, `m1-*`, `vz1-*`, `q1-*`, `q2-*`). Falta la revisión con el usuario antes de integrar y la integración con `master` |
 | C10 · Arriba y abajo | Cumplido | K3 | `chat-overview.test.ts` (las 5 del canal en rojo antes; 7 de 7 mutaciones detectadas); app real 30/30 |
 | C11 · Manipulación manual | Cumplido | M1 | `spatial-layout.test.ts` +3; app real 25/25 con mouse por CDP, sin acceso a cuentas, 0 ejecuciones |
-| C12 · Voz | Cumplido en escritorio, salvo cancelar por voz (VZ2) | VZ1 | `voice.test.ts` (14; 18 mutaciones detectadas); app real 34/34 y 6/6 sin motor, con micrófono, motor y ElevenLabs falsos. Falta Whisper real, ElevenLabs real y un micrófono físico |
-| C13 · Q y su memoria | Cumplido | Q1 | `q-memory.test.ts` (14; 21 mutaciones detectadas); servidor MCP por stdio; app real 31/31 con un modelo falso. Falta un modelo real y Claude Code real |
+| C12 · Voz | Cumplido en escritorio | VZ1, VZ2 | VZ1: `voice.test.ts` (14; 18 mutaciones detectadas); app real 34/34 y 6/6 sin motor, con micrófono, motor y ElevenLabs falsos. VZ2: `voice-conversation.test.ts` (17; 18 mutaciones detectadas); app real 34/34 con micrófono sintético. Falta Whisper real, ElevenLabs real, un micrófono físico y el eco real con parlantes |
+| C13 · Q y su memoria | Cumplido | Q1, VZ2 | `q-memory.test.ts` (14; 21 mutaciones detectadas); servidor MCP por stdio; app real 31/31 con un modelo falso. La compactación del chat de Q con otra conexión se corrigió en VZ2. Falta un modelo real y Claude Code real |
 | C14 · Q delega | Cumplido | Q2 | `q-workshop.test.ts` (6; 14 mutaciones detectadas); app real 20/20 (al panel no le llega la memoria de Q). Falta cancelar a mitad de una delegación y la delegación en el cubo con el panel atrás |
 | V1 · Inicio | Pendiente | — | Ajustado por §6. Hay capturas de K1 (`k1-cubo-frente.png`, `k1-vista-general.png`), sin comparación documentada con la referencia |
 | V2 · Seis caras | Cumplido | K1, K4 | Ajustado por §6. Barra de controles (K1), vista general con 6 tapas (K1; Enter en una tapa, K4) y teclas 1 a 6 (K4, 32/32). Arriba y abajo derechas desde cualquier giro (K1, prueba pura en rojo antes del arreglo) |

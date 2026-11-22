@@ -4,7 +4,7 @@
 
 ## ABIERTO — Espacio cúbico (rama experiment/amatista-cubic): lo no verificado y lo que sigue (2026-11-22)
 
-La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1 y Q2 sobre `master`. **No está integrada en `master`.** Contrato: `CONTRACT.md` → "Espacio cúbico (rama experiment/amatista-cubic) — K1 a Q2". Diseño y plan: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` §5. Lo que sigue quedó sin verificar o abierto (fuente: la sección "No verificado" o "Sigue" del doc de cada etapa).
+La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2 y VZ2 sobre `master`. **No está integrada en `master`.** Contrato: `CONTRACT.md` → "Espacio cúbico (rama experiment/amatista-cubic)". Diseño y plan: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` §5. Lo que sigue quedó sin verificar o abierto (fuente: la sección "No verificado" o "Sigue" del doc de cada etapa).
 
 **No verificado, por etapa:**
 - **K1:** el navegador integrado al girar (la prueba no lo activó); un turno real de un modelo mientras se gira (V4).
@@ -14,8 +14,15 @@ La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1 y Q2
 - **M1:** un mouse o touchpad físico (y un touchpad con inercia propia del sistema); la sensación de la inercia (fricción y tope, sin ajustar con alguien usándola); el arrastre de frente con el navegador integrado prendido y una vista real.
 - **VZ1:** **Whisper real**: el usuario no autorizó todavía la descarga del motor y del modelo, así que no se probó la transcripción real ni su calidad en español, ni la velocidad (estimada en 1 a 2 s por frase con el modelo small en un i7-9750H), ni la carga de CPU de las parciales, ni la descarga desde las URLs reales (solo se comprobó que responden y que su SHA-256 publicado es el fijado). **ElevenLabs real** (falta la key del usuario): calidad, latencia, consumo de créditos y el MP3 real. Un micrófono físico y los permisos de privacidad de Windows. La lectura automática de una respuesta nueva (necesita un turno real). El umbral de silencio con un micrófono real.
 - **Q1:** Claude Code real como modelo de Q (probados el servidor MCP por stdio, los argumentos y el pipe, no un turno); un modelo real por API (cómo usa la memoria, si propone recuerdos útiles y cuándo); un mouse físico sobre la mascota; el dictado y la lectura dentro del chat de Q.
-- **Hallazgo sobre Q1 (2026-11-22, al diseñar VZ2):** la compactación del chat de Q puede mandar su texto (que puede repetir la memoria personal) al modelo barato de Configuración o a otra conexión con API key, no solo al modelo de Q. Se corrige en VZ2.
+- **Hallazgo sobre Q1 (2026-11-22, al diseñar VZ2), corregido en VZ2:** la compactación del chat de Q podía mandar su texto (que puede repetir la memoria personal) al modelo barato de Configuración o a otra conexión con API key. Ahora usa solo la conexión de Q, si es por API.
 - **Q2:** un modelo real como Q delegando (cómo elige el panel, calidad del pedido y del resumen); Claude Code real como modelo de Q; la delegación en el cubo con el panel en una cara de atrás (la aprobación iría al aviso "Traer al frente" de K2); cancelar a Q a mitad de una delegación (usa la cascada de E3.0, probada para `send_to_window`, no para Q).
+- **VZ2:**
+  - Whisper real y un micrófono físico: la detección por nivel y sus umbrales se probaron solo con audio sintético.
+  - El eco real con parlantes: las voces de Windows no pasan por la cancelación de eco del navegador. Una lectura fuerte puede cortarse sola, aunque lo que repite no se manda. Con auriculares no pasa.
+  - ElevenLabs en la conversación.
+  - Un modelo barato real haciendo el resumen.
+  - Los comandos con el texto real de Whisper.
+- **Encontrado en la prueba de VZ2, anterior a la rama:** la etiqueta de pasos de una respuesta cuenta cada `write_file` como "editó 1 archivo", aunque la escritura se haya rechazado y el archivo no exista (`TOOL_STEP_LABELS`, `App.tsx`). Es engañoso; no se tocó.
 - **Aceptación del experimento** (V1 a V11, ver el estado de implementación de `docs/_experiments/cubic-interface/CONTRACT.md`): siguen pendientes V1 (comparación con la referencia), V4 (turno real mientras se gira), V7 (vista nativa real) y V10 (ventanas chicas); V3 está a medias (falta con 1 panel y al volver de "Ampliar").
 
 **Propuestas abiertas (decisión del usuario):**
@@ -26,7 +33,6 @@ La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1 y Q2
 
 **Lo que sigue (DISENO_V2 §5):**
 - **K5:** desarrollo (editor, diff, terminal). Fuera del primer alcance (D7); prueba a definir.
-- **VZ2:** modo conversación: turnos hablados, interrumpir la lectura, "detener" cancela el turno con el mismo mecanismo que el botón, resumen hablado de las respuestas largas. También para conversar con Q (Q2.md).
 - **VZ3:** comandos de voz para el cubo, con las mismas intenciones (§4c); ningún comando de voz aprueba nada. Q1.md suma "oye Q".
 - **VZ4:** voz en visores y lentes por el puente remoto, después de X2, con las mismas reglas que E5.
 - **X1:** investigación XR (WebXR en Electron, navegadores de los visores, lentes como monitor): un informe con pruebas reales, sin promesas.

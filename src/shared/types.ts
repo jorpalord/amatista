@@ -335,7 +335,8 @@ export interface StoredRun {
  *  ejecucion (la herramienta explore durante el turno; la compactacion que el turno disparo al terminar). Va aparte
  *  del consumo del modelo principal (`usage`): son conexiones y precios distintos. */
 export interface AuxiliaryUsage {
-  purpose: 'explore' | 'compaction'
+  /** VZ2 suma `voice-summary`: el resumen hablado de una respuesta larga (voice-summary.ts). */
+  purpose: 'explore' | 'compaction' | 'voice-summary'
   providerId: string
   modelId: string
   runtime: string
