@@ -33,7 +33,7 @@ Fecha: 2026-11-11. Rama `experiment/amatista-cubic`. Diseño: [DISENO_V2_PANELES
 - **Se instala desde Configuración > Voz**, con el botón "Instalar dictado local":
   - pide confirmación con cada archivo, su tamaño y su origen;
   - el motor es whisper.cpp v1.9.5 para CPU (8,9 MB, release oficial de GitHub);
-  - el modelo se elige: `small` (190 MB, el recomendado) o `base` (148 MB).
+  - el modelo se elige: `small-q5_1` (190 MB, el recomendado) o `base` (148 MB).
 - **Archivos fijados.** URL (build y commit fijos), tamaño y **SHA-256** están escritos en el código:
   - uno distinto, o más grande que lo esperado, se descarta y no queda nada a medias;
   - todo va dentro de la carpeta de datos de Amatista (D:), nunca a C:.
@@ -92,7 +92,7 @@ Captura: [micrófono abierto con la transcripción parcial](assets/vz1-microfono
 
 - **Whisper real.** El usuario no autorizó todavía la descarga del motor y del modelo, así que no se probó:
   - ni la transcripción real ni su calidad en español;
-  - ni la velocidad en su equipo (estimada en 1 a 2 s por frase con `small` en un i7-9750H);
+  - ni la velocidad en su equipo (estimada en 1 a 2 s por frase con `small-q5_1` en un i7-9750H);
   - ni la carga de CPU de las parciales;
   - ni la descarga desde las URLs reales (solo se comprobó que responden y que su SHA-256 publicado es el fijado).
 - **ElevenLabs real** (falta la key del usuario): calidad, latencia, consumo de créditos y que el MP3 real se reproduzca.

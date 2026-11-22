@@ -1,6 +1,6 @@
 # Contrato propuesto — Interfaz cúbica
 
-Fecha: 2026-11-11. Estado: contrato de diseño para implementación futura.
+Fecha: 2026-11-11. Estado (2026-11-22): **implementado por incrementos, K1 a Q2**, en la rama `experiment/amatista-cubic`, sin integrar en `master`. El contrato de lo implementado (tipos, canales, invariantes) está en [`docs/_arch/CONTRACT.md`](../../_arch/CONTRACT.md) → "Espacio cúbico (rama experiment/amatista-cubic) — K1 a Q2". El diseño vigente es [DISENO_V2_PANELES_Y_XR.md](DISENO_V2_PANELES_Y_XR.md): cambia el reparto de caras (D1–D7) y la aceptación (§6). C0–C9 quedan como el contrato de diseño original; qué cumplió cada etapa está en "Estado de implementación", al final.
 
 ## C0 — Alcance y evidencia
 
@@ -96,11 +96,101 @@ Componentes candidatos: `CubicWorkspace`, `CubeScene`, `CubeFace`, `FaceDock`, `
 | V8 · Accesibilidad | Foco, Escape, teclado, caras posteriores y reducción de movimiento comprobados |
 | V9 · Recuperación | Restaurar vista y volver al layout clásico no modifica la sesión |
 | V10 · Ventanas | Capturas de escritorio, ventana intermedia y móvil sin overflow horizontal |
+| V11 · Cambio de vista | Pasar de grilla a cubo y volver no reconecta ningún panel ni pierde borradores (agregado por DISENO_V2 §6) |
 
 Las pruebas del prototipo figuran en [VERIFICATION.md](VERIFICATION.md). No sustituyen V4, V5 ni V7 en la aplicación real.
+
+Ajuste del diseño v2 ([DISENO_V2_PANELES_Y_XR.md](DISENO_V2_PANELES_Y_XR.md) §6): V1 se compara contra la referencia con paneles reales en el anillo; V2 pasa a "cada panel accesible por el menú inferior, el mapa y las teclas"; V3 y V4 se prueban con 1 y con 4 paneles; V5 usa la regla D3 (visible = la cara de frente alineada, o la enfocada).
 
 ## C9 — Entrega y revisión
 
 No modificar la captura original. Guardar futuras variantes con nombres versionados. Mantener capturas del mockup para comparar antes y después. Documentar diferencias respecto de la referencia sin declarar pruebas no ejecutadas.
 
 La integración de producto requiere revisar esta propuesta con el usuario y verificar compatibilidad con la rama principal actualizada. Este requisito corresponde al alcance visual solicitado; no es una aprobación de despliegue o publicación.
+
+## C10 — Datos de arriba y abajo
+
+- Arriba (tareas y evidencia) y abajo (memoria y sistema) muestran siempre el chat del panel sobre el que se inclinó el cubo. Al girar el anillo, cambian; una respuesta que llega tarde no pinta los datos de otro chat.
+- Los datos salen de un adaptador de lectura que no depende del cubo: el mismo sirve para el teléfono o un visor.
+- El adaptador nunca devuelve secretos (ni la API key ni el endpoint), y mirar un chat no le crea una sesión.
+- Arriba se usan las mismas acciones y confirmaciones que la ventana de la tarea. El cubo no agrega otro camino para aceptar.
+- Lo que no existe se dice (sin compactación, sin lista): no se inventa nada.
+
+Implementado en K3 ([K3.md](K3.md)).
+
+## C11 — Manipulación manual
+
+- El mouse, el teclado y, después, las manos producen las mismas intenciones: girar, traer una cara al frente, enfocar y salir.
+- Un gesto nunca envía un mensaje, nunca aprueba nada y nunca cierra un panel: esas acciones tienen sus propios controles. Un click que llega justo después de traer una cara no alcanza su contenido.
+- El contenido de un panel nunca empieza un giro.
+- El cubo siempre termina alineado a la cara más cercana (D6).
+- Con movimiento reducido, sin inercia ni animación.
+
+Implementado en M1 ([M1.md](M1.md)). Diseño: §4b.
+
+## C12 — Voz
+
+- El micrófono está apagado por defecto, se abre solo mientras se dicta y tiene un indicador siempre visible.
+- Lo dictado va al composer del chat de frente, visible y editable. Nunca se envía solo: se manda el texto que el usuario confirma.
+- El audio no se guarda y, para transcribir, no sale de la PC: motor local, con archivos fijados por SHA-256 y sin puertos abiertos. Queda solo el texto del mensaje, como cualquier mensaje escrito.
+- La lectura en voz alta no lee código, diffs, tablas ni URLs. A un servicio en la nube solo le llega el texto que se lee, con la key guardada en main.
+- La voz no aprueba nada. Cancelar por voz es la dirección segura (VZ2).
+- En el cubo, se dicta solo en la cara de frente: girar descarta el dictado.
+- Solo la ventana principal usa el micrófono y los canales de voz, y nunca la cámara ni la pantalla.
+
+Implementado en VZ1 ([VZ1.md](VZ1.md)), salvo cancelar por voz (VZ2). Diseño: §4c.
+
+## C13 — Q, el asistente personal
+
+- Q es un chat único, fuera de la lista de chats, de la grilla y del cubo. Piensa solo con runtimes que Amatista controla herramienta por herramienta.
+- Q no usa herramientas del taller y el taller no usa la memoria de Q. Se comprueba al ejecutar, no solo en el catálogo.
+- Cada recuerdo se guarda o se olvida con la confirmación del usuario, que ve el texto exacto, en un diálogo que la confianza de sesión no puede saltear.
+- La memoria vive en la PC y nunca guarda credenciales ni datos de pago. El usuario la ve, la edita, la borra y la exporta sin pasar por un modelo.
+- Al modelo de Q le llegan solo los recuerdos relevantes, marcados como datos y no como instrucciones.
+- Q nunca aprueba nada por el usuario.
+
+Implementado en Q1 ([Q1.md](Q1.md)). Diseño: §4d.
+
+## C14 — Q delega al taller
+
+- Q ve los paneles abiertos (nunca a sí mismo) y delega solo con la aprobación del usuario, que ve el destino y el pedido exacto, sin "confiar en la sesión".
+- El panel recibe solo el pedido aprobado: ni la conversación, ni la memoria, ni la persona de Q.
+- Las acciones del panel delegado piden su propia aprobación al usuario. Q no las ve ni las responde, y el diálogo dice quién lo pide.
+- Un pedido con forma de credencial no se delega. Uno vacío, demasiado largo o dirigido a un panel ocupado se rechaza sin preguntar.
+- La respuesta completa queda en el panel. A Q le llega con un tope, la resume y deja un enlace al panel.
+- Si Q cancela, se cancela también el turno delegado.
+
+Implementado en Q2 ([Q2.md](Q2.md)), salvo la prueba de cancelar a mitad de una delegación. Diseño: §4d.
+
+## Estado de implementación (2026-11-22)
+
+Rama `experiment/amatista-cubic`. Cada etapa tiene su doc en esta carpeta; el contrato de interfaces está en [`docs/_arch/CONTRACT.md`](../../_arch/CONTRACT.md). Las pruebas del mockup ([VERIFICATION.md](VERIFICATION.md)) no cuentan para la app.
+
+| Cláusula o caso | Estado | Etapa | Evidencia y lo que falta |
+|---|---|---|---|
+| C0 · Alcance | Cambiado por el diseño v2 (K0) | — | Pasó de documentación y mockup a implementación en `src/`, sobre `master` (`d3b49c7`), en una rama propia. K0 (2026-11-22): SPEC y este contrato llevan una nota de estado que remite al diseño v2; la tabla de caras de SPEC sigue describiendo el mockup |
+| C1 · Fidelidad visual | Parcial; reparto cambiado por D1 y D2 | K1, K4, M1 | Cubo de seis caras con los paneles reales (K1). "Frente 01, derecha 02, techo 03" ya no aplica: las laterales son los paneles, arriba tareas y evidencia, abajo memoria y sistema. Enfoque frontal: "Ampliar" (M1). En lugar de dock y mapa: barra de controles y vista general con 6 tapas (K1, K4). Falta la comparación con la referencia (V1) |
+| C2 · Identidad y estado | Cumplido; cambiado por D3 en un punto | K1, K2 | La cara no es la identidad del chat (`openPanels`); una instancia de `ChatPanel` por panel; borrador intacto (K1, 36/36); foco y cara de frente, el mismo estado (`reconcileFrontAndFocus`, K2). Por D3, girar no conecta ni desconecta, pero apaga control de escritorio, navegador y confianza del panel que deja de estar de frente (K2). Los tipos sugeridos se reemplazaron por `CubeFace`, `CubeOrientation` y `CubeFaceContent`; solo se guarda `layoutMode` |
+| C3 · Visibilidad y aprobaciones | Cumplido con D3 | K2 | `spatial-visibility.test.ts` (6/6 en rojo antes; 9 reglas de main mutadas, todas detectadas); app real 34/34 con una aprobación real en una cara de atrás: aviso "Traer al frente", nunca se aprueba sola. Volver a la grilla no cierra la sesión (K1) |
+| C4 · Navegador nativo | Parcial; cambiado | K1, K2, M1 | La vista sale de la pantalla mientras el panel no está plano (K1); al dejar de estar de frente, main apaga el navegador y destruye la vista, y detrás no se puede prender (K2); ampliar o reducir cuenta como animación (M1). Cambiado: en vez del "estado explícito" en la cara (diseño §3), el navegador se apaga. Falta observar la vista real (V7) |
+| C5 · Eventos e interacción | Cumplido en su mayor parte; enfoque cambiado | K1, K4, M1 | Umbral de 7 px (K1); arrastrar no envía, no aprueba ni cierra, con la guarda de 450 ms (M1, 25/25); escribir y seleccionar no giran; atajos fuera de campos, diálogos y modificadores; Tab solo en la cara de frente (K4, 32/32). Cambiado: el enfoque es "Ampliar" y no un diálogo modal; Escape reduce primero (M1). Sin prueba propia: "las caras inaccesibles no son el único camino a una función" |
+| C6 · Rendimiento y preferencias | Parcial | K1, K4, M1 | Arrastre e inercia, un paso por cuadro en el DOM; React al soltar (K4, M1). Movimiento reducido, también con la app abierta (K4), sin inercia (M1). Salida a la grilla (K1, D4). Medido solo en este equipo: 60 fps; script del arrastre −69 % (K4). Falta: presupuesto definitivo, otro equipo o visor, decidir el resumen liviano durante el arrastre |
+| C7 · Adaptadores | Cumplido con otros nombres | K1, K2, K3 | Modelo puro `spatial-layout.ts` (K1); escena `useCubeView` (`CubeLayout.tsx`); visibilidad en main, `setPanelSpatialVisibility` (K2); datos de las caras, `chat-overview.ts` (K3). Los componentes candidatos (`CubicWorkspace`, `CubeScene`, `FaceDock`, `CubeNet`, `FocusedFace`) no existen |
+| C8 · Aceptación | Ver V1 a V11 | — | — |
+| C9 · Entrega y revisión | Parcial | todas | La captura original no cambió desde `23e90ec`. Capturas por etapa en `assets/` (`k1-*`, `k2-*`, `k3-*`, `m1-*`, `vz1-*`, `q1-*`, `q2-*`). Falta la revisión con el usuario antes de integrar y la integración con `master` |
+| C10 · Arriba y abajo | Cumplido | K3 | `chat-overview.test.ts` (las 5 del canal en rojo antes; 7 de 7 mutaciones detectadas); app real 30/30 |
+| C11 · Manipulación manual | Cumplido | M1 | `spatial-layout.test.ts` +3; app real 25/25 con mouse por CDP, sin acceso a cuentas, 0 ejecuciones |
+| C12 · Voz | Cumplido en escritorio, salvo cancelar por voz (VZ2) | VZ1 | `voice.test.ts` (14; 18 mutaciones detectadas); app real 34/34 y 6/6 sin motor, con micrófono, motor y ElevenLabs falsos. Falta Whisper real, ElevenLabs real y un micrófono físico |
+| C13 · Q y su memoria | Cumplido | Q1 | `q-memory.test.ts` (14; 21 mutaciones detectadas); servidor MCP por stdio; app real 31/31 con un modelo falso. Falta un modelo real y Claude Code real |
+| C14 · Q delega | Cumplido | Q2 | `q-workshop.test.ts` (6; 14 mutaciones detectadas); app real 20/20 (al panel no le llega la memoria de Q). Falta cancelar a mitad de una delegación y la delegación en el cubo con el panel atrás |
+| V1 · Inicio | Pendiente | — | Ajustado por §6. Hay capturas de K1 (`k1-cubo-frente.png`, `k1-vista-general.png`), sin comparación documentada con la referencia |
+| V2 · Seis caras | Cumplido | K1, K4 | Ajustado por §6. Barra de controles (K1), vista general con 6 tapas (K1; Enter en una tapa, K4) y teclas 1 a 6 (K4, 32/32). Arriba y abajo derechas desde cualquier giro (K1, prueba pura en rojo antes del arreglo) |
+| V3 · Estado | Parcial | K1 | Borrador intacto al pasar a cubo, girar y volver a la grilla, con 3 y 4 paneles (K1, 36/36). Falta con 1 panel (§6) y al volver de "Ampliar" (M1) |
+| V4 · Runtime | Pendiente | — | Ningún turno real mientras se gira (K1, K2). En main, el panel oculto sigue enganchado y recibe en vivo (`spatial-visibility.test.ts`, K2) |
+| V5 · Permisos | Cumplido con D3 | K2 | `spatial-visibility.test.ts` y app real 34/34: "Panel siguiente" y la vista general apagan el control de escritorio; volver al frente no lo prende |
+| V6 · Entradas | Cumplido | K4, M1 | Arrastres que terminan sobre "Enviar", "Cerrar panel" y "Traer al frente" no actúan; guarda de 450 ms; arrastrar sobre los mensajes no gira (M1, 25/25). Un 3 en el composer se escribe y no gira (K4, 32/32) |
+| V7 · Nativo | Pendiente | — | El código está (K1, K2, M1), pero la vista nativa real no se observó nunca: K1 no la activó, K2 la comprobó por el estado de main y M1 no la probó |
+| V8 · Accesibilidad | Cumplido | K4 | Lista V8 32/32 con teclas reales. Falta un lector de pantalla real |
+| V9 · Recuperación | Cumplido | K1, K2, K4 | Volver de la vista general (Escape, K4) y a la grilla sin volver a montar, con el borrador intacto y nada `inert` (K1 36/36, K2 34/34). Por D3, lo que se apagó al girar sigue apagado al volver |
+| V10 · Ventanas | Pendiente | — | El cubo tiene un tamaño mínimo de cara y no se probó en una ventana angosta (K4) |
+| V11 · Cambio de vista | Cumplido | K1 | Mismos nodos del DOM al pasar a cubo y volver, con el borrador intacto (K1, 36/36) |

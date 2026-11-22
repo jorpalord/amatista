@@ -328,7 +328,7 @@ test('Claude Code: el chat de Q ve solo su servidor MCP, sin herramientas del CL
   const permissions = internals.permissionArgs()
   assert.deepEqual(permissions.slice(0, 2), ['--permission-mode', 'default'])
   const allowed = permissions.slice(permissions.indexOf('--allowedTools') + 1, permissions.indexOf('--disallowedTools'))
-  assert.deepEqual(allowed, ['mcp__amatista-q__q_buscar_memoria', 'mcp__amatista-q__q_recordar', 'mcp__amatista-q__q_olvidar'])
+  assert.deepEqual(allowed, ['mcp__amatista-q__q_buscar_memoria', 'mcp__amatista-q__q_recordar', 'mcp__amatista-q__q_olvidar', 'mcp__amatista-q__q_ver_taller', 'mcp__amatista-q__q_delegar'])
   assert.deepEqual(permissions.slice(permissions.indexOf('--disallowedTools') + 1), Q_CLAUDE_BLOCKED_TOOLS)
   for (const tool of ['Bash', 'Read', 'Write', 'Edit', 'WebFetch', 'Grep', 'Glob']) assert.ok(Q_CLAUDE_BLOCKED_TOOLS.includes(tool), tool)
   const mcp = internals.claudeMcpArgs()

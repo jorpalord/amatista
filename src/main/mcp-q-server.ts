@@ -1,5 +1,5 @@
 // Q1 (docs/_experiments/cubic-interface/Q1.md): servidor MCP de Q para Claude Code. Solo expone la memoria personal
-// (buscar, recordar, olvidar); cada llamada la ejecuta Amatista por el pipe de aprobaciones, con el mismo
+// (buscar, recordar, olvidar) y, desde Q2, el taller (ver los paneles, delegar); cada llamada la ejecuta Amatista por el pipe de aprobaciones, con el mismo
 // ToolRegistry.execute() que por API (rol 'q' tomado del chat vivo, confirmacion del usuario para guardar u olvidar).
 // Bundle aparte (out/main/mcp-q-server.cjs) para que el chat de Q no vea ninguna herramienta del taller.
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
@@ -62,6 +62,23 @@ server.tool(
   'Borra un recuerdo por su id (m_...). El usuario confirma el borrado.',
   { id: z.string().describe('Id del recuerdo (m_...).') },
   async ({ id }) => run('q_olvidar', { id })
+)
+
+server.tool(
+  'q_ver_taller',
+  'Lista los paneles abiertos del taller (numerados, con su proyecto, modelo y si estan libres). Solo lectura. Usala antes de q_delegar.',
+  {},
+  async () => run('q_ver_taller', {})
+)
+
+server.tool(
+  'q_delegar',
+  'Le pasa un pedido a un panel del taller y espera su respuesta. El usuario aprueba cada delegacion viendo el pedido exacto; el panel trabaja con sus propias aprobaciones. Pedido autocontenido, sin credenciales; resumi la respuesta.',
+  {
+    destino: z.string().describe('Numero del panel segun q_ver_taller, o el titulo exacto de un chat.'),
+    pedido: z.string().describe('El pedido completo para el panel, tal como lo va a recibir.')
+  },
+  async ({ destino, pedido }) => run('q_delegar', { destino, pedido })
 )
 
 void server.connect(new StdioServerTransport())

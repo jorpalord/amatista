@@ -13,6 +13,7 @@
 // independiente de los demas.
 import { ipcMain, Notification } from 'electron'
 import { realpathSync } from 'node:fs'
+import path from 'node:path'
 import { CodexClient } from './codex-client'
 import { ApiAgentRuntime, TurnCancelledError } from './api-agent-runtime'
 import { CliAgentRuntime } from './cli-agent-runtime'
@@ -40,7 +41,7 @@ import { AGENTS_MD_LINE_WARNING_THRESHOLD, refreshAgentsMdCache } from './agents
 import { McpManager } from './mcp-client'
 import { LspManager } from './lsp-manager'
 import { TerminalManager } from './terminal-manager'
-import { getChatRemoteSessionId, getChatTitle, getPersonaText, isPrincipalChat, listChatSessionsForWindowDiscovery, panelAliasForTitle, setChatRemoteSessionId, setTodos } from './chat-store'
+import { getChatRemoteSessionId, getChatSessionMeta, getChatTitle, getPersonaText, isPrincipalChat, listChatSessionsForWindowDiscovery, panelAliasForTitle, setChatRemoteSessionId, setTodos } from './chat-store'
 import {
   attachPanelToChat,
   beginComputerUseAction,
@@ -100,8 +101,8 @@ import { refreshTaskEvidence, resolveTaskForRun } from './task-store'
 import { chatOverview } from './chat-overview'
 import { AssistantOutputWriter, STOPPED_MARK, codexMessageKey, persistInjectedUserMessage, persistSystemNotice } from './turn-output'
 import { asRecord, extractAssistantText } from '../shared/agent-event-text'
-import { isQChat, isQRuntimeSupported } from '../shared/q-assistant'
-import { ensureQChat, qWorkspaceDir } from './q-assistant'
+import { isQChat, isQRuntimeSupported, type QWorkshopEntry } from '../shared/q-assistant'
+import { ensureQChat, qWorkspaceDir, type QWorkshopAccess } from './q-assistant'
 
 const DEBUG_TOOLS = process.env.AMATISTA_DEBUG_TOOLS === '1'
 
@@ -148,6 +149,35 @@ function assertSessionWorkspaceStillActive(chatId: string, connectingWorkspace: 
  * check, sin distinguir "borrado" de "deshabilitado" -- desde la
  * perspectiva de esta tool da igual, ninguno de los dos es usable).
  */
+/** Q2 (docs/_experiments/cubic-interface/Q2.md): el taller visto desde Q. Los chats con un panel abierto (nunca Q),
+ *  numerados en el orden del registro; delegar usa el mismo camino que send_to_window (import dinamico, mismo motivo). */
+function qWorkshopAccess(): QWorkshopAccess {
+  return {
+    list: () => {
+      const entries: QWorkshopEntry[] = []
+      for (const [chatId, session] of sessionRegistry) {
+        if (isQChat(chatId) || !session.visiblePanelId) continue
+        const meta = getChatSessionMeta(chatId)
+        if (!meta) continue
+        entries.push({
+          number: entries.length + 1,
+          chatId,
+          title: meta.title,
+          ...(session.activeWorkspace ? { workspaceName: path.basename(session.activeWorkspace) } : {}),
+          ...(session.model ? { modelName: session.model.displayName || session.model.model } : {}),
+          connected: Boolean(session.activeRuntime),
+          busy: Boolean(session.turnInFlight)
+        })
+      }
+      return entries
+    },
+    delegate: async (chatId, message) => {
+      const { delegateFromQ } = await import('./cross-window-messaging.js')
+      return delegateFromQ({ destinationChatId: chatId, message })
+    }
+  }
+}
+
 function listWindowsForSession(session: SessionRuntimeState): Array<{ title: string; status: string; alias?: string }> {
   return listChatSessionsForWindowDiscovery()
     .filter(row => row.id !== session.activeChatId)
@@ -182,7 +212,7 @@ export function buildSessionToolContext(chatId: string, session: SessionRuntimeS
     sessionId: chatId,
     confirm: (title, detail) => requestSessionToolApproval(chatId, title, detail),
     hardConfirm: (title, detail) => requestHardToolApproval(chatId, title, detail),
-    ...(isQChat(chatId) ? { assistantRole: 'q' as const } : {}),
+    ...(isQChat(chatId) ? { assistantRole: 'q' as const, qWorkshop: qWorkshopAccess() } : {}),
     computerUseActive: session.computerUseActive,
     computerUseAbortSignal: session.turnAbortSignal?.signal,
     computerUseBegin: () => beginComputerUseAction(chatId),
@@ -1416,8 +1446,8 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
       // identico al de antes: se construye un literal nuevo por llamada, igual que siempre.
       const buildApiToolContext = (): ExecuteContext => ({
         workspace: toolWorkspace!,
-        // Q1: el chat de Q solo corre su memoria (toolRegistry.execute lo comprueba).
-        ...(isQChat(chatId) ? { assistantRole: 'q' as const } : {}),
+        // Q1: el chat de Q solo corre su memoria (toolRegistry.execute lo comprueba). Q2: y ve el taller.
+        ...(isQChat(chatId) ? { assistantRole: 'q' as const, qWorkshop: qWorkshopAccess() } : {}),
         // Fix real de TOCTOU (docs/_arch/verify_toctou_fix_design.md):
         // mismo chatId ya usado abajo para requestSessionToolApproval()
         // -- identificador real y estable de ESTA sesion, para que

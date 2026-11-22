@@ -454,7 +454,10 @@ const TOOL_STEP_LABELS: Record<string, { one: string; many: string }> = {
   // Q1: la memoria de Q (cuenta pedidos: recordar y olvidar los confirma el usuario).
   q_buscar_memoria: { one: 'buscó en su memoria', many: 'buscó en su memoria ({n}x)' },
   q_recordar: { one: 'propuso 1 recuerdo', many: 'propuso {n} recuerdos' },
-  q_olvidar: { one: 'propuso olvidar 1 recuerdo', many: 'propuso olvidar {n} recuerdos' }
+  q_olvidar: { one: 'propuso olvidar 1 recuerdo', many: 'propuso olvidar {n} recuerdos' },
+  // Q2: el taller.
+  q_ver_taller: { one: 'miró el taller', many: 'miró el taller ({n}x)' },
+  q_delegar: { one: 'delegó 1 pedido', many: 'delegó {n} pedidos' }
 }
 
 /** "Ejecutado 1 comando, editó 2 archivos" a partir de las lineas crudas
@@ -1597,6 +1600,8 @@ interface ChatPanelProps {
   /** Q1 (docs/_experiments/cubic-interface/Q1.md): 'q' = el chat de Q en el globo de la mascota. Oculta los controles
    *  del taller (workspace, sandbox, modo plan, control de escritorio, adjuntos, menu de modelo). */
   variant?: 'q'
+  /** Q2: abre (o enfoca) el chat del taller de una tarjeta "Ver en el panel". */
+  onOpenChat?: (chatId: string) => void
 }
 
 /**
@@ -1652,7 +1657,8 @@ function ChatPanel(props: ChatPanelProps) {
     onOpenSettings,
     spatialTransformed = false,
     spatiallyHidden = false,
-    variant
+    variant,
+    onOpenChat
   } = props
   const isQ = variant === 'q'
 
@@ -3666,6 +3672,16 @@ function ChatPanel(props: ChatPanelProps) {
                   title={`Recibido de la ventana "${message.crossWindow.windowLabel}"`}
                 >
                   ⇄ {message.crossWindow.windowLabel}
+                  {/* Q2: la respuesta de una delegacion de Q quedo en ese panel: un click lo trae (lo enfoca o lo abre). */}
+                  {message.crossWindow.chatId && onOpenChat && (
+                    <button
+                      type="button"
+                      className="cross-window-open"
+                      onClick={() => onOpenChat(message.crossWindow!.chatId!)}
+                    >
+                      Ver en el panel
+                    </button>
+                  )}
                 </div>
               )}
               <ChatMessageView message={message} onOpenImage={onOpenImage} />
@@ -4529,18 +4545,26 @@ export default function App() {
   // Dialogo de aprobacion: en la grilla, el del panel enfocado o, si no tiene, el de cualquier panel (como siempre).
   // En el cubo (K2, D3), solo el del panel de frente: los de las otras caras van al aviso "Traer al frente" del cubo,
   // para no responder algo sin ver de que panel viene.
-  function pickApproval<T>(byPanel: Record<string, T | null>): T | null {
-    if (qOpen && byPanel[Q_PANEL_ID]) return byPanel[Q_PANEL_ID] ?? null
+  function pickApprovalPanel<T>(byPanel: Record<string, T | null>): string | null {
+    if (qOpen && byPanel[Q_PANEL_ID]) return Q_PANEL_ID
     if (cubeEnabled) {
       const front = openPanels.find((_entry, index) => cube.isPanelInteractive(index))
-      return front ? byPanel[front.panelId] ?? null : null
+      return front && byPanel[front.panelId] ? front.panelId : null
     }
-    return (focusedPanelId ? byPanel[focusedPanelId] : undefined)
-      ?? Object.values(byPanel).find((value): value is T => Boolean(value))
-      ?? null
+    if (focusedPanelId && byPanel[focusedPanelId]) return focusedPanelId
+    return Object.keys(byPanel).find(panelId => panelId !== Q_PANEL_ID && Boolean(byPanel[panelId])) ?? null
+  }
+  function pickApproval<T>(byPanel: Record<string, T | null>): T | null {
+    const panelId = pickApprovalPanel(byPanel)
+    return panelId ? byPanel[panelId] ?? null : null
   }
   const visibleApproval = pickApproval(panelApprovals)
   const visibleToolApproval = pickApproval(panelToolApprovals)
+  // Q2: de quien es el pedido que se esta aprobando (Q o un panel del taller), para no confundirlos.
+  const toolApprovalPanelId = pickApprovalPanel(panelToolApprovals)
+  const toolApprovalOrigin = toolApprovalPanelId === Q_PANEL_ID
+    ? 'Q'
+    : toolApprovalPanelId ? panelStatuses[toolApprovalPanelId]?.chatTitle ?? null : null
 
   // Q1: modelo de Q, su chat (con su carpeta propia, que prepara main) y el estado de la mascota.
   const qModel = findQModel(settings)
@@ -6162,6 +6186,11 @@ export default function App() {
               autoConnectRequestId={null}
               onAutoConnectResult={() => undefined}
               onOpenSettings={() => setSettingsOpen(true)}
+              onOpenChat={chatId => {
+                // Q2: el globo se cierra para que el panel quede a la vista (Q se reabre con su globo).
+                openChatInPanel(chatId)
+                setQOpen(false)
+              }}
             />
           )}
         </QDrawer>
@@ -7664,6 +7693,9 @@ export default function App() {
         <div className="approval-overlay">
           <div className="approval-dialog">
             <h3>Aprobacion requerida</h3>
+            {toolApprovalOrigin && (
+              <p className="approval-origin">Lo pide: {toolApprovalOrigin === 'Q' ? 'Q' : `«${toolApprovalOrigin}» (panel del taller)`}</p>
+            )}
             <small>{visibleToolApproval.title}</small>
             {visibleToolApproval.title.startsWith('Escribir archivo:') ? (
               <pre className="diff-block">

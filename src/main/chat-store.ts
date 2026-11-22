@@ -307,7 +307,8 @@ function parseCrossWindow(value: string | null): CrossWindowMeta | undefined {
     return {
       direction,
       windowLabel,
-      providerType: typeof record.providerType === 'string' ? record.providerType as CrossWindowMeta['providerType'] : undefined
+      providerType: typeof record.providerType === 'string' ? record.providerType as CrossWindowMeta['providerType'] : undefined,
+      ...(typeof record.chatId === 'string' && record.chatId ? { chatId: record.chatId } : {})
     }
   } catch {
     return undefined
@@ -379,6 +380,14 @@ export function isPrincipalChat(chatId: string): boolean {
  *  se le asigno cada sub-tarea de parallel_ask (mismo query exacto que
  *  isPrincipalChat de arriba, solo que devuelve el titulo en vez del
  *  booleano ya derivado). null si el chat no existe. */
+/** Q2: titulo y modelo de un chat por id (no borrado). null si no existe. */
+export function getChatSessionMeta(chatId: string): { id: string; title: string; providerId?: string; modelId?: string } | null {
+  const row = db().prepare('SELECT id, title, provider_id, model_id FROM chat_sessions WHERE id = ? AND deleted_at IS NULL').get(chatId) as
+    { id: string; title: string; provider_id: string | null; model_id: string | null } | undefined
+  if (!row) return null
+  return { id: row.id, title: row.title, providerId: row.provider_id ?? undefined, modelId: row.model_id ?? undefined }
+}
+
 export function getChatTitle(chatId: string): string | null {
   const row = db().prepare('SELECT title FROM chat_sessions WHERE id = ?').get(chatId) as { title: string } | undefined
   return row?.title ?? null

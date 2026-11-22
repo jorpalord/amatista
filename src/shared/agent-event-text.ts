@@ -200,7 +200,9 @@ export function formatToolDoneStep(params: Record<string, unknown>): string {
 const Q_TOOL_STATUS: Record<string, string> = {
   q_buscar_memoria: 'Buscando en la memoria',
   q_recordar: 'Esperando que confirmes el recuerdo',
-  q_olvidar: 'Esperando que confirmes el olvido'
+  q_olvidar: 'Esperando que confirmes el olvido',
+  q_ver_taller: 'Mirando el taller',
+  q_delegar: 'Delegando al taller (confirmás y el panel trabaja)'
 }
 
 export function formatToolRunningStatus(params: Record<string, unknown>): string {

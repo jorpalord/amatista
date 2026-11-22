@@ -13,7 +13,7 @@ export function isQChat(chatId: string | null | undefined): boolean {
   return chatId === Q_CHAT_ID
 }
 
-export const Q_TOOL_NAMES = ['q_buscar_memoria', 'q_recordar', 'q_olvidar'] as const
+export const Q_TOOL_NAMES = ['q_buscar_memoria', 'q_recordar', 'q_olvidar', 'q_ver_taller', 'q_delegar'] as const
 export type QToolName = (typeof Q_TOOL_NAMES)[number]
 export const Q_TOOL_NAME_SET: ReadonlySet<string> = new Set(Q_TOOL_NAMES)
 
@@ -44,6 +44,24 @@ export interface QMemoryItem {
   /** Ultima vez que el recuerdo se le paso a Q (para ordenar y para que el usuario vea cuales se usan). */
   lastUsedAt: string | null
 }
+
+/** Q2: un panel del taller, como lo ve Q (numerado en el orden del registro al consultarlo; `q_delegar` resuelve el
+ *  numero contra la ultima lista que vio Q). */
+export interface QWorkshopEntry {
+  number: number
+  chatId: string
+  title: string
+  workspaceName?: string
+  modelName?: string
+  /** Conectado a un modelo ahora mismo. */
+  connected: boolean
+  /** Con un turno en curso: no acepta otro pedido hasta terminar. */
+  busy: boolean
+}
+
+/** Q2: tope de un pedido delegado y de lo que vuelve a Q de la respuesta (el resto queda en el panel). */
+export const MAX_DELEGATION_CHARS = 8000
+export const MAX_DELEGATION_RESULT_CHARS = 6000
 
 /** Un recuerdo es una idea corta; lo largo no es memoria personal sino un documento. */
 export const MAX_MEMORY_CHARS = 500

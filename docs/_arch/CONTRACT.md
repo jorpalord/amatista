@@ -7125,3 +7125,232 @@ Tercer incremento del bloque 4 (`docs/_arch/evolucion/PLAN.md`). Contrato: `evol
 - Codex por API key: la forma de contar es la de OpenAI; no se probó con un turno real.
 
 Archivos: `src/main/price-table.ts`, `src/main/price-table-data.ts` (nuevos), `src/main/api-agent-runtime.ts`, `src/main/usage.ts`, `src/main/run-store.ts`, `src/main/ipc-agent.ts`, `src/main/tool-registry.ts`, `src/main/compaction-engine.ts`, `src/shared/types.ts`, `tests/regression/price-table.test.ts`, `tests/regression/_fixtures/prices/tabla-de-prueba.json` (nuevos), `tests/regression/run-lifecycle.test.ts`.
+
+## Espacio cúbico (rama experiment/amatista-cubic) — K1 a Q2
+
+Rama experimental `experiment/amatista-cubic`, creada desde `master` en `d3b49c7` (con `dc6f369`, 0.17.0, integrado en `4ed62d5`). Diseño vigente: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` (decisiones D1–D7 en §1, incrementos en §5, aceptación en §6); el contrato del experimento es `docs/_experiments/cubic-interface/CONTRACT.md`. Cada subsección fija las interfaces y las invariantes de una etapa; **el detalle de cada verificación está en el doc de su etapa** (`docs/_experiments/cubic-interface/<ETAPA>.md`). Lo abierto de la rama está en PENDING.md ("Espacio cúbico").
+
+### K1 — El cubo con los paneles reales
+
+**Contrato:**
+- **Modelo espacial puro** (`src/shared/spatial-layout.ts`, sin DOM, para reutilizar en XR):
+  - `CubeFace = 'front' | 'right' | 'back' | 'left' | 'top' | 'bottom'`.
+  - `CubeOrientation { yaw: number; pitch: number }`; `INITIAL_ORIENTATION = { yaw: 0, pitch: 0 }`. Convención de CSS: una cara lateral de ángulo `a` está de frente cuando `yaw + a` es múltiplo de 360; arriba con `pitch` −90 y abajo con 90.
+  - `CubeFaceContent = { kind: 'panel'; panelId; slot } | { kind: 'empty'; slot } | { kind: 'tasks' } | { kind: 'memory' }`.
+  - `LATERAL_FACES` (`front`, `right`, `back`, `left`: el orden del reparto), `LATERAL_ANGLE` (0, 90, 180, 270), `DRAG_THRESHOLD_PX = 7`, `DEGREES_PER_PX = 0.35`.
+- **Funciones puras:**
+  - `layoutFaces(panelIds): Record<CubeFace, CubeFaceContent>`: los paneles abiertos ocupan el anillo en orden (D1); arriba `tasks` y abajo `memory` (D2); una cara sin panel es `empty`; más de 4 paneles se ignoran.
+  - `snapOrientation(orientation)`: `yaw` al múltiplo de 90 más cercano y `pitch` a −90, 0 o 90 (D6).
+  - `frontFace(orientation): CubeFace` (alinea antes de decidir).
+  - `orientationForFace(face, current?)`: el giro más corto, nunca una vuelta entera.
+  - `rotateRing(current, steps)`: +1 panel siguiente, −1 anterior, siempre en el anillo.
+  - `dragOrientation(start, dx, dy, degreesPerPx?)` (`pitch` acotado a ±90) e `isDrag(dx, dy)` (umbral de 7 px, C5).
+  - `isFaceInteractive(face, orientation, overview)`: **solo la cara de frente, alineada y fuera de la vista general** (D3, D5).
+  - `faceTransform(face, width, height, yaw?)`: arriba y abajo compensan el giro con `rotateZ` de a 90° (nunca quedan cabeza abajo). `cubeTransform(orientation, width, height, overview)`: la cara de frente queda en el plano de la pantalla, a escala 1:1.
+- **Escena** (`src/renderer/src/CubeLayout.tsx`): `useCubeView(enabled, panels: CubePanel[], options: CubeViewOptions): CubeView`, con `CubePanel { panelId, chatId, title }`. `CubeView.slotProps(index)` ubica la ranura en su cara y le pone `inert` si no está de frente; `CubeView.isPanelFlat(index)`: de frente, sin animación ni arrastre (su rectángulo en pantalla es real).
+- **Setting:** `AppSettings.layoutMode?: 'grid' | 'cube'` (ausente = grilla). Clasificado `'renderer'` en `ipc-settings.ts`; `settings-store.ts` lo guarda plano y cualquier otro valor vuelve como `'grid'`. Lo escribe solo el interruptor "Vista: grilla / cubo" de la barra superior.
+- **Invariantes:**
+  - **La cara no es la identidad del chat.** Qué chat tiene cada panel sigue en `openPanels` (`App.tsx`); el cubo solo decide dónde se dibuja.
+  - **Una sola instancia de `ChatPanel` por panel**, la misma en las dos vistas: escenario > rotor > una ranura por panel (`key` = `panelId`) > `ChatPanel`. En la grilla, `.cube-rotor, .panel-slot { display: contents; }`. **Cambiar de vista no vuelve a montar ningún panel** ni pierde el borrador (V11).
+  - Solo la cara de frente es usable; las demás llevan `inert` (fuera del mouse y del teclado). El panel de frente pasa a ser el enfocado de la app.
+  - El navegador integrado sale de la pantalla mientras su panel no está plano (`ChatPanel` recibe `spatialTransformed = !isPanelFlat(index)`): bajo una rotación 3D, `getBoundingClientRect()` da el rectángulo proyectado. Provisorio hasta K2.
+  - Respeta `prefers-reduced-motion`.
+
+**Verificación:** `tests/regression/spatial-layout.test.ts` (7; arriba y abajo derechas desde 7 giros, en rojo antes del arreglo); app real con almacenamiento aislado en D: **36/36** por CDP; suite **289/289 en 2 de 3 corridas** (en la otra, la intermitencia conocida de `process-tree-call-sites`); typecheck y build limpios. Detalle en [K1.md](../_experiments/cubic-interface/K1.md).
+
+**No verificado:** el navegador integrado al girar (la prueba no lo activó); un turno real de un modelo mientras se gira (V4); el control de escritorio al dejar de estar de frente (V5, pasa a K2); la accesibilidad completa y la fluidez con 4 paneles (K4).
+
+Archivos (commit `ec338de`): `src/shared/spatial-layout.ts`, `src/renderer/src/CubeLayout.tsx` (nuevos), `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`, `src/shared/types.ts`, `src/main/ipc-settings.ts`, `src/main/settings-store.ts`, `tests/regression/spatial-layout.test.ts` (nuevo).
+
+### K2 — La visibilidad del cubo conectada a main
+
+**Contrato:**
+- **Estado en main** (`src/main/runtime-state.ts`): `SessionRuntimeState.spatiallyHidden: boolean`, verdadero si el panel que muestra el chat está en una cara que no es la de frente o el cubo está en la vista general. `attachPanelToChat` y `detachPanelFromChat` lo vuelven a `false`.
+- **`setPanelSpatialVisibility(panelId, visible): { success: boolean }`**: solo lo cambia el panel que muestra el chat (`visiblePanelId === panelId`); cualquier otro recibe `{ success: false }`. Al ocultarse aplica **las mismas reglas que `detachPanelFromChat`**: `setComputerUseActive(chatId, false)` (suelta el atajo de pánico si no queda ningún chat armado), `setBrowserControlActive(chatId, false)` (destruye la vista), `setSessionToolTrust(chatId, false)` y `pwaRuntime?.setPlacement(null)` (DeepSeek). Después, `broadcastBackgroundActivity()`.
+- `isPanelSpatiallyHidden(panelId): boolean`.
+- **IPC** (`src/main/ipc-agent.ts`):
+  - **`agent:spatialVisibility:set`** (nuevo): `{ panelId: string; visible: boolean }` → `{ success: boolean }`. Preload: `forPanel(panelId).setSpatialVisibility(visible)`.
+  - `agent:computerUse:set` y `agent:browserControl:set` (`{ panelId, active }`): `active: true` en un panel oculto → `{ success: false }`. Apagar siempre se puede.
+  - `deepseekPwa:setView` (`{ panelId, bounds }`): con `bounds` en un panel oculto → `{ success: false }`. `bounds: null` (ocultar) siempre se puede.
+- **Segundo plano:** un chat con turno en curso y `spatiallyHidden` entra en `background:activity` (la lista de la barra superior) y en el aviso de fin de turno de `runTurnForWindow`, igual que un chat sin panel.
+- **Foco y cara de frente** (`spatial-layout.ts`): `reconcileFrontAndFocus({ panelIds, focusedPanelId, frontPanelId, overview, focusMoved }): FrontFocusAction`, con `FrontFocusAction = { kind: 'bring'; panelId } | { kind: 'focus'; panelId } | null`. Si el foco cambió desde afuera o recién se pasó a cubo, gana el foco y su panel se trae al frente; si no, gana la cara de frente; en la vista general el foco no se toca. Se decide con el foco anterior (sin rebote).
+- **Renderer:** `ChatPanel` recibe `spatiallyHidden = !cube.isPanelInteractive(index)`, se lo informa a main cada vez que cambia y lo repite después de cada attach. `CubeView.isPanelInteractive(index)` (de frente, alineada, fuera de la vista general, aunque todavía esté terminando de girar) y `CubeView.bringPanelToFront(panelId)`; `CubeViewOptions.focusedPanelId`, `attentionPanelIds` y `onFrontPanelChange`.
+- **Aprobaciones en el cubo:** el diálogo se muestra solo para el panel de frente. Una aprobación de otra cara aparece en el aviso `.cube-attention` ("Aprobacion pendiente en Panel N · título", botón "Traer al frente"), que gira el cubo; recién ahí aparece el diálogo. En la grilla, nada cambia.
+- `tests/regression/_support/electron-stub.cjs` suma `globalShortcut`.
+- **Invariantes:**
+  - **Visible = la cara de frente alineada** (D3). Las caras que se ven en perspectiva no cuentan.
+  - **Dejar de estar de frente no desengancha:** el panel sigue recibiendo en vivo los eventos de su turno.
+  - **Volver al frente no prende nada** (el mismo criterio que el desenganche: lo prende la persona).
+  - **En una cara de atrás no se prende nada:** ni control de escritorio, ni navegador, ni la vista de DeepSeek.
+  - **Una aprobación de atrás nunca se aprueba sola**, no queda escondida y no se responde sin ver su panel.
+
+**Verificación:** `tests/regression/spatial-visibility.test.ts` (6, por los handlers IPC reales; **6/6 en rojo** contra el código anterior; las 9 reglas nuevas de main quitadas una por una, cada vez cayó al menos una prueba); `spatial-layout.test.ts` +1; app real con almacenamiento aislado en D: **34/34**, con una aprobación real pedida por el pipe de main en una cara de atrás; suite **296/296 en 3 de 3 corridas**; typecheck y build limpios. Detalle en [K2.md](../_experiments/cubic-interface/K2.md).
+
+**No verificado:** el aviso de fin de turno con el chat en una cara de atrás (necesita un turno real); un turno real mientras se gira (V4); la vista real de DeepSeek (probada en main con una vista falsa); la vista nativa del navegador (comprobada por el estado de main y el interruptor, no observándola); el diálogo de aprobaciones de Codex (`serverRequest`).
+
+Archivos (commit `792280c`): `src/main/runtime-state.ts`, `src/main/ipc-agent.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/shared/spatial-layout.ts`, `src/renderer/src/CubeLayout.tsx`, `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`, `tests/regression/spatial-visibility.test.ts` (nuevo), `tests/regression/spatial-layout.test.ts`, `tests/regression/_support/electron-stub.cjs`.
+
+### K3 — Arriba y abajo con los datos del chat de frente
+
+**Contrato:**
+- **Canal `chat:overview`** (`src/main/ipc-agent.ts`): request `chatId: string` → `ChatOverview | null` (`null` si el pedido no es un string no vacío). Preload: `universalAgent.chatOverview(chatId)`. Lo arma `chatOverview(chatId): ChatOverview` (`src/main/chat-overview.ts`), un adaptador que **no depende del cubo** (sirve igual para el teléfono o un visor).
+- **`ChatOverview`** (`src/shared/types.ts`):
+  - `chatId: string`;
+  - `todos: TodoList`: la última lista de `todo_write` (`chat_sessions.todos`, por `getTodos`); `[]` si nunca hubo;
+  - `memory: { summary: string; topics: Record<string, MemoryTopic> } | null`: el resumen y los temas de la compactación (`getChatSummaryState`); `null` si nunca se compactó;
+  - `system: { hasSession, connected, runtime, providerName, modelName, authMode, workspace, sandbox, planMode: { active, enforced }, toolTrust, computerUse, browserControl, turnInFlight }`.
+- **Reglas puras** (`src/shared/chat-overview.ts`): `todoProgress(todos): TodoProgress` (`{ total, done, inProgress, pending }`), `SANDBOX_LABEL` y `sandboxLabel(mode)`, `authModeLabel(mode)`. Los nombres son los del selector del composer.
+- **Renderer** (`src/renderer/src/CubeFaces.tsx`): `TasksFace` y `MemoryFace` (`InfoFaceProps { chatId, title, live }`), con `useChatOverview(chatId, live)`: relee cada 3 s (`REFRESH_MS`) mientras la cara está de frente y, si no, una vez por chat; una respuesta que llega tarde no pinta otro chat. El cubo recibe el contenido por `CubeViewOptions.renderInfoFace(face: 'top' | 'bottom', { chatId, title, live })` y no sabe de datos.
+- **Arriba** usa la tarjeta, las acciones y las confirmaciones de E2.7: `TaskPanel.tsx` exporta `TaskCard`, `confirmAcceptance`, `confirmTaskDeletion` y `ActiveTaskSection`. Las acciones van por los canales `tasks:*` de siempre.
+- **Invariantes:**
+  - **El adaptador es solo lectura y nunca devuelve secretos:** ni la API key ni el endpoint.
+  - **Mirar un chat no le crea una sesión** (`sessionRegistry.get`, no `getSession`: el registro está acotado).
+  - Proveedor, modelo y tipo de autenticación solo si la sesión está conectada.
+  - **Arriba y abajo siempre muestran el chat del panel sobre el que se inclinó el cubo**; al girar el anillo, cambian.
+  - Sin compactación o sin lista, lo dicen: no se inventa nada.
+
+**Verificación:** `tests/regression/chat-overview.test.ts` (6, por el handler IPC real sobre la base real; **las 5 del canal en rojo** contra el código anterior; **7 de 7 mutaciones** del adaptador detectadas); app real con almacenamiento aislado en D: **30/30** (incluye marcar un criterio y aceptar la tarea desde arriba, con la misma confirmación); suite **302/302 en 3 de 3 corridas**; typecheck y build limpios. Detalle en [K3.md](../_experiments/cubic-interface/K3.md).
+
+**No verificado:** un turno real mientras se mira arriba o abajo (la relectura cada 3 s no la ejercitó un modelo); una compactación real (se sembró con la misma función); la conexión de una sesión conectada en la app real (probada en main con una sesión falsa); el botón "Tarea" del encabezado no se entera al instante de lo que se acepta desde arriba.
+
+Archivos (commit `b6215e5`): `src/main/chat-overview.ts`, `src/shared/chat-overview.ts`, `src/renderer/src/CubeFaces.tsx` (nuevos), `src/main/ipc-agent.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/shared/types.ts`, `src/renderer/src/TaskPanel.tsx`, `src/renderer/src/CubeLayout.tsx`, `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`, `tests/regression/chat-overview.test.ts` (nuevo).
+
+### K4 — Accesibilidad y fluidez con 4 paneles
+
+**Contrato:**
+- **Teclado** (`spatial-layout.ts`):
+  - `SHORTCUT_FACES = ['front', 'right', 'back', 'left', 'top', 'bottom']` y `faceForShortcut(key): CubeFace | null`: 1 a 4 los paneles, 5 arriba, 6 abajo; cualquier otra tecla, `null`.
+  - `isCubeKeyAllowed({ ctrlKey, altKey, metaKey, editing, modalOpen, defaultPrevented }): boolean`.
+  - `escapeOrientation(orientation, overview): CubeOrientation | null`: de la vista general, a la cara que estaba de frente; de arriba o abajo, al panel de debajo; en el anillo, `null` (la tecla queda libre).
+  - Los diálogos que bloquean los atajos (`MODAL_SELECTOR`, `CubeLayout.tsx`): `.approval-overlay`, `.task-overlay`, `.settings-panel`, `.image-viewer`, `.context-menu` y `[aria-modal="true"]`.
+- **Accesibilidad del escenario:** `CubeView.stageAria = { role: 'region', 'aria-label': 'Espacio cúbico de paneles' }`; barra `role="toolbar"` ("Navegación del cubo") con `aria-describedby` a la descripción de los atajos; flechas con `aria-label`; arriba, abajo y las tapas con `aria-keyshortcuts`; cada ranura con `tabIndex=-1`, `role="group"` y `aria-label` "Panel N · título".
+- **Arrastre fuera de React** (C6): `CubeView.rotorRef`. Cada movimiento guarda la orientación y la aplica directo en el DOM una vez por cuadro (`requestAnimationFrame`): el rotor, y arriba y abajo, que compensan el giro. React se entera una sola vez, al soltar.
+- **Invariantes:**
+  - **Ningún atajo actúa** mientras se escribe (campo, selector, contenido editable), con un diálogo abierto ni con Ctrl, Alt o Meta.
+  - **El foco nunca queda en algo que no se ve:** si queda en una cara `inert` o desaparece, pasa a la cara de frente. **Nunca al composer** (Enter no puede mandar el borrador).
+  - **Tab solo recorre la cara de frente y la barra.**
+  - El movimiento reducido responde también si la preferencia del sistema cambia con la app abierta.
+- **Propuesta abierta, no implementada:** mostrar las caras como un resumen liviano mientras se arrastra (DISENO_V2 §3, "Fluidez"). Se decide antes de XR.
+
+**Verificación:** `spatial-layout.test.ts` +3; app real con almacenamiento aislado en D:, lista V8 **32/32** con teclas reales (Tab: 253 elementos de frente y 5 de la barra, ninguno de atrás); medición en este equipo con 4 paneles de 120 mensajes: 60 fps y 0 tareas largas antes y después; el script del arrastre baja de 708 a 222 ms (**−69 %**) y, con la CPU ×4, de 4328 a 1267 ms (**−71 %**); suite **305/305 en 3 de 3 corridas**; typecheck y build limpios. Detalle en [K4.md](../_experiments/cubic-interface/K4.md).
+
+**No verificado:** un lector de pantalla real (NVDA o Narrador); la fluidez en otro equipo o con la ventana tapada; la fluidez visual de la animación de los giros; ventanas chicas (V10).
+
+Archivos (commit `aa19978`): `src/shared/spatial-layout.ts`, `src/renderer/src/CubeLayout.tsx`, `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`, `tests/regression/spatial-layout.test.ts`.
+
+### M1 — Manipulación manual en el escritorio
+
+**Contrato:**
+- **Inercia pura** (`spatial-layout.ts`, la misma regla para el mouse y, después, para las manos en XR):
+  - `PointerSample { t, x, y }` y `AngularVelocity { yaw, pitch }` (grados por ms).
+  - `RELEASE_WINDOW_MS = 80`, `INERTIA_FRICTION = 0.92` (por cuadro de 16,7 ms), `INERTIA_MIN_SPEED = 0.03`, `INERTIA_MAX_SPEED = 1.5`.
+  - `releaseVelocity(samples, releaseAt, degreesPerPx?): AngularVelocity` (los últimos 80 ms; si el puntero se detuvo antes de soltar, 0; con tope), `hasInertia(velocity)`, `inertiaStep(orientation, velocity, dtMs, friction?): { orientation, velocity, done }` (la inclinación frena en ±90) e `inertiaRest(orientation, velocity): CubeOrientation` (siempre alineada).
+- **Escape:** `EscapeAction = { kind: 'collapse' } | { kind: 'turn'; orientation } | null`; `escapeAction(orientation, overview, expanded)`: con la cara ampliada, primero reduce; después, como `escapeOrientation`.
+- **Escena** (`CubeLayout.tsx`): `CubeView.stageHandlers` (`onPointerDown`, `onPointerMove`, `onPointerUp`, `onPointerCancel`, `onPointerDownCapture`, `onMouseDownCapture`, `onClickCapture`, `onDoubleClickCapture`); enfoque "Ampliar" / "Reducir (Esc)" con `aria-pressed`; `GESTURE_GUARD_MS = 450`.
+- **Gestos:** se gira arrastrando el fondo del escenario (de frente) o cualquier punto (vista general); el contenido de un panel nunca empieza un giro. Click en una tapa de la vista general: la trae; doble click: la trae ampliada; doble click en el fondo, de frente: amplía o reduce. Sobre el contenido de un panel, el doble click no es del cubo.
+- **Invariantes:**
+  - **Ningún gesto envía, aprueba ni cierra** (§4b). El arrastre captura el puntero: si termina sobre "Enviar", "Cerrar panel" o "Traer al frente", el click va al escenario. **Guarda de gesto:** durante 450 ms después de traer una cara con un click, ningún click llega a su contenido.
+  - **El cubo siempre termina alineado** (D6), también en la vista general; el destino se escribe también en el DOM.
+  - Agarrar durante la inercia la frena; una tecla o un botón la cortan.
+  - **Movimiento reducido:** sin inercia ni animación; al soltar se alinea al instante.
+  - Ampliar o reducir cuenta como animación: mientras dura, ninguna cara está plana (la vista nativa no queda mal ubicada).
+
+**Verificación:** `spatial-layout.test.ts` +3; app real con mouse por CDP, almacenamiento aislado en D: y **sin acceso a ninguna cuenta**: **25/25** (con controles: un click real en "Enviar" a los 100 ms de traer la cara no envía y a los 700 ms sí); en la corrida final, 0 ejecuciones registradas y ningún envío; suite **308/308 en 3 de 3 corridas**; typecheck y build limpios. Detalle en [M1.md](../_experiments/cubic-interface/M1.md), que también documenta el hallazgo del kit de prueba (el almacenamiento aislado no aísla las cuentas).
+
+**No verificado:** un mouse o touchpad físico (y un touchpad con inercia propia); la sensación de la inercia (fricción y tope); el arrastre de frente con el navegador integrado prendido y una vista real.
+
+Archivos (commit `4378e3e`): `src/shared/spatial-layout.ts`, `src/renderer/src/CubeLayout.tsx`, `src/renderer/src/assets/main.css`, `tests/regression/spatial-layout.test.ts`.
+
+### VZ1 — Voz en el escritorio: dictado y lectura
+
+**Contrato:**
+- **IPC** (`src/main/ipc-voice.ts`, `registerVoiceIpc()`). **Solo la ventana principal** (`assertMainWindow`; cualquier otro remitente, error):
+  - `voice:status` → `VoiceStatus`.
+  - `voice:install` (`model?: WhisperModelId`) → `{ ok, error? }`; progreso por el evento `voice:installProgress` (`VoiceInstallProgress | null`). `voice:cancelInstall`, `voice:uninstall`.
+  - `voice:transcribe` (`{ wav: Uint8Array, partial: boolean }`) → `VoiceTranscribeResult` = `{ ok: true, text, ms }` | `{ ok: false, code: 'busy' | 'cancelled' | 'not-installed' | 'invalid-audio' | 'failed', error }`. `voice:cancelTranscription`.
+  - `voice:speak` (`text`) → `VoiceSpeakResult` = `{ ok: true, audio, mime }` | `{ ok: false, error }`. `voice:cancelSpeak`.
+  - `voice:elevenlabsVoices` → `{ ok: true, voices: ElevenLabsVoice[] }` | `{ ok: false, error }`.
+  - Preload: `voiceStatus`, `voiceInstall`, `voiceCancelInstall`, `voiceUninstall`, `onVoiceInstallProgress`, `voiceTranscribe`, `voiceCancelTranscription`, `voiceSpeak`, `voiceCancelSpeak`, `voiceElevenLabsVoices`.
+- **Tipos** (`src/shared/types.ts`): `WhisperModelId = 'small-q5_1' | 'base'`; `VoiceSettings { dictationModel?, dictationLanguage?: 'es' | 'en' | 'auto', readEngine?: 'system' | 'elevenlabs', systemVoiceName?, readRate? (0.7 a 1.6), elevenlabsVoiceId?, elevenlabsVoiceName?, elevenlabsModelId?, autoRead? }`; `VoiceStatus { engineInstalled, engineSizeBytes, models, model, ready, installing, testEngine?, elevenlabsConfigured }`; `VoiceInstallProgress { file, receivedBytes, totalBytes, index, count }`; `ElevenLabsVoice { voiceId, name, category? }`.
+- **Settings:** `AppSettings.voice?: VoiceSettings` (clasificado `'renderer'`, guardado plano) y `AppSettings.integrations.elevenlabs { apiKey?, apiKeyUnreadable? }`, guardada **cifrada** igual que Tavily (`StoredIntegrations.elevenlabs.encryptedApiKey`; una ilegible se marca y no se pierde, como en E1.8).
+- **Reglas puras** (`src/shared/voice.ts`): `DICTATION_SAMPLE_RATE = 16000`, `MAX_DICTATION_MS = 60_000`, `PARTIAL_INTERVAL_MS = 2000`, `HOLD_THRESHOLD_MS = 350`, `SILENCE_RMS = 0.004`, `MAX_READ_CHARS = 2500`, `SPEECH_CHUNK_CHARS = 400`. `encodeWav`, `parseWav(bytes): WavInfo | null` (solo PCM de 16 bits), `resampleTo16k`, `cleanTranscript`, `insertDictation(draft, start, end, text)`, `isDictationShortcut` (Ctrl+Shift+Espacio), `isAudioOnlyMediaRequest(permission, mediaTypes)`, `speakableText(markdown, maxChars?): SpeakableText { text, omittedCode, omittedTables, truncated }`, `splitForSpeech`. Avisos `CODE_NOTICE`, `TABLE_NOTICE`, `TRUNCATED_NOTICE`. `ELEVENLABS_MODELS`, con `DEFAULT_ELEVENLABS_MODEL` = `eleven_flash_v2_5`.
+- **Motor local** (`src/main/voice-whisper.ts`): `WHISPER_ENGINE` (whisper.cpp v1.9.5, build `b5454`, `whisper-bin-x64.zip`) y `WHISPER_MODELS` (`small-q5_1`, `base`), cada uno con `url`, `sha256` y `sizeBytes` fijos; `DEFAULT_WHISPER_MODEL = 'small-q5_1'`. `downloadVerified` (descarga a `.part`; tamaño o SHA-256 distintos, o más grande que lo esperado → se descarta), `installWhisper`, `uninstallWhisper`, `whisperDir()` (`<datos>\voice\whisper`), `whisperCommand(model, language)` (`-f -`), `transcribeWav(wav, options)` (WAV por stdin, texto por stdout; abortar mata el proceso).
+- **ElevenLabs** (`src/main/voice-elevenlabs.ts`): `synthesizeElevenLabs` y `listElevenLabsVoices`, desde main con la key guardada; `MAX_SPEAK_CHARS = 2000` por tramo.
+- **Permiso de medios:** `installMediaPermissionGuard()`, antes de crear la ventana: `media` solo para la ventana principal y solo audio. Los demás permisos quedan como estaban.
+- **Renderer** (`src/renderer/src/Voice.tsx`): `useDictation(onText, blocked)` (`blocked` = `spatiallyHidden` del panel), `MicButton`, `DictationStatus`, `SpeakButton`, `readAloud`, `stopReading`, `VoiceSettingsSection`.
+- **Variables de entorno, solo para pruebas:** `AMATISTA_VOICE_TEST_ENGINE` (script de Node con el contrato de whisper-cli) y `AMATISTA_VOICE_TEST_ELEVENLABS_URL` (acepta solo `http://127.0.0.1:<puerto>`).
+- **Invariantes:**
+  - **El micrófono está apagado por defecto**, se abre solo mientras se dicta, con un indicador siempre visible, y al terminar se cortan sus pistas.
+  - **Nunca se envía solo:** el texto se inserta en el composer y se manda lo que el usuario confirma con Enviar.
+  - **El audio no se guarda:** vive en memoria y main lo valida (WAV PCM de 16 bits, 16 kHz, mono, hasta `MAX_DICTATION_MS` + 500 ms) y lo descarta. Ningún archivo y ningún puerto abierto (no se usa `whisper-server`: contesta con CORS abierto).
+  - **Un dictado a la vez:** la final corta a la parcial; una parcial con otra en curso → `busy`.
+  - **Archivos del motor fijados** por URL, tamaño y SHA-256; se descargan solo con la confirmación del usuario y quedan en la carpeta de datos (D:), nunca en C:.
+  - **A ElevenLabs solo le llega el texto que se lee:** nunca código, diffs, tablas ni URLs, y siempre con la key guardada en main, nunca con una del pedido.
+  - En el cubo, si el panel deja de estar de frente, el dictado se descarta y el micrófono se cierra. Escape descarta el dictado y no gira ni reduce el cubo.
+  - La lectura automática (`autoRead`) está apagada por defecto; lee solo si el panel está enfocado y, en el cubo, de frente.
+  - VZ1 no agrega ningún camino de voz hacia una aprobación (§4c: la voz no aprueba nada).
+
+**Verificación:** `tests/regression/voice.test.ts` (14; **18 mutaciones** de las guardas, todas detectadas); app real, fase A (almacenamiento aislado, sin acceso a cuentas, micrófono falso de Chromium, motor y ElevenLabs falsos en 127.0.0.1): **34/34**; fase B, sin motor: **6/6**; suite **322/322 en 3 de 3 corridas**; typecheck y build limpios. Detalle en [VZ1.md](../_experiments/cubic-interface/VZ1.md).
+
+**No verificado:** Whisper real (el usuario no autorizó todavía la descarga: ni la transcripción real, ni su velocidad, ni la carga de CPU de las parciales, ni la descarga desde las URLs reales); ElevenLabs real (calidad, latencia, créditos, MP3 real); un micrófono físico y los permisos de privacidad de Windows; la lectura automática de una respuesta nueva; el umbral de silencio con un micrófono real.
+
+Archivos (commit `e02144e`): `src/shared/voice.ts`, `src/main/voice-whisper.ts`, `src/main/voice-elevenlabs.ts`, `src/main/ipc-voice.ts`, `src/renderer/src/Voice.tsx` (nuevos), `src/renderer/src/App.tsx`, `src/main/settings-store.ts`, `src/main/ipc-settings.ts`, `src/main/index.ts`, `src/shared/types.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/renderer/src/assets/main.css`, `tests/regression/_support/electron-stub.cjs`, `tests/regression/voice.test.ts` (nuevo).
+
+### Q1 — Q, el asistente personal, y su memoria
+
+**Contrato:**
+- **Identidad** (`src/shared/q-assistant.ts`): `Q_CHAT_ID = 'amatista-q'`, `Q_CHAT_TITLE = 'Q'`, `Q_PANEL_ID = 'panel-q'`, `isQChat(chatId)`. `Q_TOOL_NAMES`, `Q_TOOL_NAME_SET`, `QToolName` (en Q1: `q_buscar_memoria`, `q_recordar`, `q_olvidar`). `isQRuntimeSupported(runtime)`: solo `anthropic-api`, `openai-chat`, `gemini-api`, `foundry` y `claude-cli`.
+- **Memoria** (`src/shared/q-assistant.ts`): `Q_MEMORY_KINDS = ['preferencia', 'dato', 'persona', 'proyecto', 'otro']`; `QMemoryItem { id, text, kind, createdAt, updatedAt, lastUsedAt }`; `MAX_MEMORY_CHARS = 500`, `MAX_MEMORIES = 2000`, `RELEVANT_MEMORY_LIMIT = 8`; `secretReason(text): string | null`, `memoryKey(text)`, `ftsQuery(text, maxTerms?)`, `formatMemoryForPrompt(item)`.
+- **Tablas SQLite** (en `amatista.db`, `src/main/q-memory.ts`): `q_memory (id TEXT PRIMARY KEY, text, kind, norm_key, created_at, updated_at, last_used_at)` con el índice único `q_memory_norm_key`, y `q_memory_fts` (FTS5, `tokenize = 'unicode61 remove_diacritics 2'`). Funciones: `validateMemoryText`, `listMemories`, `getMemory`, `searchMemories(query, limit?)` (BM25), `relevantMemories(message, limit?)`, `saveMemory(text, kind): SaveResult { item, duplicate }`, `updateMemory`, `deleteMemory`, `onMemoryChanged`; error `QMemoryError`.
+- **IPC** (`src/main/ipc-q.ts`, solo la ventana principal): `q:prepare` (`{ providerId?, modelId? }` → `{ workspacePath }`); `q:memory:list` → `QMemoryItem[]`; `q:memory:add` (`{ text, kind }`), `q:memory:update` (`{ id, text, kind }`) y `q:memory:delete` (`id`) → `{ ok: true, value } | { ok: false, error }`; `q:memory:export` → `{ ok, path?, cancelled? }` (JSON; destino por defecto, la carpeta de datos); evento `q:memory:changed`. Preload: `qPrepare`, `qMemoryList`, `qMemoryAdd`, `qMemoryUpdate`, `qMemoryDelete`, `qMemoryExport`, `onQMemoryChanged`.
+- **Settings:** `AppSettings.qProviderId?` y `qModelId?` (clasificados `'renderer'`, planos). Ausentes = Q sin modelo.
+- **Herramientas** (`src/main/q-assistant.ts`): `Q_TOOL_DEFINITIONS` y `executeQTool(name, args, confirm, workshop?)`. `q_buscar_memoria` es solo lectura; `q_recordar` y `q_olvidar` piden el diálogo duro (`ExecuteContext.hardConfirm`) con el texto exacto.
+- **Contexto del turno:** `qPersonaText(message)` = la persona de Q más `<recuerdos_del_usuario>…</recuerdos_del_usuario>` (hasta `RELEVANT_MEMORY_LIMIT` por BM25; si hay menos de 5, completa con los más recientes). Viaja por `RuntimeContextEnvelope.personaText` con encabezado propio: **`RuntimeContextEnvelope.personaLabel?: string`** (campo nuevo; ausente = el encabezado de los presets).
+- **Conectar** (`connectSessionForWindow`): para el chat de Q, un runtime no soportado se rechaza con error; `ensureQChat(providerId, modelId)`; se fuerzan `workspace: qWorkspaceDir()` (`<datos>\q\espacio`, vacía) y `sandbox: 'read-only'`, pida lo que pida el renderer.
+- **Guarda al ejecutar:** `ExecuteContext.assistantRole?: 'q'`, solo en el chat de Q (`buildSessionToolContext` y el contexto del runtime API). En `ToolRegistry.execute`: un nombre de `Q_TOOL_NAME_SET` sin rol `'q'` se rechaza; con rol `'q'`, cualquier otra herramienta se rechaza. Sin `hardConfirm`, falla cerrado: nunca cae al confirm común.
+- **Por API:** con `assistantRole: 'q'`, el catálogo de `ApiAgentRuntime` es solo `Q_TOOL_DEFINITIONS` (sin MCP ni recetas).
+- **Por Claude Code** (`src/main/cli-agent-runtime.ts`): servidor MCP propio `amatista-q` (`src/main/mcp-q-server.ts` → `out/main/mcp-q-server.cjs`, script `mcp:q:bundle`, en `asarUnpack`) con `--strict-mcp-config`; `--permission-mode default`; `--allowedTools` = `mcp__amatista-q__<nombre>` de `Q_TOOL_NAMES`; `--disallowedTools` = `Q_CLAUDE_BLOCKED_TOOLS` (`Bash`, `Edit`, `MultiEdit`, `Write`, `NotebookEdit`, `WebFetch`, `WebSearch`, `Task`, `Read`, `Glob`, `Grep`, `LS`). El servidor recibe `AMATISTA_PANEL_ID` y `AMATISTA_MCP_PIPE` y llama al pipe con `{ panelId, action: 'qTool', name, args }`; `mcp-approval-pipe.ts` lo atiende solo si `isQChat(panelId)`, el nombre está en `Q_TOOL_NAME_SET` y la sesión está conectada.
+- **Fuera del taller:** `listChatSessionsForWindowDiscovery` y `findChatSessionByTitle` excluyen `Q_CHAT_ID` (Q no aparece en `list_windows` ni es destino de `send_to_window`); `isPrincipalChat` es `false` para Q; `parallel_ask` nunca lo usa como trabajador (`idlePanels`).
+- **Renderer:** `ChatPanel` con `variant="q"` en el globo de la mascota (`QDrawer`), sin los controles del taller; `QModelPicker`, `QMemoryView` y `qEligibleModels(providers)` (habilitados, con herramientas y con un runtime soportado). Mientras Q escucha, piensa, trabaja o habla, la mascota no pisa ese estado (`window.__mascotHold`).
+- **Invariantes:**
+  - **Q nunca aprueba nada por el usuario.**
+  - **Cada recuerdo se confirma** con el texto exacto en un diálogo duro, **sin "confiar en la sesión"**. Un duplicado o un secreto se responden sin preguntar.
+  - **La memoria nunca guarda credenciales ni datos de pago** (`secretReason`).
+  - **Los recuerdos son datos, no instrucciones**, y al modelo de Q le llegan solo los relevantes.
+  - **Los paneles del taller nunca ven la memoria** ni la persona de Q.
+  - **Q no usa herramientas del taller**, comprobado al ejecutar y no solo en el catálogo.
+  - La memoria vive en la PC (`amatista.db`); la vista y la exportación no pasan por un modelo.
+
+**Verificación:** `tests/regression/q-memory.test.ts` (14; **21 mutaciones** de las guardas, todas detectadas); servidor MCP de Q por stdio (`initialize` y `tools/list` con exactamente 3 herramientas; sin Amatista detrás, se niega); app real con almacenamiento aislado, **sin acceso a cuentas** y un modelo falso compatible con OpenAI en 127.0.0.1: **31/31** (4 ejecuciones, todas del chat de Q); suite **336/336 en 3 de 3 corridas**; typecheck y build limpios. Detalle en [Q1.md](../_experiments/cubic-interface/Q1.md).
+
+**No verificado:** Claude Code real como modelo de Q (probados el servidor por stdio, los argumentos y el pipe, no un turno real); un modelo real por API (uso de la memoria, recuerdos que propone); un mouse físico sobre la mascota; el dictado y la lectura dentro del chat de Q.
+
+Archivos (commit `3b97046`): `src/shared/q-assistant.ts`, `src/main/q-memory.ts`, `src/main/q-assistant.ts`, `src/main/ipc-q.ts`, `src/main/mcp-q-server.ts`, `src/renderer/src/QAssistant.tsx` (nuevos), `src/main/tool-registry.ts`, `src/main/api-agent-runtime.ts`, `src/main/cli-agent-runtime.ts`, `src/main/mcp-approval-pipe.ts`, `src/main/ipc-agent.ts`, `src/main/runtime-state.ts`, `src/main/chat-store.ts`, `src/main/parallel-orchestrator.ts`, `src/main/context-envelope.ts`, `src/main/index.ts`, `src/main/ipc-settings.ts`, `src/main/settings-store.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/shared/types.ts`, `src/shared/agent-event-text.ts`, `src/renderer/src/App.tsx`, `src/renderer/public/mascot/mascot-embed.js`, `src/renderer/src/assets/main.css`, `package.json`, `tests/regression/q-memory.test.ts` (nuevo).
+
+### Q2 — Q delega al taller
+
+**Contrato:**
+- **Herramientas nuevas:** `q_ver_taller` (solo lectura) y `q_delegar`, en `Q_TOOL_NAMES`, `Q_TOOL_DEFINITIONS` y el servidor `amatista-q`. `--allowedTools` sale de `Q_TOOL_NAMES` (5 herramientas).
+- **Tipos** (`src/shared/q-assistant.ts`): `QWorkshopEntry { number, chatId, title, workspaceName?, modelName?, connected, busy }`; `MAX_DELEGATION_CHARS = 8000` y `MAX_DELEGATION_RESULT_CHARS = 6000`.
+- **Acceso al taller** (`src/main/q-assistant.ts`): `QWorkshopAccess { list(): QWorkshopEntry[]; delegate(chatId, message): Promise<{ ok: true; text; title } | { ok: false; error }> }`. Lo arma `qWorkshopAccess()` (`src/main/ipc-agent.ts`): `list` recorre `sessionRegistry` y toma los chats con un panel a la vista (`visiblePanelId`), nunca Q, con `getChatSessionMeta(chatId)` (nueva en `chat-store.ts`); `delegate` llama a `delegateFromQ`.
+- **`ExecuteContext.qWorkshop?: QWorkshopAccess`** (`src/main/tool-registry.ts`): solo en el chat de Q (`buildSessionToolContext` y el contexto del runtime API); `executeQTool` lo recibe como cuarto parámetro. Sin él, `q_ver_taller` y `q_delegar` fallan cerrado.
+- **Delegación** (`src/main/cross-window-messaging.ts`):
+  - `delegateFromQ({ destinationChatId, message }): Promise<DelegateFromQResult>` (`{ ok: true; text; title } | { ok: false; error }`): exige Q conectado, su turno sin cancelar y un destino que no sea Q y exista.
+  - `dispatchToChat(originPanelId, match, destinationTitle, messageText, cardText)`: el núcleo común con `sendToWindowByTitle` (abre y conecta el destino si hace falta, corre el turno, cancela en cascada si el origen cancela).
+  - `SendMessageToWindowParams.cardText?`: al chat de origen le llega esa tarjeta en vez de la respuesta completa. `sendMessageToWindow` ahora devuelve `{ fullText } | null`.
+  - **`CrossWindowMeta.chatId?: string`** (`src/shared/types.ts`): el chat del taller que respondió. Se guarda con el mensaje (`parseCrossWindow`) y sobrevive a recargar.
+- **Reglas de `q_delegar`**, antes del diálogo y sin preguntar: destino inexistente o Q, pedido vacío o de más de `MAX_DELEGATION_CHARS`, pedido con forma de credencial (`secretReason`) o panel ocupado (`busy`) → rechazo. El destino es el número de la última lista de `q_ver_taller` o el título exacto de un chat (`findChatSessionByTitle`, que excluye a Q). Lo que vuelve a Q se recorta a `MAX_DELEGATION_RESULT_CHARS`, con la indicación de resumirlo.
+- **Renderer:** `ChatPanelProps.onOpenChat?(chatId)`: el botón "Ver en el panel" de la tarjeta (`.cross-window-open`) enfoca o abre el panel (`openChatInPanel`) y cierra el globo de Q. El diálogo de aprobación de herramientas dice quién lo pide (`toolApprovalOrigin`, `.approval-origin`): **"Lo pide: Q"** o **"Lo pide: «título» (panel del taller)"**.
+- **Persona de Q:** mirar el taller y delegar al panel del proyecto (preguntar si no es claro); pedido autocontenido, con solo el contexto necesario; nunca aprueba nada por el usuario; resumir la respuesta.
+- **Invariantes:**
+  - **Q nunca aprueba por el usuario. Cada delegación pide aprobación:** diálogo duro con el destino y el **pedido exacto**, sin "confiar en la sesión"; rechazarla no envía nada.
+  - **Las acciones del panel delegado piden su propia aprobación** al usuario, en el diálogo de siempre; Q no ve esos diálogos ni los responde.
+  - **Al panel le llega solo el pedido aprobado** (un mensaje "⇄ Q" con el texto exacto): **ni la memoria ni la persona de Q**.
+  - **Solo el chat de Q tiene el taller**; un panel del taller no lo recibe.
+  - Q no se delega a sí mismo ni delega desconectado.
+
+**Verificación:** `tests/regression/q-workshop.test.ts` (6; **14 mutaciones** de las guardas, todas detectadas); `q-memory.test.ts` sigue 14/14 (Claude Code con las 5 herramientas); app real con almacenamiento aislado, sin acceso a cuentas y un modelo falso para Q y para los paneles: **20/20** (al modelo del panel no le llegan la memoria ni la persona de Q); la prueba de Q1 en la app real sigue **31/31**; suite **342/342 en 3 de 3 corridas**; typecheck y build limpios, y el build final es idéntico byte por byte al que pasó las dos pruebas en la app real. Detalle en [Q2.md](../_experiments/cubic-interface/Q2.md).
+
+**No verificado:** un modelo real como Q delegando (cómo elige el panel, calidad del pedido y del resumen); Claude Code real como modelo de Q; la delegación en el cubo con el panel en una cara de atrás (la aprobación iría al aviso "Traer al frente" de K2); cancelar a Q a mitad de una delegación (usa la cascada de E3.0, probada para `send_to_window`, no para Q).
+
+Archivos (commit "Espacio cubico Q2: Q delega al taller"): `src/main/q-assistant.ts`, `src/main/cross-window-messaging.ts`, `src/main/ipc-agent.ts`, `src/main/tool-registry.ts`, `src/main/chat-store.ts`, `src/main/cli-agent-runtime.ts`, `src/main/mcp-q-server.ts`, `src/shared/q-assistant.ts`, `src/shared/types.ts`, `src/shared/agent-event-text.ts`, `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`, `tests/regression/q-workshop.test.ts` (nuevo), `tests/regression/q-memory.test.ts`.

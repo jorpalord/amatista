@@ -2,6 +2,8 @@
 
 Fecha: 2026-11-11. Estado: propuesta para implementar, no funcionalidad del producto.
 
+**Estado (2026-11-22):** esta especificación es la del mockup. La app implementa el cubo por incrementos (K1 a Q2, rama `experiment/amatista-cubic`) con el **diseño v2** ([DISENO_V2_PANELES_Y_XR.md](DISENO_V2_PANELES_Y_XR.md)), que cambia el reparto de caras (D1–D7): las cuatro laterales son los paneles abiertos (hasta 4), arriba van las tareas y la evidencia del chat de frente y abajo su memoria y su sistema; "Desarrollo" (editor, diff y terminal) queda para K5. La tabla "Caras y contenido" de abajo describe el mockup, no la app. El contrato de lo implementado está en [`docs/_arch/CONTRACT.md`](../../_arch/CONTRACT.md) → "Espacio cúbico".
+
 ## Intención
 
 La persona dirige varios agentes y necesita cambiar de contexto conservando una percepción espacial del trabajo. La interfaz representa un cubo real de seis caras, semejante a un dado. Girarlo cambia la perspectiva; seleccionar una cara la presenta de frente para trabajar.

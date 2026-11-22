@@ -2,6 +2,38 @@
 
 > Tareas identificadas pero no ejecutadas todavía. El arquitecto las prioriza.
 
+## ABIERTO — Espacio cúbico (rama experiment/amatista-cubic): lo no verificado y lo que sigue (2026-11-22)
+
+La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1 y Q2 sobre `master`. **No está integrada en `master`.** Contrato: `CONTRACT.md` → "Espacio cúbico (rama experiment/amatista-cubic) — K1 a Q2". Diseño y plan: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` §5. Lo que sigue quedó sin verificar o abierto (fuente: la sección "No verificado" o "Sigue" del doc de cada etapa).
+
+**No verificado, por etapa:**
+- **K1:** el navegador integrado al girar (la prueba no lo activó); un turno real de un modelo mientras se gira (V4).
+- **K2:** el aviso de fin de turno con el chat en una cara de atrás (necesita un turno real; es la misma condición que la lista de segundo plano, que sí está probada); un turno real mientras se gira (V4); la vista real de DeepSeek (la regla está probada en main con una vista falsa); la vista nativa del navegador (se comprobó por el estado de main y el interruptor, no observándola); el diálogo de aprobaciones de Codex (`serverRequest`) en el cubo (la prueba real solo disparó el de herramientas).
+- **K3:** un turno real mientras se mira arriba o abajo (la relectura cada 3 s no la ejercitó un modelo); una compactación real (el resumen y los temas se sembraron con la misma función); la conexión de una sesión conectada en la app real (probada en main con una sesión falsa); el botón "Tarea" del encabezado del panel no se entera al instante de lo que se acepta desde arriba (se actualiza al abrirlo o al terminar un turno).
+- **K4:** un lector de pantalla real (NVDA o Narrador); la fluidez en otro equipo o con la ventana tapada; la fluidez visual de la animación de los giros (`requestAnimationFrame` cuenta los cuadros del hilo principal); ventanas chicas (V10: el cubo tiene un tamaño mínimo de cara).
+- **M1:** un mouse o touchpad físico (y un touchpad con inercia propia del sistema); la sensación de la inercia (fricción y tope, sin ajustar con alguien usándola); el arrastre de frente con el navegador integrado prendido y una vista real.
+- **VZ1:** **Whisper real**: el usuario no autorizó todavía la descarga del motor y del modelo, así que no se probó la transcripción real ni su calidad en español, ni la velocidad (estimada en 1 a 2 s por frase con el modelo small en un i7-9750H), ni la carga de CPU de las parciales, ni la descarga desde las URLs reales (solo se comprobó que responden y que su SHA-256 publicado es el fijado). **ElevenLabs real** (falta la key del usuario): calidad, latencia, consumo de créditos y el MP3 real. Un micrófono físico y los permisos de privacidad de Windows. La lectura automática de una respuesta nueva (necesita un turno real). El umbral de silencio con un micrófono real.
+- **Q1:** Claude Code real como modelo de Q (probados el servidor MCP por stdio, los argumentos y el pipe, no un turno); un modelo real por API (cómo usa la memoria, si propone recuerdos útiles y cuándo); un mouse físico sobre la mascota; el dictado y la lectura dentro del chat de Q.
+- **Hallazgo sobre Q1 (2026-11-22, al diseñar VZ2):** la compactación del chat de Q puede mandar su texto (que puede repetir la memoria personal) al modelo barato de Configuración o a otra conexión con API key, no solo al modelo de Q. Se corrige en VZ2.
+- **Q2:** un modelo real como Q delegando (cómo elige el panel, calidad del pedido y del resumen); Claude Code real como modelo de Q; la delegación en el cubo con el panel en una cara de atrás (la aprobación iría al aviso "Traer al frente" de K2); cancelar a Q a mitad de una delegación (usa la cascada de E3.0, probada para `send_to_window`, no para Q).
+- **Aceptación del experimento** (V1 a V11, ver el estado de implementación de `docs/_experiments/cubic-interface/CONTRACT.md`): siguen pendientes V1 (comparación con la referencia), V4 (turno real mientras se gira), V7 (vista nativa real) y V10 (ventanas chicas); V3 está a medias (falta con 1 panel y al volver de "Ampliar").
+
+**Propuestas abiertas (decisión del usuario):**
+- **Resumen liviano durante el arrastre (K4):** mostrar las caras como título y estado en vez del panel completo mientras se arrastra. En este equipo no hace falta (60 fps); con la CPU ×4, ocultar el contenido bajó las tareas largas de 152 a 23, pero cambia lo que se ve durante el arrastre. Decidirlo antes de XR.
+- **Instalar el dictado local real (VZ1):** con el permiso del usuario, descargar el motor y el modelo y probar con su micrófono.
+- **K0, documentación:** `SPEC.md` y el `CONTRACT.md` del experimento llevan una nota de estado que remite al diseño v2 (2026-11-22), pero la tabla de caras de `SPEC.md` sigue describiendo el mockup (01 Conversaciones, 02 Desarrollo, 03 Tareas…). Reescribirla es opcional.
+- **Integrar con `master`:** revisarlo con el usuario y contrastarlo con los contratos vigentes antes de integrar (C9 del experimento).
+
+**Lo que sigue (DISENO_V2 §5):**
+- **K5:** desarrollo (editor, diff, terminal). Fuera del primer alcance (D7); prueba a definir.
+- **VZ2:** modo conversación: turnos hablados, interrumpir la lectura, "detener" cancela el turno con el mismo mecanismo que el botón, resumen hablado de las respuestas largas. También para conversar con Q (Q2.md).
+- **VZ3:** comandos de voz para el cubo, con las mismas intenciones (§4c); ningún comando de voz aprueba nada. Q1.md suma "oye Q".
+- **VZ4:** voz en visores y lentes por el puente remoto, después de X2, con las mismas reglas que E5.
+- **X1:** investigación XR (WebXR en Electron, navegadores de los visores, lentes como monitor): un informe con pruebas reales, sin promesas.
+- **X2:** cliente XR mínimo **de solo lectura** sobre el puente remoto; necesita E5.1 y E5.2.
+- **X3:** interacción en XR (las intenciones de §4.1) con las reglas de E5: aprobaciones blandas sí, duras no.
+- **Después de Q2** (Q2.md): delegación en paralelo a varios paneles, con `parallel_ask` desde Q; agenda y recordatorios.
+
 ## ABIERTO — Ruta de evolución de Amatista: contratos escritos, implementación por incrementos (2026-11-11)
 
 La ruta ([`RUTA_EVOLUCION_AMATISTA.md`](RUTA_EVOLUCION_AMATISTA.md)) ya tiene un contrato por etapa y un plan de incrementos en [`evolucion/PLAN.md`](evolucion/PLAN.md). **Implementado:** bloque 0 (salvo `E5.1`, la prueba con teléfono físico) y el bloque 1 completo (`E1.1` a `E1.8`). Decisiones 3 y 4 de `PLAN.md` §4 (y la retención de E2 §7.3) tomadas por el usuario el 2026-11-11: el bloque 2 está completo: `E2.1` a `E2.7` hechos, con la interfaz de tareas verificada en la app real (storage aislado). `E3.0` (correcciones previas del bloque 3) también hecho. `E4.2` (errores y límites clasificados) también hecho, y `E4.1` completo (el consumo de `explore` y de la compactación). `E4.3` (costo por tabla de precios) también hecho, con la tabla vacía hasta que el usuario confirme precios. Lo que sigue necesita decisiones: `E4.4` (presupuestos) espera la decisión 9; el resto del bloque 3 espera la decisión F2 (decisiones 5 a 7 del plan). Sin verificar todavía en la app real: la interfaz de E1.5 a E1.8.

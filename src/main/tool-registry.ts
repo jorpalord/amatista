@@ -64,7 +64,7 @@ import type { UsageBreakdown } from './api-agent-runtime'
 // import de solo-tipos nunca genera esa arista en tiempo de ejecucion.
 import type { ParallelAskOutcome, ParallelSubtaskAssignment } from './parallel-orchestrator'
 import type { ChatAttachment, ModelProfile, ProviderProfile, SandboxMode, TodoItem, TodoList } from '../shared/types'
-import { executeQTool } from './q-assistant'
+import { executeQTool, type QWorkshopAccess } from './q-assistant'
 import { Q_TOOL_NAME_SET, type QToolName } from '../shared/q-assistant'
 
 /**
@@ -331,6 +331,9 @@ export interface ExecuteContext {
    * ejecutar: esconderlas del catalogo no alcanza, igual que canOrchestrate).
    */
   assistantRole?: 'q'
+  /** Q2: el taller visto desde Q (listar paneles, delegar). Solo en el chat de Q; sin esto, q_ver_taller y q_delegar
+   *  fallan cerrado. */
+  qWorkshop?: QWorkshopAccess
 
   /**
    * Feature "generacion de imagenes": SOLO para la tool generate_image.
@@ -2749,7 +2752,7 @@ export class ToolRegistry {
         if (ctx.assistantRole !== 'q') return { ok: false, output: 'La memoria personal es solo de Q: este chat no puede usarla.' }
         // Dialogo "duro": sin "confiar en la sesion" y nunca salteado por ella (cada recuerdo se confirma, decision del
         // usuario). Sin hardConfirm, falla cerrada: nunca cae al confirm comun.
-        return await executeQTool(name as QToolName, args, ctx.hardConfirm ?? (async () => false))
+        return await executeQTool(name as QToolName, args, ctx.hardConfirm ?? (async () => false), ctx.qWorkshop)
       }
       if (ctx.assistantRole === 'q') {
         return { ok: false, output: `Q no usa herramientas del taller (${name}): solo su memoria personal.` }

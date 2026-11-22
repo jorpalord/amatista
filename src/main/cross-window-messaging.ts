@@ -9,7 +9,8 @@
 // (BrowserWindow.id) a `panelId: string` (crypto.randomUUID(), generado
 // por el renderer) -- mismo cambio de tipo que ipc-agent.ts/runtime-state.ts.
 import { randomUUID } from 'node:crypto'
-import { findChatSessionByPanelAlias, findChatSessionByTitle, getChatTitle, saveChatMessage } from './chat-store'
+import { findChatSessionByPanelAlias, findChatSessionByTitle, getChatSessionMeta, getChatTitle, saveChatMessage } from './chat-store'
+import { isQChat, Q_CHAT_ID } from '../shared/q-assistant'
 import { cancelSessionTurn, getSession, sendToChatWindow, sendToShell, sessionRegistry, waitForChatVisible } from './runtime-state'
 import { runTurnForWindow, type RunTurnPayload } from './ipc-agent'
 import type { CrossWindowMeta, ProviderType } from '../shared/types'
@@ -168,6 +169,8 @@ export interface SendMessageToWindowParams {
   /** Mensajeria entre ventanas, Paso 3: reenviado tal cual a
    *  deliverResultToOriginWindow() -- ver DeliverResultParams. */
   crossWindow?: CrossWindowMeta
+  /** Q2: en vez de la respuesta completa, al chat de origen le llega esta tarjeta (la respuesta queda en el panel). */
+  cardText?: string
 }
 
 /** Mensajeria entre ventanas, Paso 2, Tarea 3: el motor completo. Dispara
@@ -175,20 +178,21 @@ export interface SendMessageToWindowParams {
  *  con texto real, entrega el resultado al panel de origen (Tarea 2). Si
  *  el turno no devuelve texto (cancelado sin texto parcial, por ejemplo)
  *  no entrega nada -- no tiene sentido persistir un mensaje vacio. */
-export async function sendMessageToWindow(params: SendMessageToWindowParams): Promise<ReturnType<typeof saveChatMessage> | null> {
+export async function sendMessageToWindow(params: SendMessageToWindowParams): Promise<{ fullText: string } | null> {
   const result = await runTurnForWindow(params.destinationPanelId, params.message)
   if (!result.success || !result.text) return null
 
   const destinationSession = getSession(params.destinationPanelId)
-  return deliverResultToOriginWindow({
+  deliverResultToOriginWindow({
     originPanelId: params.originPanelId,
     originChatId: params.originChatId,
-    text: result.text,
+    text: params.cardText ?? result.text,
     providerId: destinationSession.provider?.id,
     modelId: destinationSession.model?.id,
     runtime: destinationSession.activeRuntime ?? undefined,
     crossWindow: params.crossWindow
   })
+  return { fullText: result.text }
 }
 
 /** Fase Paneles-1, CASO ESPECIAL: reemplaza resolveOrOpenWindowForChat()
@@ -284,6 +288,42 @@ export async function sendToWindowByTitle(params: SendToWindowByTitleParams): Pr
   if (match.id === originSession.activeChatId) {
     return { ok: false, error: 'No podes mandarte un mensaje a tu propio chat.' }
   }
+  return dispatchToChat(params.originPanelId, match, params.destinationTitle, params.message, null)
+}
+
+export type DelegateFromQResult = { ok: true; text: string; title: string } | { ok: false; error: string }
+
+/**
+ * Q2 (docs/_experiments/cubic-interface/Q2.md): Q le pasa un pedido a un chat del taller, por id (Q no tiene workspace
+ * ni alias de panel). Mismo camino que send_to_window (abrir y conectar si hace falta, cancelar en cascada si Q cancela),
+ * pero al chat de Q no le llega la respuesta completa: una tarjeta con el enlace al panel, y Q la resume. La aprobacion
+ * se pidio antes (q_delegar): esto nunca vuelve a preguntar.
+ */
+export async function delegateFromQ(params: { destinationChatId: string; message: string }): Promise<DelegateFromQResult> {
+  const originSession = getSession(Q_CHAT_ID)
+  if (!isQChat(originSession.activeChatId)) return { ok: false, error: 'Q no esta conectado.' }
+  if (originSession.turnAbortSignal?.signal.aborted) return { ok: false, error: CANCELLED_BEFORE_DISPATCH }
+  if (isQChat(params.destinationChatId)) return { ok: false, error: 'Q no se delega a si mismo.' }
+  const match = getChatSessionMeta(params.destinationChatId)
+  if (!match) return { ok: false, error: 'Ese chat del taller ya no existe.' }
+  const result = await dispatchToChat(Q_CHAT_ID, match, match.title, params.message, `Respuesta completa en «${match.title}».`)
+  return result.ok ? { ok: true, text: result.text, title: match.title } : result
+}
+
+/** Lo comun a send_to_window y a Q: abrir y conectar el destino si hace falta, correr el turno y entregar el resultado.
+ *  `cardText` (Q2): al origen le llega esa tarjeta, con el enlace al chat destino, en vez de la respuesta completa. */
+async function dispatchToChat(
+  originPanelId: string,
+  match: { id: string; providerId?: string; modelId?: string },
+  destinationTitle: string,
+  messageText: string,
+  cardText: string | null
+): Promise<SendToWindowByTitleResult> {
+  const params = { destinationTitle, message: messageText }
+  const originSession = getSession(originPanelId)
+  const originChatId = originSession.activeChatId
+  if (!originChatId) return { ok: false, error: 'La ventana de origen no tiene un chat activo para recibir la respuesta.' }
+  const originSignal = originSession.turnAbortSignal?.signal
 
   // Fase Paneles-3: reemplaza el CASO ESPECIAL de Paneles-1 (fallo limpio
   // incondicional cuando no hay panel conectado en vivo) por un intento
@@ -356,8 +396,8 @@ export async function sendToWindowByTitle(params: SendToWindowByTitleParams): Pr
   try {
     const delivered = await sendMessageToWindow({
       destinationPanelId: targetChatId,
-      originPanelId: params.originPanelId,
-      originChatId: originSession.activeChatId,
+      originPanelId,
+      originChatId,
       message: {
         text: params.message,
         chatId: match.id,
@@ -365,13 +405,15 @@ export async function sendToWindowByTitle(params: SendToWindowByTitleParams): Pr
         modelId: destinationSession.model?.id ?? '',
         sandbox: 'workspace-write',
         // E1.4: main guarda el pedido en el chat destino, marcado con el chat que lo mando.
-        injectedBy: { fromLabel: getChatTitle(originSession.activeChatId) ?? 'otro chat' }
+        injectedBy: { fromLabel: getChatTitle(originChatId) ?? 'otro chat' }
       },
       crossWindow: {
         direction: 'received',
         windowLabel: params.destinationTitle,
-        providerType
-      }
+        providerType,
+        ...(cardText ? { chatId: match.id } : {})
+      },
+      ...(cardText ? { cardText } : {})
     })
     if (originSignal?.aborted) {
       return { ok: false, error: `Cancelado: se cancelo el turno que mando el mensaje, y con el el turno en "${params.destinationTitle}".` }
@@ -379,7 +421,7 @@ export async function sendToWindowByTitle(params: SendToWindowByTitleParams): Pr
     if (!delivered) {
       return { ok: false, error: 'El turno en la ventana destino no devolvio texto (pudo haberse cancelado).' }
     }
-    return { ok: true, text: delivered.text }
+    return { ok: true, text: delivered.fullText }
   } catch (error) {
     return { ok: false, error: `Fallo el turno en la ventana destino: ${error instanceof Error ? error.message : String(error)}` }
   } finally {

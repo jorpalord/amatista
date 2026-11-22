@@ -137,7 +137,7 @@ vive en la PC y nunca guarda credenciales; al modelo de Q le llegan solo los rec
 
 | Id | Qué | Prueba |
 |---|---|---|
-| K0 | Traer la variante a la rama `experiment/amatista-cubic`, desde `master` (este documento), y actualizar SPEC/CONTRACT donde D1–D7 los cambian | Revisión del usuario |
+| K0 | (**hecho**: la variante en `23e90ec`; la nota de estado de SPEC y CONTRACT el 2026-11-22) Traer la variante a la rama `experiment/amatista-cubic`, desde `master` (este documento), y actualizar SPEC/CONTRACT donde D1–D7 los cambian | Revisión del usuario |
 | K1 | (**hecho**, 2026-11-11: [K1.md](K1.md)) `SpatialLayout` puro (caras, frente, enfoque, visibilidad, alineación) + interruptor grilla / cubo + escena CSS 3D con los paneles reales en el anillo; arriba y abajo como marcadores | Pruebas puras del modelo; en la app real (storage aislado): cambiar de vista no reconecta ningún panel; un turno real sigue y sus eventos aparecen una sola vez mientras se gira |
 | K2 | (**hecho**, 2026-11-11: [K2.md](K2.md)) Visibilidad (D3) conectada a main: control de escritorio, vista nativa del navegador, avisos de aprobación con "traer al frente" | El control de escritorio se desarma al girar; el navegador solo de frente; una aprobación de atrás no se pierde |
 | K3 | (**hecho**, 2026-11-11: [K3.md](K3.md)) Arriba: tareas y evidencia (E2.7, `todo_write`); abajo: memoria y sistema (canal de lectura nuevo para el resumen de compactación) | Datos reales del chat de frente; cambian al girar |
@@ -149,7 +149,7 @@ vive en la PC y nunca guarda credenciales; al modelo de Q le llegan solo los rec
 | VZ3 | Comandos de voz para el cubo (§4c, mismas intenciones) | Ningún comando de voz aprueba nada |
 | VZ4 | Voz en visores y lentes por el puente remoto (después de X2) | Mismas reglas que E5 |
 | Q1 | (**hecho**, 2026-11-22: [Q1.md](Q1.md)) Q, el asistente personal (§4d): chat de Q en la mascota, modelo propio, memoria personal (buscar, recordar y olvidar con confirmación; vista para ver, editar, borrar y exportar) | Q no usa herramientas del taller ni el taller su memoria; cada recuerdo se confirma; nada de la memoria sale salvo los recuerdos relevantes al modelo de Q |
-| Q2 | Q delega al taller: ve los paneles, delega con aprobación pasando el contexto mínimo y resume el resultado con enlace al panel | Q nunca aprueba por el usuario; cada delegación pide aprobación |
+| Q2 | (**hecho**, 2026-11-22: [Q2.md](Q2.md)) Q delega al taller: ve los paneles, delega con aprobación pasando el contexto mínimo y resume el resultado con enlace al panel | Q nunca aprueba por el usuario; cada delegación pide aprobación |
 | X1 | Investigación XR: WebXR en Electron; navegadores de visores; lentes como monitor | Informe con pruebas reales, sin promesas |
 | X2 | Cliente XR mínimo **de solo lectura** sobre el puente remoto (necesita E5.1 y E5.2) | Ver los paneles y su estado en el visor |
 | X3 | Interacción en XR (intenciones de §4.1) con las reglas de E5 (aprobaciones blandas sí, duras no) | Las mismas pruebas de E5.3/E5.5, desde el visor |

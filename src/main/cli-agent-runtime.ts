@@ -16,6 +16,7 @@ import { killProcessTree } from './process-tree'
 import { TurnCancelledError } from './api-agent-runtime'
 import { classifyClaudeResult, isRejectedRateLimitEvent, RunFailure } from './run-error'
 import type { ChatAttachment, ProviderProfile, RuntimeContextEnvelope, SandboxMode } from '../shared/types'
+import { Q_TOOL_NAMES } from '../shared/q-assistant'
 
 // Reintegracion de Claude Code CLI (docs/_arch/verify_claude_cli_reintegration.md):
 // restauracion casi literal del codigo retirado en dec378c -- 'claude' vuelve
@@ -555,7 +556,7 @@ export class CliAgentRuntime extends EventEmitter {
       if (this.config.assistantRole === 'q') {
         return [
           '--permission-mode', 'default',
-          '--allowedTools', 'mcp__amatista-q__q_buscar_memoria', 'mcp__amatista-q__q_recordar', 'mcp__amatista-q__q_olvidar',
+          '--allowedTools', ...Q_TOOL_NAMES.map(name => `mcp__amatista-q__${name}`),
           '--disallowedTools', ...Q_CLAUDE_BLOCKED_TOOLS
         ]
       }

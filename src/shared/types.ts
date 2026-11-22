@@ -130,6 +130,8 @@ export interface CrossWindowMeta {
   direction: 'sent' | 'received'
   windowLabel: string
   providerType?: ProviderType
+  /** Q2: chat del taller que respondio una delegacion de Q (la tarjeta en el chat de Q ofrece "Ver en el panel"). */
+  chatId?: string
 }
 
 export interface StoredChatMessage {
