@@ -194,6 +194,56 @@ export function formatToolDoneStep(params: Record<string, unknown>): string {
     : errorDetail ? `${toolName} fallo: ${errorDetail}` : `${toolName} fallo`
 }
 
+/** Etiquetas en palabras del resumen de pasos de una respuesta ("Editó 2 archivos, leyó 1 archivo"). `failed*` es lo
+ *  que NO se completo (rechazado por el usuario o con error): nunca se cuenta como hecho. */
+export const TOOL_STEP_LABELS: Record<string, { one: string; many: string; failedOne: string; failedMany: string }> = {
+  run_command: { one: 'ejecutó 1 comando', many: 'ejecutó {n} comandos', failedOne: '1 comando no se ejecutó', failedMany: '{n} comandos no se ejecutaron' },
+  read_file: { one: 'leyó 1 archivo', many: 'leyó {n} archivos', failedOne: '1 archivo no se leyó', failedMany: '{n} archivos no se leyeron' },
+  write_file: { one: 'editó 1 archivo', many: 'editó {n} archivos', failedOne: '1 archivo no se editó', failedMany: '{n} archivos no se editaron' },
+  list_dir: { one: 'exploró 1 carpeta', many: 'exploró {n} carpetas', failedOne: '1 carpeta no se exploró', failedMany: '{n} carpetas no se exploraron' },
+  git_status: { one: 'consultó git status', many: 'consultó git status ({n}x)', failedOne: 'git status falló', failedMany: 'git status falló ({n}x)' },
+  git_diff: { one: 'consultó git diff', many: 'consultó git diff ({n}x)', failedOne: 'git diff falló', failedMany: 'git diff falló ({n}x)' },
+  // Q1: la memoria de Q. Recordar y olvidar los confirma el usuario: si dice que no, no se cuenta como hecho.
+  q_buscar_memoria: { one: 'buscó en su memoria', many: 'buscó en su memoria ({n}x)', failedOne: 'la búsqueda en la memoria falló', failedMany: 'la búsqueda en la memoria falló ({n}x)' },
+  q_recordar: { one: 'recordó 1 dato', many: 'recordó {n} datos', failedOne: '1 recuerdo no se guardó', failedMany: '{n} recuerdos no se guardaron' },
+  q_olvidar: { one: 'olvidó 1 recuerdo', many: 'olvidó {n} recuerdos', failedOne: '1 recuerdo no se olvidó', failedMany: '{n} recuerdos no se olvidaron' },
+  // Q2: el taller.
+  q_ver_taller: { one: 'miró el taller', many: 'miró el taller ({n}x)', failedOne: 'no pudo mirar el taller', failedMany: 'no pudo mirar el taller ({n}x)' },
+  q_delegar: { one: 'delegó 1 pedido', many: 'delegó {n} pedidos', failedOne: '1 pedido no se delegó', failedMany: '{n} pedidos no se delegaron' }
+}
+
+/** Un paso que no se completo, en el formato de `formatToolDoneStep` ("write_file fallo" o "write_file fallo: ..."). */
+function isFailedStep(step: string): boolean {
+  return /^\S+ fallo(?::|$)/.test(step)
+}
+
+/**
+ * "Editó 1 archivo, leyó 2 archivos, 1 archivo no se editó" a partir de las lineas de los pasos (ej. "write_file
+ * completado", "run_command fallo: ..."). Lo hecho primero y despues, aparte, lo que no se completo.
+ */
+export function summarizeToolSteps(steps: string[]): string {
+  if (steps.length === 0) return ''
+  const done = new Map<string, number>()
+  const failed = new Map<string, number>()
+  for (const step of steps) {
+    const toolName = step.split(' ')[0]
+    const counts = isFailedStep(step) ? failed : done
+    counts.set(toolName, (counts.get(toolName) ?? 0) + 1)
+  }
+  const doneParts = Array.from(done.entries()).map(([name, count]) => {
+    const label = TOOL_STEP_LABELS[name]
+    if (!label) return `${name} x${count}`
+    return count === 1 ? label.one : label.many.replace('{n}', String(count))
+  })
+  const failedParts = Array.from(failed.entries()).map(([name, count]) => {
+    const label = TOOL_STEP_LABELS[name]
+    if (!label) return `${name} falló x${count}`
+    return count === 1 ? label.failedOne : label.failedMany.replace('{n}', String(count))
+  })
+  const joined = [...doneParts, ...failedParts].join(', ')
+  return joined.charAt(0).toUpperCase() + joined.slice(1)
+}
+
 /** E1.5: estado "herramienta en curso" (`item/toolCall/status` con phase 'start'). Misma logica que el renderer usaba
  *  inline; main lo guarda para la foto al reconectar. */
 /** Q1: la memoria de Q, en palabras (recordar y olvidar esperan la confirmacion del usuario). */

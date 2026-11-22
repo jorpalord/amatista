@@ -7423,3 +7423,26 @@ Archivos (commit "Espacio cubico Q2: Q delega al taller"): `src/main/q-assistant
 - Los comandos con Whisper real.
 
 Archivos: `src/shared/voice-conversation.ts`, `src/main/voice-summary.ts`, `src/renderer/src/VoiceConversation.tsx`, `tests/regression/voice-conversation.test.ts` (nuevos), `src/main/ipc-voice.ts`, `src/main/compaction-engine.ts`, `src/renderer/src/Voice.tsx`, `src/renderer/src/App.tsx`, `src/renderer/src/CubeLayout.tsx` (el aviso "Aprobación pendiente", con tilde), `src/renderer/src/assets/main.css`, `src/shared/types.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`.
+
+## Fix — el resumen de pasos no cuenta como hecho lo que no se completó (rama experiment/amatista-cubic)
+
+Encontrado en la prueba de VZ2 (2026-11-22) y anterior a la rama. Una escritura **rechazada** por el usuario aparecía como "Editó 1 archivo" en la respuesta, aunque el archivo no existiera.
+
+**Antes:** `summarizeToolSteps` (privada en `App.tsx`) contaba cada paso por el nombre de la herramienta. No miraba si el paso era "`write_file` completado" o "`write_file` fallo: …".
+
+**Cambio:**
+- **`summarizeToolSteps(steps): string`** pasa a `src/shared/agent-event-text.ts`, junto a `formatToolDoneStep`, que arma esas líneas. Cuenta por separado:
+  - **lo hecho:** las mismas etiquetas de antes ("editó 1 archivo", "leyó 2 archivos");
+  - **lo que no se completó**, rechazado o con error, que va después y nunca como hecho: "1 archivo no se editó", "2 comandos no se ejecutaron".
+- Un paso no completado es exactamente el formato de `formatToolDoneStep` con `ok: false`: "`<herramienta>` fallo" o "`<herramienta>` fallo: …". Un paso completado cuyo detalle diga "fallo" sigue contando como completado.
+- **`TOOL_STEP_LABELS`** (exportada) suma `failedOne`/`failedMany` por herramienta. Una herramienta sin etiqueta: "`<nombre>` x2" o "`<nombre>` falló x1".
+- **Q:**
+  - `q_recordar` dice "recordó 1 dato" (guardado, o ya estaba) o "1 recuerdo no se guardó" (rechazado); antes decía "propuso 1 recuerdo" en los dos casos.
+  - `q_olvidar`: "olvidó 1 recuerdo" o "1 recuerdo no se olvidó".
+  - `q_delegar`: "delegó 1 pedido" o "1 pedido no se delegó".
+- **Codex** arma sus pasos con otro formato (`summarizeCodexItem`): sin cambios.
+- **Invariante:** el resumen de pasos nunca cuenta como hecho algo que se rechazó o falló.
+
+**Verificación:** `tests/regression/tool-step-summary.test.ts` (5, con las líneas armadas por `formatToolDoneStep`). La prueba no compila contra el código anterior (la función era privada de `App.tsx`); **3 de 3 mutaciones** detectadas (un paso rechazado contado como hecho, un fallo sin detalle no reconocido, la etiqueta de hecho para lo no completado). En la app real, la prueba de VZ2 suma el chequeo de la escritura rechazada ("1 archivo no se editó"): **35/35**, y Q1 (31/31) y Q2 (20/20) siguen en verde con el mismo build. Suite **364/364 en 3 de 4 corridas**. En la otra falló `git-atomic-queue`, la intermitencia conocida de git con la máquina cargada (PENDING); sola pasa 2 de 2. `npm run typecheck` y `npm run build` limpios.
+
+Archivos: `src/shared/agent-event-text.ts`, `src/renderer/src/App.tsx`, `tests/regression/tool-step-summary.test.ts` (nuevo).

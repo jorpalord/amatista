@@ -22,7 +22,7 @@ La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2 
   - ElevenLabs en la conversación.
   - Un modelo barato real haciendo el resumen.
   - Los comandos con el texto real de Whisper.
-- **Encontrado en la prueba de VZ2, anterior a la rama:** la etiqueta de pasos de una respuesta cuenta cada `write_file` como "editó 1 archivo", aunque la escritura se haya rechazado y el archivo no exista (`TOOL_STEP_LABELS`, `App.tsx`). Es engañoso; no se tocó.
+- **Encontrado en la prueba de VZ2, anterior a la rama, resuelto:** la etiqueta de pasos de una respuesta contaba cada `write_file` como "editó 1 archivo", aunque la escritura se hubiera rechazado y el archivo no existiera. Ahora lo que no se completó se dice aparte ("1 archivo no se editó"). Ver CONTRACT.md, "Fix — el resumen de pasos no cuenta como hecho lo que no se completó".
 - **Aceptación del experimento** (V1 a V11, ver el estado de implementación de `docs/_experiments/cubic-interface/CONTRACT.md`): siguen pendientes V1 (comparación con la referencia), V4 (turno real mientras se gira), V7 (vista nativa real) y V10 (ventanas chicas); V3 está a medias (falta con 1 panel y al volver de "Ampliar").
 
 **Propuestas abiertas (decisión del usuario):**
@@ -82,7 +82,7 @@ El mecanismo de E4.3 está hecho, pero `src/main/price-table-data.ts` no tiene n
 
 `resolveConfiguredCompactionModel` acepta un modelo `openai-chat` (OpenRouter u otro compatible) como modelo barato, y la compactación lo maneja (se corrigió en `docs/_arch/verify_compaction_openai_chat_branch.md`). Pero `runExploreLoop` (`explore-tool.ts`) solo distingue Foundry y Gemini: todo lo demás va en formato Anthropic Messages, que un backend Chat Completions rechaza (404). Resultado: con ese modelo barato configurado, `explore` siempre falla (con un error legible; el turno principal sigue). Arreglo propuesto: una rama `exploreOpenAiChat` con el mismo formato que la compactación, con su prueba contra un proveedor local. No se tocó en E4.1 (fuera de alcance).
 
-## ABIERTO — Intermitencias en la suite de regresión (vistas el 2026-11-11: 2 de 6 corridas en E1.3, 1 de 4 en E1.4, 2 de 4 en E1.5, 2 de 4 en E2.7)
+## ABIERTO — Intermitencias en la suite de regresión (vistas el 2026-11-11: 2 de 6 corridas en E1.3, 1 de 4 en E1.4, 2 de 4 en E1.5, 2 de 4 en E2.7; el 2026-11-22: 1 de 4 en VZ2 y 1 de 4 en el fix de la etiqueta de pasos)
 
 Encontradas al verificar E1.3; ninguna pasa por el código de E1.3 y ambos archivos pasan aislados.
 - **`remote-access.test.ts`, "turno sin panel en la PC…":** espera los eventos con pausas fijas de 300 ms sobre HTTPS (la reanudación, la copia del `eventLog` y el `resync`); con la suite cargada no alcanzan. En E1.5 falló 2 veces en 4 corridas completas y 1 en 5 corridas del archivo solo (las otras 4 seguidas, 10/10); en una corrida falló en cambio "lista blanca…" con `ECONNRESET` del TLS. Arreglo propuesto: esperar el evento (con tiempo máximo) en vez de una pausa fija.
@@ -91,6 +91,10 @@ Encontradas al verificar E1.3; ninguna pasa por el código de E1.3 y ambos archi
 - **Limpieza de carpetas temporales (visto en E2.5):** una vez, `process-tree-call-sites.test.ts` pasó sus 4 pruebas pero falló al borrar su carpeta temporal (`EPERM`: un proceso recién matado todavía la tenía tomada) y la dejó en `%TEMP%`; también quedó una de `remote-access.test.ts` de una corrida en que esa prueba falló. Se borraron a mano. Arreglo propuesto: reintentar el borrado unos cientos de milisegundos (como `fs.rmSync` con `maxRetries`) en esos `after`.
 - **En E4.1 (1 de 3 corridas):** otra vez `check-runner.test.ts`, diagnóstico `inconclusive` con el language server real de TypeScript bajo carga (segunda vez: conviene darle más tiempo a esa prueba o al `LspManager` efímero del `CheckRunner`).
 - **En E4.2 (2 de 5 corridas, cada una con un archivo distinto):** `run-lifecycle.test.ts` murió entero sin ejecutar sus pruebas (263 en vez de 267; solo pasa 5/5), y `check-runner.test.ts` dio `inconclusive` en la prueba de diagnósticos porque el language server real de TypeScript no confirmó a tiempo con la suite cargada (el resultado es honesto, la prueba es sensible a la carga). Ninguno de los dos pasa por el código de E4.2.
+- **En la rama cúbica (2026-11-22):**
+  - **VZ2:** `run-lifecycle.test.ts` murió otra vez sin ejecutar sus pruebas (354 en vez de 359); solo pasa 5/5 dos veces.
+  - **Fix de la etiqueta de pasos:** `git-atomic-queue.test.ts`, "Command failed: git add -- file0.txt" en 1 de las 10 escrituras concurrentes; solo pasa 2 de 2.
+  - Ninguno de los dos toca el código cambiado.
 - **En E2.7:** en una corrida fallaron a la vez `attach-snapshot`, `git-atomic-queue` y `remote-access` (las tres pasan aisladas y en las 3 corridas siguientes; esa vez la máquina estaba lenta: un archivo tardó 38 s en vez de 3) y quedó una carpeta de `remote-access` (`amatista-remote-projects-*`); en otra, `process-tree-call-sites` falló y dejó su carpeta temporal (mismo patrón que el caso anterior). Se borraron a mano.
 - **`toctou-write-file.test.ts`:** el proceso terminó con error **sin ninguna salida** y sin borrar su carpeta temporal (`amatista-regression-toctou-ws-*`), lo que es consistente con un proceso matado desde afuera. **Hipótesis sin confirmar:** `cleanupFixture()` (`tests/regression/_support/orphan-fixture.ts`) mata por PID a los nietos "que sobrevivieron" y solo comprueba que el PID exista; si el nieto ya había muerto y Windows reasignó ese PID a otro proceso de la suite (que corre en paralelo), lo mata. Arreglo propuesto: comprobar que el PID siga siendo el mismo proceso (hora de creación o línea de comando) antes de matarlo.
 

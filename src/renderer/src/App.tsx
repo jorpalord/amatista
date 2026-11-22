@@ -22,7 +22,7 @@ import { CONTEXT_TOKEN_BUDGET } from '../../shared/context-budget'
 import { DEEPSEEK_PWA_DEEPTHINK_EFFORT, DEEPSEEK_PWA_EFFORT_LEVELS, isApiCapableModel, isLikelyImageModel } from '../../shared/model-capabilities'
 import { runtimeFor } from '../../shared/runtime-for'
 import { SessionEventGate } from '../../shared/session-event-gate'
-import { asRecord, asString, extractAssistantText, extractCodexError, extractText, formatToolDoneStep, formatToolRunningStatus, itemIsUserMessage, summarizeCodexItem } from '../../shared/agent-event-text'
+import { asRecord, asString, extractAssistantText, extractCodexError, extractText, formatToolDoneStep, formatToolRunningStatus, itemIsUserMessage, summarizeCodexItem, summarizeToolSteps } from '../../shared/agent-event-text'
 import amatistaLogo from './assets/logoamatista.png'
 import { TaskControl } from './TaskPanel'
 import { useCubeView } from './CubeLayout'
@@ -445,39 +445,8 @@ type AgentState = 'idle' | 'connecting' | 'connected' | 'error'
 
 
 
-const TOOL_STEP_LABELS: Record<string, { one: string; many: string }> = {
-  run_command: { one: 'ejecutó 1 comando', many: 'ejecutó {n} comandos' },
-  read_file: { one: 'leyó 1 archivo', many: 'leyó {n} archivos' },
-  write_file: { one: 'editó 1 archivo', many: 'editó {n} archivos' },
-  list_dir: { one: 'exploró 1 carpeta', many: 'exploró {n} carpetas' },
-  git_status: { one: 'consultó git status', many: 'consultó git status ({n}x)' },
-  git_diff: { one: 'consultó git diff', many: 'consultó git diff ({n}x)' },
-  // Q1: la memoria de Q (cuenta pedidos: recordar y olvidar los confirma el usuario).
-  q_buscar_memoria: { one: 'buscó en su memoria', many: 'buscó en su memoria ({n}x)' },
-  q_recordar: { one: 'propuso 1 recuerdo', many: 'propuso {n} recuerdos' },
-  q_olvidar: { one: 'propuso olvidar 1 recuerdo', many: 'propuso olvidar {n} recuerdos' },
-  // Q2: el taller.
-  q_ver_taller: { one: 'miró el taller', many: 'miró el taller ({n}x)' },
-  q_delegar: { one: 'delegó 1 pedido', many: 'delegó {n} pedidos' }
-}
-
-/** "Ejecutado 1 comando, editó 2 archivos" a partir de las lineas crudas
- *  de turnSteps (ej. "write_file completado", "run_command fallo"). */
-function summarizeToolSteps(steps: string[]): string {
-  if (steps.length === 0) return ''
-  const counts = new Map<string, number>()
-  for (const step of steps) {
-    const toolName = step.split(' ')[0]
-    counts.set(toolName, (counts.get(toolName) ?? 0) + 1)
-  }
-  const parts = Array.from(counts.entries()).map(([name, count]) => {
-    const label = TOOL_STEP_LABELS[name]
-    if (!label) return `${name} x${count}`
-    return count === 1 ? label.one : label.many.replace('{n}', String(count))
-  })
-  const joined = parts.join(', ')
-  return joined.charAt(0).toUpperCase() + joined.slice(1)
-}
+// El resumen de pasos ("Editó 1 archivo, 1 comando no se ejecutó") vive en src/shared/agent-event-text.ts
+// (summarizeToolSteps): lo que se rechazo o fallo nunca se cuenta como hecho.
 
 
 
