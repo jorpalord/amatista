@@ -552,6 +552,13 @@ Ningún otro archivo de Electron cambió en la Parte 2.
 - **Solo Android 14 (API 34) en emulador:** no se probaron versiones más viejas (minSdk 26), ni el ahorro de batería o Doze en sesiones largas, ni un build de release firmado.
 - **Solo se siguen los 50 chats más recientes** en el stream; los más viejos se ven en la lista, pero sin actividad en vivo.
 
+## 10. Después de F0: E5.2 (ruta de evolución, 2026-11-22)
+
+El control desde el teléfono empezó con E5.2, en la rama `experiment/amatista-cubic`. Contrato y verificación: `docs/_arch/CONTRACT.md` → "E5.2"; diseño: `docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md`.
+- Lo de F0 que cambia: los scopes se comprueban en cada ruta; los dispositivos vencen a los 30 días sin conectarse (§4.3); un cuerpo de más responde 413 en vez de cortar la conexión.
+- Lo nuevo: el scope `control`, con un segundo consentimiento local, la clave de firma del Keystore (la "alternativa más fuerte" de §4.2, para el control) y la confirmación con 6 dígitos en la PC; cancelar el turno en curso por su `runId`; tareas de solo lectura; rutas `/api/v1`.
+- La app de Android pasa a `0.2.0-e52`. La prueba con un teléfono físico (§9.6) tiene guía: [PRUEBA_TELEFONO_FISICO.md](PRUEBA_TELEFONO_FISICO.md).
+
 ## Fuentes
 
 - Código: `master` @ `4996703`, citado por archivo y línea.

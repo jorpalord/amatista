@@ -806,12 +806,27 @@ export interface RemoteAccessStatus {
   /** E1.8: la clave guardada del certificado no se pudo descifrar y se genero una nueva al encender: los telefonos
    *  emparejados ya no la reconocen y tienen que volver a emparejarse. */
   identityReplaced?: boolean
-  devices: Array<{ deviceId: string; name: string; createdAt: string; lastSeenAt: string; connected: boolean }>
+  /** E5.2: el segundo consentimiento local ("Entiendo los riesgos del control remoto"). Sin el, ningun telefono
+   *  puede pedir control. */
+  controlAcknowledged: boolean
+  devices: Array<{
+    deviceId: string; name: string; createdAt: string; lastSeenAt: string; connected: boolean
+    /** E5.2: presente solo si el dispositivo tiene el scope `control`. `keyProtection` lo informa el telefono. */
+    control?: { grantedAt: string; lastUsedAt: string; expiresAt: string; keyProtection: string }
+  }>
   connectedCount: number
   pairing: { active: boolean; expiresAt?: number }
   pendingPairings: Array<{ pairingId: string; deviceName: string; sas: string; expiresAt: number }>
+  /** E5.2: pedidos de control esperando la confirmacion en la PC (los mismos 6 digitos que muestra el telefono). */
+  pendingControlGrants: Array<{ grantId: string; deviceName: string; sas: string; keyProtection: string; expiresAt: number }>
+  /** E5.2: una linea por cada accion remota reciente (p. ej. "detuvo el turno de «…»"), la mas nueva primero. */
+  recentActions: Array<{ at: number; deviceName: string; text: string }>
   error?: string
 }
+
+/** E5.2 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.2): permisos de un dispositivo remoto. `read` es el
+ *  de F0; `control` se otorga aparte, con su propia confirmacion en la PC y una clave de firma del telefono. */
+export type RemoteScope = 'read' | 'control'
 
 /** Voz, VZ1: modelos de Whisper que se pueden instalar para el dictado local. */
 export type WhisperModelId = 'small-q5_1' | 'base'

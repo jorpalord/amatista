@@ -37,7 +37,7 @@ Disciplina de cada incremento (de la ruta): **hallazgo o necesidad → contrato 
 | E1.2 | Ids de mensaje únicos desde main; upsert atado al chat; transacción | E1 §3.1 | **hecho** (2026-11-11) |
 | E5.0 | Tipo y `allowTrust` por aprobación en main; rechazar `trust` no permitido; clasificar aprobaciones de Codex | E5 §3.4 | **hecho** (2026-11-11) |
 | E3.0a | Descripción MCP de `parallel_ask` desactualizada sobre la cancelación | E3 H4 | **hecho** (2026-11-11) |
-| E5.1 | Prueba con teléfono físico (la ejecuta el usuario) | E5 §4 | pendiente |
+| E5.1 | Prueba con teléfono físico (la ejecuta el usuario) | E5 §4 | pendiente (guía: `docs/_experiments/remote-control/PRUEBA_TELEFONO_FISICO.md`, 2026-11-22) |
 
 ### Bloque 1 — ejecución confiable
 
@@ -57,7 +57,7 @@ Disciplina de cada incremento (de la ruta): **hallazgo o necesidad → contrato 
 
 ### Bloque 5 — control remoto y procedimientos
 
-Después de los bloques 1 y 2 y de `E5.1`: `E5.2` → `E5.3` → `E5.4` → `E5.5` → `E5.6`.
+Después de los bloques 1 y 2 y de `E5.1`: `E5.2` → `E5.3` → `E5.4` → `E5.5` → `E5.6`. **`E5.2` hecho en la rama `experiment/amatista-cubic`** (2026-11-22; lo necesitan X2 y VZ4 del espacio cúbico, por decisión del usuario), antes de `E5.1`: la prueba con el teléfono físico la hace el usuario con la guía nueva, que ya incluye lo de `E5.2`. Sigue `E5.3`.
 
 ## 4. Decisiones abiertas del usuario (consolidadas)
 

@@ -424,6 +424,12 @@ const api = {
     ipcRenderer.invoke('remote:confirmPairing', { pairingId, accept }),
   revokeRemoteDevice: (deviceId: string): Promise<{ success: boolean }> => ipcRenderer.invoke('remote:revokeDevice', { deviceId }),
   revokeAllRemoteDevices: (): Promise<{ success: boolean; revoked: number }> => ipcRenderer.invoke('remote:revokeAll'),
+  // E5.2: control desde el telefono (consentimiento, confirmacion con 6 digitos y retiro, solo desde la PC).
+  acknowledgeRemoteControl: (): Promise<RemoteAccessStatus> => ipcRenderer.invoke('remote:acknowledgeControl'),
+  withdrawRemoteControl: (): Promise<{ success: boolean; devices: number }> => ipcRenderer.invoke('remote:withdrawControl'),
+  confirmRemoteControl: (grantId: string, accept: boolean): Promise<{ success: boolean }> =>
+    ipcRenderer.invoke('remote:confirmControl', { grantId, accept }),
+  removeRemoteControl: (deviceId: string): Promise<{ success: boolean }> => ipcRenderer.invoke('remote:removeControl', { deviceId }),
   onRemoteAccessStatus: (callback: (status: RemoteAccessStatus) => void) => {
     const listener = (_event: IpcRendererEvent, data: RemoteAccessStatus) => callback(data)
     ipcRenderer.on('remote:status', listener)

@@ -7126,6 +7126,110 @@ Tercer incremento del bloque 4 (`docs/_arch/evolucion/PLAN.md`). Contrato: `evol
 
 Archivos: `src/main/price-table.ts`, `src/main/price-table-data.ts` (nuevos), `src/main/api-agent-runtime.ts`, `src/main/usage.ts`, `src/main/run-store.ts`, `src/main/ipc-agent.ts`, `src/main/tool-registry.ts`, `src/main/compaction-engine.ts`, `src/shared/types.ts`, `tests/regression/price-table.test.ts`, `tests/regression/_fixtures/prices/tabla-de-prueba.json` (nuevos), `tests/regression/run-lifecycle.test.ts`.
 
+## E5.2 — Permisos por dispositivo, clave de firma del Keystore y vencimientos; consultar tareas y cancelar con runId (rama experiment/amatista-cubic)
+
+Primer incremento del bloque 5 (`docs/_arch/evolucion/PLAN.md`), hecho en la rama `experiment/amatista-cubic` porque el cliente del visor (X2) y la voz en visores (VZ4) lo necesitan. Contrato: `evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md` §3.2, §3.3 y §4. Prueba del contrato: cancelación con un `runId` viejo rechazada; dispositivo revocado rechazado; firma inválida rechazada. **E5.1** (la prueba con un teléfono físico) la hace el usuario: guía en `docs/_experiments/remote-control/PRUEBA_TELEFONO_FISICO.md`.
+
+**Contrato:**
+- **Scopes** (`RemoteScope = 'read' | 'control'`, `remote-devices.ts`). Un dispositivo recién emparejado es `read`, como en F0. `control` vale solo con su clave registrada (`hasControl`), y se comprueba en cada ruta.
+- **Otorgar `control` exige las tres cosas:**
+  1. el **segundo consentimiento local**: `controlAcknowledged` en `remote-access.json`, solo desde el botón "Entiendo los riesgos del control remoto"; sin el de F0 no cuenta;
+  2. el **pedido del teléfono** con su clave pública de firma: EC P-256 en SPKI DER, generada en su Keystore y no exportable (`POST /api/v1/control/request`);
+  3. la **confirmación en la PC** con 6 dígitos. Se derivan de SHA-256(clave pública ‖ nonce de la PC) y **no viajan**: el teléfono los calcula con su propia clave. Si la PC registrara otra clave, por ejemplo la de alguien con un token robado, los dígitos de las dos pantallas no coinciden.
+
+  Un pedido por dispositivo; vence a los 120 s. El estado lo consulta solo el dispositivo que lo hizo (`GET /api/v1/control/status`), y un resultado final se entrega una vez.
+- **Pedidos de control firmados.** Encabezados `X-Amatista-Time`, `X-Amatista-Nonce` y `X-Amatista-Signature`: ECDSA P-256 con SHA-256, DER, en base64.
+  - La cadena firmada es `amatista-control-v1 \n deviceId \n MÉTODO \n ruta (con query) \n hora \n nonce \n SHA-256(cuerpo)`.
+  - La hora se acepta con ±2 min. El teléfono la ajusta con `serverTime` de `/api/v1/me`.
+  - El nonce es de un solo uso y se registra solo si la firma es válida.
+  - Sin el scope: 403 `scope_required`. Firma ausente, inválida, vieja o repetida: 401 (`missing_signature`, `bad_signature`, `stale`, `replay`).
+- **Vencimientos.** Se aplican al leer los dispositivos, sin temporizadores, y fallan cerrados: una fecha ilegible cuenta como vencida.
+  - Un dispositivo que no se conecta en 30 días se borra (pendiente de F0).
+  - El control que no se usa en 30 días vuelve a solo lectura.
+  - Cada pedido de control con firma válida corre el plazo.
+- **Desde la PC:**
+  - **"Quitar control"** de un dispositivo.
+  - **"Retirar el control a todos"**: apaga el consentimiento y saca el scope a todos.
+  - **Revocar** también borra un pedido de control pendiente.
+- **Rutas nuevas** (lista blanca; cualquier otra combinación de método y ruta, 404):
+
+  | Ruta | Scope | Límite por minuto | Cuerpo |
+  |---|---|---|---|
+  | `GET /api/v1/me` | `read` | 120 | — |
+  | `GET /api/v1/tasks` y `GET /api/v1/tasks/:id` | `read` | 120 | — |
+  | `POST /api/v1/control/request` | `read` | 6 | 1 KB |
+  | `GET /api/v1/control/status` | `read` | 120 | — |
+  | `POST /api/v1/chats/:chatId/cancel` | `control` + firma | 20 | 512 B |
+
+  Pasado el límite, 429. Un cuerpo de más ahora responde 413: antes se cortaba la conexión, también en F0.
+- **Cancelar con `runId`** (`cancelRunFromRemote`, `remote-control.ts`). Usa el mismo `cancelSessionTurn` que el botón Detener, pero solo si `runId` es el de la ejecución **en curso**.
+  - La comparación y la cancelación ocurren en el mismo tick: una cancelación tardía nunca corta un turno que empezó después (R5).
+  - Respuestas: `409 no_turn`, `409 stale_run` o `200 { cancelled, runId, destructive }`. `destructive` es `true` con Codex (R6): hay que reconectarlo en la PC.
+  - La actividad del teléfono (`remote:activity` y la foto `hello`) lleva el `runId` de cada ejecución en curso.
+- **Tareas, solo lectura** (`projectTaskSummary`, `projectTaskDetail`).
+  - Se ven: título, estado de evidencia, objetivo, restricciones, criterios (texto, si es obligatorio y el **tipo** de comprobación), las ejecuciones (estado, modelo, cantidad de archivos cambiados y de errores, tipo de error) y las comprobaciones (estado, código de salida, si quedó obsoleta).
+  - Quedan afuera, hasta que E5.4 decida qué se muestra de los cambios: los workspaces autorizados, los comandos y rutas de las comprobaciones, las rutas cambiadas, las salidas y los textos de error.
+  - Una tarea borrada no se ve.
+- **Visible en la PC:**
+  - el pedido de control con los 6 dígitos y "Clave de firma: … (según el teléfono)";
+  - el indicador "📱 N dispositivo(s) conectado(s) (con control)";
+  - una línea por cada acción remota ("📱 «…» detuvo el turno de «…»", las 5 más recientes, se borran al apagar);
+  - el vencimiento del control en la lista de dispositivos.
+- **Auditoría:** `control-consent-acknowledged`, `control-consent-withdrawn`, `control-requested`, `control-request-refused`, `control-granted`, `control-rejected-by-user`, `control-removed`, `control-expired`, `device-expired`, `control-rejected` (con el motivo), `remote-cancel` (chat, `runId` y resultado) y `rate-limited`. Nunca el token, la clave pública ni la firma.
+- **App de Android** (`0.2.0-e52`):
+  - par EC P-256 de firma en el Keystore (StrongBox, si no TEE), aparte de la clave AES del token;
+  - "Pedir control" con los 6 dígitos;
+  - "Detener en la PC" solo con control y un turno con `runId`;
+  - pantallas de tareas;
+  - "Actualizar", y una consulta de `/api/v1/me` cada 20 s (la PC no avisa cuando cambia un permiso);
+  - con una PC sin `/api/v1`, sigue de solo lectura.
+- **Invariantes que no cambian** (E5 §3.6): el teléfono nunca aprueba nada, nunca activa la confianza de sesión, nunca arma el control de escritorio ni el navegador, y nunca cuenta como visible. Ninguna ruta llega a `ipcMain`. La auditoría solo crece.
+
+**Encontrado durante la prueba:**
+- **Un cuerpo de más cortaba la conexión, también en F0:** `readBody` destruía el pedido y el teléfono veía "socket hang up" en vez del motivo. Ahora descarta lo que sobra sin guardarlo y responde 413. Un cuerpo sin fin lo sigue cortando `requestTimeout`.
+- **"Revocar" casi no se leía, ya en F0:** el botón de la fila del dispositivo no tenía estilo y quedaba texto claro sobre fondo blanco. Ahora tiene el mismo estilo que los demás botones de Configuración, igual que "Quitar control".
+- **El teléfono no se enteraba cuando la PC cambiaba un permiso** (permitir, quitar o retirar el control): la PC no lo avisa. Se agregaron "Actualizar" y una consulta de `/api/v1/me` cada 20 s.
+- **Del kit de prueba, no de la app:**
+  - en Android 14 el shell no puede crear la carpeta de la app; un primer arranque la crea;
+  - el nivel de la clave ("software (…)") tiene paréntesis y la expresión que lo buscaba los cortaba;
+  - el emulador conserva los datos entre corridas, así que ahora la app se desinstala antes de cada una. Con el emparejamiento de la corrida anterior, el pinning rechazó el certificado nuevo **sin mandar el token**: el comportamiento correcto de F0.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas | `tests/regression/remote-control.test.ts`, 12 pruebas, con el servidor real en 127.0.0.1 y un "teléfono" que fija el certificado y firma con su propia clave P-256 (la cadena firmada se arma en la prueba, aparte de la del servidor): <br>• los scopes; <br>• el segundo consentimiento; <br>• las claves que no son P-256; <br>• los 6 dígitos calculados del lado del teléfono; <br>• sin confirmar, rechazado o confirmado; <br>• **el `runId` viejo no corta el turno nuevo**; <br>• Codex destructivo; <br>• **firma ausente, de otra clave, con cuerpo o ruta cambiados, vieja, futura o repetida**; <br>• quitar y retirar el control; <br>• **dispositivo revocado**; <br>• los vencimientos, incluida una fecha ilegible; <br>• las tareas sin rutas ni comandos; <br>• la lista blanca, el 413 y el 429; <br>• el `runId` en la actividad; <br>• la auditoría sin secretos. <br>**20 mutaciones de las guardas, todas detectadas.** <br>`remote-access.test.ts` de F0: 10/10 |
+| 2 | App real y APK real | **21/21**: Amatista real (storage aislado, sin acceso a cuentas, modelo falso) y el APK real en un emulador sin ventana (Android 14), con el puente en 127.0.0.1 y `adb reverse` (nada se abrió en la red local). Detalle abajo |
+| 3 | No-regresión | `remote-access.test.ts` de F0: 10/10. Suite **383/383 en 2 de 3 corridas**. En la otra, las 4 pruebas de `process-tree-call-sites` pasaron, pero falló la limpieza de su carpeta temporal: `EPERM`, un proceso recién matado todavía la tenía tomada. Es la intermitencia conocida de PENDING; no toca el puente. Typecheck y build limpios. Con el build final, en la app real: **VZ3 18/18, VZ2 36/36, VZ1 34/34, Q1 31/31 y Q2 20/20**. Ningún log con Codex ni Claude |
+
+**Prueba en la app real:**
+
+- Emparejar con el **QR real de la pantalla**, decodificado por el ZXing de la app: los mismos 6 dígitos en las dos pantallas.
+- Recién emparejado: "Amatista · solo lectura" y "Control: la PC no lo permite…". No aparece "Pedir control".
+- Segundo consentimiento en la PC, "Actualizar" y "Pedir control":
+  - **los 6 dígitos que calcula el teléfono con su clave son los que muestra la PC**;
+  - la PC muestra "Clave de firma: software (…) (según el teléfono)";
+  - sin confirmar en la PC, el teléfono no tiene control.
+- "Dar control": el teléfono pasa a "con control", la PC lo lista con su vencimiento y el indicador dice "(con control)".
+- Un turno largo en la PC, con un modelo falso que tarda 90 s. **"Detener en la PC" desde el teléfono:**
+  - HTTP 200 con el `runId` de la ejecución en curso;
+  - el turno se corta en la PC y el pedido al modelo se aborta sin respuesta;
+  - la PC muestra "📱 «…» detuvo el turno de «Remoto»";
+  - el teléfono muestra "Detenido en la PC" y ya no ofrece Detener.
+- Tareas en el teléfono: el objetivo, el estado ("propuesta · faltan 1 comprobaciones") y los criterios con el tipo de comprobación, **sin la ruta ni el comando sembrados**.
+- "Quitar control": el teléfono vuelve a solo lectura. "Revocar": el teléfono queda afuera y borra sus credenciales.
+- Auditoría: consentimiento, pedido, otorgamiento, cancelación (con su `runId` y "cancelled"), quitar y revocar. Sin firmas ni claves.
+- Ningún log con Codex ni Claude. Al terminar, 0 procesos (app de prueba, emulador y adb).
+
+Capturas: [pedido de control en la PC](../_experiments/remote-control/assets/e52-pedido-de-control.png) · [el mismo código en el teléfono](../_experiments/remote-control/assets/e52-telefono-codigo.png) · [detenido desde el teléfono](../_experiments/remote-control/assets/e52-detenido-desde-el-telefono.png) · [una tarea en el teléfono](../_experiments/remote-control/assets/e52-telefono-tarea.png).
+
+**No verificado:**
+- **Un teléfono físico:** la cámara, el Keystore en hardware (la clave de firma solo se probó en el Keystore por software del emulador), el firewall de Windows y una conexión entrante desde otro dispositivo de la Wi-Fi, un corte real de Wi-Fi. Es E5.1, con la guía `PRUEBA_TELEFONO_FISICO.md`.
+- **Detener un turno de un modelo real:** se cortó un turno contra el modelo falso. El mecanismo es el mismo `cancelSessionTurn` del botón Detener, probado antes para los 3 runtimes.
+- **Que la clave esté en hardware:** la PC muestra lo que informa el teléfono, sin atestación del Keystore.
+
+Archivos: `src/main/remote-control.ts` (nuevo), `src/main/remote-devices.ts`, `src/main/remote-server.ts`, `src/main/remote-observers.ts`, `src/main/ipc-remote-access.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/shared/types.ts`, `src/renderer/src/App.tsx`, `main.css`, `tests/regression/remote-control.test.ts` (nuevo); Android: `SecureStore.kt`, `RemoteSession.kt`, `MainActivity.kt`, `app/build.gradle.kts`.
+
 ## Espacio cúbico (rama experiment/amatista-cubic)
 
 Rama experimental `experiment/amatista-cubic`, creada desde `master` en `d3b49c7` (con `dc6f369`, 0.17.0, integrado en `4ed62d5`). Diseño vigente: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` (decisiones D1–D7 en §1, incrementos en §5, aceptación en §6); el contrato del experimento es `docs/_experiments/cubic-interface/CONTRACT.md`. Cada subsección fija las interfaces y las invariantes de una etapa; **el detalle de cada verificación está en el doc de su etapa** (`docs/_experiments/cubic-interface/<ETAPA>.md`). Lo abierto de la rama está en PENDING.md ("Espacio cúbico").

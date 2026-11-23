@@ -3,8 +3,9 @@
 import { ipcMain } from 'electron'
 import { acknowledgeRemoteAccess } from './remote-devices'
 import {
-  cancelRemotePairing, confirmRemotePairing, getRemoteAccessStatus, revokeAllRemoteDevices, revokeRemoteDevice,
-  setRemoteAccessStatusListener, startRemoteAccess, startRemotePairing, stopRemoteAccess
+  acknowledgeRemoteControlAccess, cancelRemotePairing, confirmRemoteControl, confirmRemotePairing, getRemoteAccessStatus, removeRemoteControl,
+  revokeAllRemoteDevices, revokeRemoteDevice, setRemoteAccessStatusListener, startRemoteAccess, startRemotePairing, stopRemoteAccess,
+  withdrawRemoteControlAccess
 } from './remote-server'
 import { sendToShell } from './runtime-state'
 
@@ -50,5 +51,21 @@ export function registerRemoteAccessIpc(): void {
   })
   ipcMain.handle('remote:revokeAll', () => {
     return { success: true, revoked: revokeAllRemoteDevices() }
+  })
+
+  // E5.2: el control desde el telefono. Consentimiento, confirmacion y retiro SOLO desde la PC.
+  /** Unico camino al segundo consentimiento: el boton "Entiendo los riesgos del control remoto". */
+  ipcMain.handle('remote:acknowledgeControl', () => {
+    acknowledgeRemoteControlAccess()
+    return getRemoteAccessStatus()
+  })
+  ipcMain.handle('remote:withdrawControl', () => {
+    return { success: true, devices: withdrawRemoteControlAccess() }
+  })
+  ipcMain.handle('remote:confirmControl', (_event, payload: { grantId: string; accept: boolean }) => {
+    return { success: confirmRemoteControl(String(payload?.grantId ?? ''), payload?.accept === true).ok }
+  })
+  ipcMain.handle('remote:removeControl', (_event, payload: { deviceId: string }) => {
+    return { success: removeRemoteControl(String(payload?.deviceId ?? '')) }
   })
 }

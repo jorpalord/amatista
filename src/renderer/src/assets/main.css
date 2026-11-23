@@ -122,6 +122,16 @@ option { background: #242424; color: #e8e8e8; }
 .remote-device-dot.connected { background: #6fbf73; }
 .remote-device-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .remote-device-meta { color: #888; font-size: 11px; }
+/* Encontrado en la prueba de E5.2 (ya pasaba en F0): "Revocar" de la fila no tenia estilo y quedaba texto claro sobre
+   el fondo blanco del boton por defecto. Mismo estilo que los botones de .settings-actions-row. */
+.remote-device-row button { flex: 0 0 auto; white-space: nowrap; border: 1px solid #363636; border-radius: 8px; padding: 6px 10px; background: #282828; color: #ccc; cursor: pointer; font-size: 12px; }
+.remote-device-row button:hover { background: #303030; }
+/* E5.2: control desde el telefono (pedido con 6 digitos, acciones recientes, segundo consentimiento). */
+.remote-control-request { border-color: #d07a5a; }
+.remote-control-key { color: #aaa; font-size: 11px; }
+.remote-recent-actions { display: flex; flex-direction: column; gap: 2px; padding: 6px 10px; border: 1px solid #d07a5a66; border-radius: 8px; background: #2b2420; color: #e8b9a4; font-size: 11px; }
+.remote-control-consent { margin-top: 12px; padding-top: 8px; border-top: 1px solid #ffffff14; }
+.remote-control-consent h4 { margin: 0 0 6px; font-size: 13px; }
 
 .sidebar-scroll { min-height: 0; overflow: auto; padding: 6px 8px 18px; }
 .section-label { color: #7c7c7c; font-size: 10px; letter-spacing: .06em; margin-bottom: 9px; }

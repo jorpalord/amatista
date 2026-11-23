@@ -6411,6 +6411,20 @@ export default function App() {
                 </div>
               </div>
             ))}
+            {/* E5.2: el control se confirma acá, con los 6 dígitos que el teléfono calcula de su propia clave. */}
+            {remoteStatus.pendingControlGrants.map(request => (
+              <div key={request.grantId} className="remote-pairing-request remote-control-request">
+                <strong>¿Dar control a «{request.deviceName}»?</strong>
+                <span>Podrá detener turnos desde el teléfono. Nunca aprueba acciones duras ni activa «confiar en la sesión».</span>
+                <span>Confirmá solo si el teléfono muestra este mismo código:</span>
+                <span className="remote-sas">{request.sas.slice(0, 3)} {request.sas.slice(3)}</span>
+                <span className="remote-control-key">Clave de firma: {request.keyProtection} (según el teléfono)</span>
+                <div className="settings-actions-row">
+                  <button onClick={() => { void window.universalAgent.confirmRemoteControl(request.grantId, true) }}>Dar control</button>
+                  <button onClick={() => { void window.universalAgent.confirmRemoteControl(request.grantId, false) }}>Rechazar</button>
+                </div>
+              </div>
+            ))}
             <button
               type="button"
               className={remoteStatus.connectedCount > 0 ? 'remote-access-indicator connected' : 'remote-access-indicator'}
@@ -6420,9 +6434,18 @@ export default function App() {
               }}
             >
               {remoteStatus.connectedCount > 0
-                ? `📱 ${remoteStatus.connectedCount} ${remoteStatus.connectedCount === 1 ? 'dispositivo conectado' : 'dispositivos conectados'} (solo lectura)`
+                ? `📱 ${remoteStatus.connectedCount} ${remoteStatus.connectedCount === 1 ? 'dispositivo conectado' : 'dispositivos conectados'} ${remoteStatus.devices.some(d => d.connected && d.control) ? '(con control)' : '(solo lectura)'}`
                 : '📡 Acceso remoto encendido (ningún dispositivo conectado)'}
             </button>
+            {remoteStatus.recentActions.length > 0 && (
+              <div className="remote-recent-actions">
+                {remoteStatus.recentActions.slice(0, 3).map(action => (
+                  <span key={`${action.at}-${action.text}`}>
+                    📱 «{action.deviceName}» {action.text} · {new Date(action.at).toLocaleTimeString()}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -7447,7 +7470,7 @@ export default function App() {
                   abrir el puerto (guard doble, remote-server.ts). */}
               <section className="settings-section">
                 <button className="settings-section-toggle" onClick={() => toggleSettingsSection('remoteAccess')}>
-                  <h3>Acceso remoto (experimental, solo lectura)</h3>
+                  <h3>Acceso remoto (experimental)</h3>
                   <span className={expandedSettingsSections.has('remoteAccess') ? 'settings-section-chevron expanded' : 'settings-section-chevron'}>›</span>
                 </button>
                 {expandedSettingsSections.has('remoteAccess') && (
@@ -7460,9 +7483,10 @@ export default function App() {
                         Al encenderlo, Amatista abre un puerto HTTPS en su red local (Wi-Fi o Ethernet) para que un
                         teléfono emparejado pueda <strong>ver</strong> sus chats: la lista de chats, los mensajes guardados,
                         los turnos en curso y el título de las aprobaciones pendientes.<br /><br />
-                        Es de <strong>solo lectura</strong>: desde el teléfono no se puede enviar, cancelar, aprobar ni
-                        cambiar nada. Nunca se exponen su configuración, sus API keys, las rutas de sus archivos ni el
-                        contenido de los adjuntos.<br /><br />
+                        Este permiso es de <strong>solo lectura</strong>: desde el teléfono no se puede enviar, cancelar,
+                        aprobar ni cambiar nada. Detener turnos desde el teléfono es un permiso aparte, que se pide después.
+                        Nunca se exponen su configuración, sus API keys, las rutas de sus archivos ni el contenido de los
+                        adjuntos.<br /><br />
                         Cualquier equipo de la misma red puede intentar conectarse al puerto, pero solo los teléfonos que
                         usted empareje (QR de un solo uso + confirmar 6 dígitos en esta PC) obtienen acceso, y puede
                         revocarlos en cualquier momento. El acceso se apaga solo al cerrar Amatista.
@@ -7543,7 +7567,13 @@ export default function App() {
                               <span className="remote-device-name">{device.name}</span>
                               <span className="remote-device-meta">
                                 {device.connected ? 'conectado ahora' : `última vez ${new Date(device.lastSeenAt).toLocaleString()}`}
+                                {device.control
+                                  ? ` · con control hasta el ${new Date(device.control.expiresAt).toLocaleDateString()} si no se usa`
+                                  : ' · solo lectura'}
                               </span>
+                              {device.control && (
+                                <button onClick={() => { void window.universalAgent.removeRemoteControl(device.deviceId) }}>Quitar control</button>
+                              )}
                               <button onClick={() => { void window.universalAgent.revokeRemoteDevice(device.deviceId) }}>Revocar</button>
                             </div>
                           ))}
@@ -7552,6 +7582,55 @@ export default function App() {
                           </div>
                         </div>
                       )}
+                      {/* E5.2 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.2): segundo consentimiento,
+                          aparte del de lectura. main lo vuelve a comprobar en cada pedido de control. */}
+                      <div className="remote-control-consent">
+                        <h4>Control desde el teléfono (experimental)</h4>
+                        {!remoteStatus.controlAcknowledged ? (
+                          <>
+                            <p className="settings-hint computer-use-warning">
+                              Con control, un teléfono emparejado puede <strong>detener un turno en curso</strong>, igual que el
+                              botón Detener. Más adelante podrá mandar mensajes y responder aprobaciones blandas.<br /><br />
+                              <strong>Nunca</strong> aprueba acciones duras (escritorio, navegador, apagar o bloquear la PC),
+                              nunca activa «confiar en la sesión» y nunca arma el control de escritorio ni el navegador.<br /><br />
+                              Cada teléfono lo pide aparte y se confirma acá con 6 dígitos. Cada pedido de control va firmado con
+                              una clave que no sale del teléfono, así que el token solo no alcanza. Si no se usa en 30 días,
+                              vence y el teléfono vuelve a solo lectura.
+                            </p>
+                            <div className="settings-actions-row">
+                              <button
+                                onClick={() => {
+                                  void window.universalAgent.acknowledgeRemoteControl().then(status => {
+                                    setRemoteStatus(status)
+                                    setNotice('Control remoto permitido: cada teléfono lo pide aparte y se confirma acá.')
+                                  })
+                                }}
+                              >
+                                Entiendo los riesgos del control remoto
+                              </button>
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <p className="settings-hint">
+                              Permitido. Un teléfono emparejado puede pedirlo desde la app; se confirma acá con 6 dígitos.
+                            </p>
+                            <div className="settings-actions-row">
+                              <button
+                                onClick={() => {
+                                  void window.universalAgent.withdrawRemoteControl().then(result => {
+                                    setNotice(result.devices > 0
+                                      ? `Control retirado: ${result.devices} ${result.devices === 1 ? 'teléfono volvió' : 'teléfonos volvieron'} a solo lectura.`
+                                      : 'Control remoto desactivado.')
+                                  })
+                                }}
+                              >
+                                Retirar el control a todos
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
                     </>
                   )
                 )}

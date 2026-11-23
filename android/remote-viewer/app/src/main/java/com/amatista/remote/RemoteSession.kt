@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Base64
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -26,11 +27,28 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.security.SecureRandom
 
 data class ChatSummary(val id: String, val title: String, val project: String?, val updatedAt: String)
 data class ChatMessage(val id: String, val role: String, val text: String, val createdAt: String, val attachments: List<String>)
-data class ActivityInfo(val title: String, val startedAt: Long)
+/** E5.2: `runId` = la ejecucion en curso; cancelar la exige (una cancelacion tardia nunca corta un turno nuevo). */
+data class ActivityInfo(val title: String, val startedAt: Long, val runId: String? = null)
 data class LiveTurn(val text: String = "", val status: String? = null, val running: Boolean = true)
+
+/** E5.2: lo que la PC dice de este telefono (GET /api/v1/me). */
+data class MeInfo(val scopes: List<String>, val controlEnabled: Boolean, val controlExpiresAt: String?, val keyProtection: String?) {
+    val hasControl: Boolean get() = "control" in scopes
+}
+data class TaskSummary(val id: String, val title: String, val evidenceState: String, val updatedAt: String)
+data class TaskView(val id: String, val title: String, val objective: String, val evidenceState: String, val constraints: List<String>,
+                    val criteria: List<String>, val runs: List<String>, val checks: List<String>, val gaps: Int)
+
+sealed interface ControlPhase {
+    data object Idle : ControlPhase
+    data object Requesting : ControlPhase
+    data class AwaitingConfirmation(val sas: String) : ControlPhase
+    data class Failed(val message: String) : ControlPhase
+}
 
 sealed interface Phase {
     data object Unpaired : Phase
@@ -43,9 +61,10 @@ sealed interface Phase {
 enum class LinkState { STOPPED, CONNECTING, CONNECTED, RECONNECTING, PIN_MISMATCH, REVOKED }
 
 /**
- * Estado del visor (solo lectura) + la conexion con la PC. Un solo objeto para la app y el servicio en segundo plano.
- * Nunca manda nada que cambie algo en la PC: los unicos pedidos son el emparejamiento, GET /api/v0/chats,
- * GET /api/v0/projects y el stream GET /api/v0/events (ver CONTRACT.md §8 de la PC).
+ * Estado del visor + la conexion con la PC. Un solo objeto para la app y el servicio en segundo plano.
+ * Lectura: el emparejamiento, GET /api/v0/chats, GET /api/v0/projects, el stream GET /api/v0/events (CONTRACT.md §8 de
+ * la PC) y, desde E5.2, GET /api/v1/me y las tareas. Lo unico que cambia algo en la PC es Detener (E5.2), y solo con el
+ * scope `control`: pedido firmado con la clave del Keystore y el runId de la ejecucion en curso.
  */
 @SuppressLint("StaticFieldLeak") // guarda el applicationContext, nunca una Activity
 object RemoteSession {
@@ -75,6 +94,19 @@ object RemoteSession {
     val flags: StateFlow<Map<String, String>> = _flags
     private val _keyProtection = MutableStateFlow<String?>(null)
     val keyProtection: StateFlow<String?> = _keyProtection
+    // E5.2
+    private val _me = MutableStateFlow<MeInfo?>(null)
+    val me: StateFlow<MeInfo?> = _me
+    private val _control = MutableStateFlow<ControlPhase>(ControlPhase.Idle)
+    val control: StateFlow<ControlPhase> = _control
+    private val _tasks = MutableStateFlow<List<TaskSummary>?>(null)
+    val tasks: StateFlow<List<TaskSummary>?> = _tasks
+    private val _task = MutableStateFlow<TaskView?>(null)
+    val task: StateFlow<TaskView?> = _task
+    private val _notices = MutableStateFlow<Map<String, String>>(emptyMap())
+    val notices: StateFlow<Map<String, String>> = _notices
+    /** Hora de la PC menos la del telefono: la firma lleva la hora y la PC la acepta con ±2 min. */
+    @Volatile private var clockOffsetMs = 0L
 
     fun init(appContext: Context) {
         if (::context.isInitialized) return
@@ -125,6 +157,7 @@ object RemoteSession {
                             Log.i(TAG, "EMPAREJAR: confirmado en la PC. Clave del Keystore: ${_keyProtection.value}")
                             _phase.value = Phase.Paired
                             refreshChats()
+                            runCatching { refreshMe() }
                             startStream()
                             return@launch
                         }
@@ -226,6 +259,7 @@ object RemoteSession {
                 if (code != 200) { conn.disconnect(); throw IOException("HTTP $code") }
                 _link.value = LinkState.CONNECTED
                 backoff = 1_000L
+                runCatching { refreshMe() } // permisos y desfase de reloj al dia en cada conexion
                 readEvents(conn)
                 conn.disconnect()
             } catch (e: CancellationException) {
@@ -301,7 +335,7 @@ object RemoteSession {
         if (chats == null) return emptyMap()
         return chats.keys().asSequence().associateWith { key ->
             val info = chats.getJSONObject(key)
-            ActivityInfo(info.optString("chatTitle", key), info.optLong("startedAt"))
+            ActivityInfo(info.optString("chatTitle", key), info.optLong("startedAt"), info.optString("runId").ifEmpty { null })
         }
     }
 
@@ -355,6 +389,7 @@ object RemoteSession {
         Log.w(TAG, "REVOCADO: la PC rechazo el token (401) -- se borran las credenciales locales")
         _link.value = LinkState.REVOKED
         store.clear()
+        clearControlState()
         _phase.value = Phase.Failed("Esta PC revoco el acceso de este telefono. Para volver, emparejalo de nuevo.")
     }
 
@@ -363,7 +398,230 @@ object RemoteSession {
         store.clear()
         _chats.value = emptyList(); _messages.value = emptyMap(); _activity.value = emptyMap(); _live.value = emptyMap()
         _approvals.value = emptyMap(); _flags.value = emptyMap(); _projects.value = emptyList()
+        clearControlState()
         _phase.value = Phase.Unpaired
+    }
+
+    private fun clearControlState() {
+        _me.value = null; _control.value = ControlPhase.Idle; _tasks.value = null; _task.value = null; _notices.value = emptyMap()
+    }
+
+    // ---------------------------------------------------------------- E5.2: permisos, control, Detener y tareas
+    private fun auth(token: String) = mapOf("Authorization" to "Bearer $token")
+    private fun errorOf(text: String, code: Int): String = runCatching { JSONObject(text).optString("error") }.getOrNull()?.ifEmpty { null } ?: "HTTP $code"
+
+    /** GET /api/v1/me: scopes, si la PC permite el control y la hora de la PC (para firmar con la hora de ella). */
+    fun refreshMe() {
+        val transport = transport() ?: return
+        val token = store.token() ?: return
+        val (code, text) = transport.request("GET", "/api/v1/me", auth(token))
+        if (code == 401) { onRevoked(); return }
+        if (code == 404) { _me.value = null; Log.i(TAG, "ME: esta PC no tiene /api/v1 (version anterior): solo lectura"); return }
+        if (code != 200) return
+        val json = JSONObject(text)
+        clockOffsetMs = json.optLong("serverTime", System.currentTimeMillis()) - System.currentTimeMillis()
+        val scopes = json.optJSONArray("scopes")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: listOf("read")
+        val control = json.optJSONObject("control")
+        _me.value = MeInfo(scopes, json.optBoolean("controlEnabled"), control?.optString("expiresAt"), control?.optString("keyProtection"))
+        Log.i(TAG, "ME: scopes=$scopes controlEnabled=${json.optBoolean("controlEnabled")} desfase de reloj=$clockOffsetMs ms")
+    }
+
+    fun refreshMeAsync() { scope.launch { runCatching { refreshMe() } } }
+
+    /** Los 6 digitos que muestra el telefono: SHA-256 de SU clave publica y del nonce de la PC. Si la PC hubiera
+     *  registrado otra clave, los de las dos pantallas no coinciden. */
+    private fun controlSas(spki: ByteArray, nonce: String): String {
+        val d = MessageDigest.getInstance("SHA-256").apply { update(spki); update(nonce.toByteArray(Charsets.UTF_8)) }.digest()
+        val value = ((d[0].toLong() and 0xff) shl 24) or ((d[1].toLong() and 0xff) shl 16) or ((d[2].toLong() and 0xff) shl 8) or (d[3].toLong() and 0xff)
+        return (value % 1_000_000).toString().padStart(6, '0')
+    }
+
+    /** Pedir el scope `control`: manda la clave publica (la privada no sale del Keystore) y espera la confirmacion en la PC. */
+    fun requestControl() {
+        if (_control.value is ControlPhase.Requesting || _control.value is ControlPhase.AwaitingConfirmation) return
+        scope.launch {
+            try {
+                _control.value = ControlPhase.Requesting
+                val transport = transport() ?: return@launch
+                val token = store.token() ?: return@launch
+                val publicKey = store.controlPublicKey()
+                val protection = runCatching { store.controlKeyProtection() }.getOrDefault("desconocida")
+                val body = JSONObject().put("publicKey", publicKey).put("keyProtection", protection).toString()
+                val (code, text) = transport.request("POST", "/api/v1/control/request", auth(token), body)
+                if (code == 401) { onRevoked(); return@launch }
+                if (code != 200) {
+                    val error = errorOf(text, code)
+                    Log.w(TAG, "CONTROL: la PC rechazo el pedido ($error)")
+                    _control.value = ControlPhase.Failed(when (error) {
+                        "control_not_enabled" -> "La PC no permite el control. En la PC: Configuración → Acceso remoto → Control desde el teléfono."
+                        "rate_limited" -> "Demasiados pedidos seguidos: esperá un minuto."
+                        else -> "La PC rechazó el pedido ($error)."
+                    })
+                    return@launch
+                }
+                val answer = JSONObject(text)
+                val grantId = answer.getString("grantId")
+                val sas = controlSas(Base64.decode(publicKey, Base64.NO_WRAP), answer.getString("nonce"))
+                _control.value = ControlPhase.AwaitingConfirmation(sas)
+                Log.i(TAG, "CONTROL: pedido enviado (clave de firma: $protection), 6 digitos = $sas -- esperando la confirmacion en la PC")
+                val deadline = System.currentTimeMillis() + 150_000
+                while (System.currentTimeMillis() < deadline) {
+                    delay(1_500)
+                    val (sc, st) = transport.request("GET", "/api/v1/control/status?grant=$grantId", auth(token))
+                    if (sc == 401) { onRevoked(); return@launch }
+                    when (if (sc == 200) JSONObject(st).optString("status") else "unknown") {
+                        "awaiting-confirmation" -> continue
+                        "approved" -> {
+                            refreshMe()
+                            _control.value = ControlPhase.Idle
+                            Log.i(TAG, "CONTROL: concedido en la PC")
+                            return@launch
+                        }
+                        "rejected" -> { _control.value = ControlPhase.Failed("La PC rechazó el pedido de control."); return@launch }
+                        else -> { _control.value = ControlPhase.Failed("El pedido venció o ya no existe. Pedilo de nuevo."); return@launch }
+                    }
+                }
+                _control.value = ControlPhase.Failed("No se confirmó a tiempo en la PC. Pedilo de nuevo.")
+            } catch (e: Exception) {
+                Log.w(TAG, "CONTROL fallo: ${e.javaClass.simpleName}: ${e.message}")
+                _control.value = ControlPhase.Failed(
+                    if (PinnedTransport.isPinMismatch(e)) "El certificado de la PC no coincide: no se envió nada."
+                    else "No se pudo hablar con la PC (${e.javaClass.simpleName})."
+                )
+            }
+        }
+    }
+
+    fun resetControlError() {
+        if (_control.value is ControlPhase.Failed) _control.value = ControlPhase.Idle
+    }
+
+    /** Encabezados de un pedido de control: hora (de la PC), nonce de un solo uso y firma ECDSA del Keystore sobre
+     *  dispositivo, metodo, ruta, hora, nonce y SHA-256 del cuerpo (la misma cadena que arma la PC). */
+    private fun signedHeaders(method: String, path: String, body: String): Map<String, String> {
+        val pairing = store.pairing() ?: throw IOException("sin emparejar")
+        val token = store.token() ?: throw IOException("sin token")
+        val time = (System.currentTimeMillis() + clockOffsetMs).toString()
+        val nonce = ByteArray(18).also { SecureRandom().nextBytes(it) }.let { Base64.encodeToString(it, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING) }
+        val canonical = listOf("amatista-control-v1", pairing.deviceId, method, path, time, nonce, sha256Hex(body)).joinToString("\n")
+        return mapOf(
+            "Authorization" to "Bearer $token",
+            "X-Amatista-Time" to time,
+            "X-Amatista-Nonce" to nonce,
+            "X-Amatista-Signature" to store.signControl(canonical.toByteArray(Charsets.UTF_8))
+        )
+    }
+
+    private fun setNotice(chatId: String, message: String) {
+        _notices.value = _notices.value + (chatId to message)
+    }
+
+    /** Detener el turno en curso de un chat: el mismo mecanismo que el boton Detener de la PC, atado a su runId. */
+    fun cancelTurn(chatId: String) {
+        val runId = _activity.value[chatId]?.runId
+        if (runId == null) { setNotice(chatId, "Todavía no se sabe qué ejecución cortar: esperá a que la PC la anuncie."); return }
+        setNotice(chatId, "Pidiendo a la PC que lo detenga…")
+        scope.launch {
+            try {
+                val transport = transport() ?: return@launch
+                val path = "/api/v1/chats/" + URLEncoder.encode(chatId, "UTF-8") + "/cancel"
+                val body = JSONObject().put("runId", runId).toString()
+                val (code, text) = transport.request("POST", path, signedHeaders("POST", path, body), body)
+                val error = errorOf(text, code)
+                Log.i(TAG, "DETENER: chat=$chatId runId=$runId -> HTTP $code${if (code == 200) "" else " ($error)"}")
+                val message = when (code) {
+                    200 -> if (JSONObject(text).optBoolean("destructive")) "Detenido. Era Codex: hay que reconectarlo en la PC." else "Detenido en la PC."
+                    401 -> when (error) {
+                        "unauthorized" -> { onRevoked(); return@launch }
+                        "stale" -> { refreshMe(); "La hora del teléfono no coincidía con la de la PC; ya se ajustó: probá de nuevo." }
+                        else -> "La PC rechazó la firma ($error)."
+                    }
+                    403 -> { refreshMe(); "Este teléfono ya no tiene control. Pedilo de nuevo." }
+                    409 -> when (error) {
+                        "stale_run" -> "Ese turno ya había terminado: no se cortó el que empezó después."
+                        "no_turn" -> "No hay un turno en curso."
+                        else -> "No se pudo detener ($error)."
+                    }
+                    429 -> "Demasiados pedidos seguidos: esperá un minuto."
+                    else -> "La PC respondió HTTP $code."
+                }
+                setNotice(chatId, message)
+            } catch (e: Exception) {
+                Log.w(TAG, "DETENER fallo: ${e.javaClass.simpleName}: ${e.message}")
+                setNotice(chatId, if (PinnedTransport.isPinMismatch(e)) "El certificado de la PC no coincide: no se envió nada." else "No se pudo hablar con la PC.")
+            }
+        }
+    }
+
+    private val EVIDENCE_LABEL = mapOf(
+        "propuesto" to "propuesta", "implementado" to "implementada", "pendiente_de_comprobar" to "pendiente de comprobar",
+        "comprobado" to "comprobada", "aceptado" to "aceptada"
+    )
+    fun evidenceLabel(state: String): String = EVIDENCE_LABEL[state] ?: state
+
+    /** GET /api/v1/tasks: solo lectura (estado de evidencia), sin rutas ni comandos. */
+    fun refreshTasks() {
+        scope.launch {
+            try {
+                val transport = transport() ?: return@launch
+                val token = store.token() ?: return@launch
+                val (code, text) = transport.request("GET", "/api/v1/tasks", auth(token))
+                if (code == 401) { onRevoked(); return@launch }
+                if (code != 200) { Log.w(TAG, "TAREAS: HTTP $code"); _tasks.value = emptyList(); return@launch }
+                val arr = JSONObject(text).getJSONArray("tasks")
+                _tasks.value = (0 until arr.length()).map { i ->
+                    val t = arr.getJSONObject(i)
+                    TaskSummary(t.getString("id"), t.optString("title"), t.optString("evidenceState"), t.optString("updatedAt"))
+                }
+                Log.i(TAG, "TAREAS: ${_tasks.value?.size} leidas")
+            } catch (e: Exception) {
+                Log.w(TAG, "TAREAS fallo: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+    }
+
+    fun openTask(taskId: String) {
+        _task.value = null
+        scope.launch {
+            try {
+                val transport = transport() ?: return@launch
+                val token = store.token() ?: return@launch
+                val (code, text) = transport.request("GET", "/api/v1/tasks/" + URLEncoder.encode(taskId, "UTF-8"), auth(token))
+                if (code == 401) { onRevoked(); return@launch }
+                if (code != 200) { Log.w(TAG, "TAREA: HTTP $code"); return@launch }
+                val json = JSONObject(text)
+                val task = json.getJSONObject("task")
+                val evidence = json.getJSONObject("evidence")
+                fun strings(name: String) = task.optJSONArray(name)?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
+                val criteria = task.optJSONArray("acceptance")?.let { a ->
+                    (0 until a.length()).map { i ->
+                        val c = a.getJSONObject(i)
+                        val check = if (c.isNull("check")) "revisión humana" else "comprobación: ${c.optString("check")}"
+                        "${c.optString("text")} (${if (c.optBoolean("required")) "obligatorio" else "opcional"}, $check)"
+                    }
+                } ?: emptyList()
+                val runs = json.optJSONArray("runs")?.let { a ->
+                    (0 until a.length()).map { i ->
+                        val r = a.getJSONObject(i)
+                        val engine = r.optJSONObject("engine")
+                        "${r.optString("lifecycle")} · ${engine?.optString("modelId").orEmpty()} · ${r.optString("startedAt").take(16).replace('T', ' ')} · ${r.optInt("changedFiles")} archivos"
+                    }
+                } ?: emptyList()
+                val checks = json.optJSONArray("checks")?.let { a ->
+                    (0 until a.length()).map { i ->
+                        val c = a.getJSONObject(i)
+                        "${c.optString("criterionId")}: ${c.optString("status")}${if (c.optBoolean("obsolete")) " (obsoleta)" else ""}"
+                    }
+                } ?: emptyList()
+                _task.value = TaskView(
+                    task.getString("id"), task.optString("title"), task.optString("objective"), evidence.optString("state"),
+                    strings("constraints"), criteria, runs, checks, evidence.optJSONArray("gaps")?.length() ?: 0
+                )
+                Log.i(TAG, "TAREA: ${task.optString("title")} -- ${evidence.optString("state")}, ${criteria.size} criterios")
+            } catch (e: Exception) {
+                Log.w(TAG, "TAREA fallo: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
     }
 
     // ---------------------------------------------------------------- notificaciones

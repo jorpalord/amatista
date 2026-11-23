@@ -5,6 +5,10 @@
 // (chats:load -> GET /api/v0/chats, projects:list -> GET /api/v0/projects), mas el stream de eventos (SSE) y el
 // emparejamiento. Cualquier otra ruta -- incluidas settings:get (API keys) y agent:attach (vacia el eventLog de la
 // PC) -- responde 404: no existe ningun camino desde la red hacia el ipcMain.
+//
+// E5.2 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.3): rutas /api/v1 con scope por ruta, limite de cuerpo
+// y de frecuencia propios. Lectura (`read`): quien soy, tareas. Control (`control` + firma del Keystore): cancelar la
+// ejecucion en curso por su runId. Cada una llama a una funcion de main (remote-control.ts); tampoco reenvian IPC.
 import { randomBytes, randomUUID } from 'node:crypto'
 import https from 'node:https'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -14,10 +18,15 @@ import { renderSVG } from 'uqr'
 import { getChatTitle, loadChatSnapshot } from './chat-store'
 import { scanProjectRoot } from './project-registry'
 import {
-  audit, authenticateToken, cancelPairingWindow, clearPairingState, confirmPairing, listDevices, listPendingPairings,
-  pairingWindowState, pollPairing, readRemoteAccessConfig, revokeAllDevices, revokeDevice, startPairingWindow, submitPairingCode,
-  type PublicRemoteDevice
+  CONTROL_IDLE_EXPIRY_MS, acknowledgeRemoteControl, audit, authenticateToken, cancelPairingWindow, clearPairingState, confirmControlGrant,
+  confirmPairing, controlGrantStatus, hasControl, listDevices, listPendingControlGrants, listPendingPairings, pairingWindowState, pollPairing,
+  readRemoteAccessConfig, removeControl, requestControl, revokeAllDevices, revokeDevice, startPairingWindow, submitPairingCode, touchControlUse,
+  withdrawRemoteControl, type PublicRemoteDevice
 } from './remote-devices'
+import {
+  cancelRunFromRemote, chatTitleForRemote, clearRecentRemoteActions, listRecentRemoteActions, listTasksForRemote, recordRemoteAction, takeRate,
+  taskDetailForRemote, verifyControlRequest, type RateClass
+} from './remote-control'
 import {
   activitySnapshot, addObserver, closeObserversForDevice, connectedDeviceIds, currentRemoteSeq, observerCount, projectForRemote,
   remoteEventsSince, removeObserver, startRemoteRecording, stopRemoteRecording, type RemoteEvent
@@ -30,6 +39,9 @@ import type { ChatDatabaseSnapshot, RemoteAccessStatus } from '../shared/types'
 export const MAX_OBSERVERS_TOTAL = 4
 export const MAX_OBSERVERS_PER_DEVICE = 2
 const MAX_BODY_BYTES = 4096
+/** E5.2: limite de cuerpo por ruta (las de lectura no leen cuerpo). */
+const MAX_CONTROL_REQUEST_BODY = 1024
+const MAX_CANCEL_BODY = 512
 const HEARTBEAT_MS = 25_000
 
 interface Running { server: https.Server; bindAddress: string; port: number; bootId: string; pin: string; identityPersistent: boolean; identityReplaced: boolean }
@@ -66,17 +78,28 @@ function assertBindable(address: string): void {
 }
 
 // ---- estado ----
+const controlExpiresAt = (lastUsedAt: string): string => new Date(Date.parse(lastUsedAt) + CONTROL_IDLE_EXPIRY_MS).toISOString()
+
 export function getRemoteAccessStatus(): RemoteAccessStatus {
   const connected = connectedDeviceIds()
-  const devices = listDevices().map((d: PublicRemoteDevice) => ({ deviceId: d.deviceId, name: d.name, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, connected: connected.has(d.deviceId) }))
+  const config = readRemoteAccessConfig()
+  const devices = listDevices().map((d: PublicRemoteDevice) => ({
+    deviceId: d.deviceId, name: d.name, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, connected: connected.has(d.deviceId),
+    ...(hasControl(d) && d.control
+      ? { control: { grantedAt: d.control.grantedAt, lastUsedAt: d.control.lastUsedAt, expiresAt: controlExpiresAt(d.control.lastUsedAt), keyProtection: d.control.keyProtection } }
+      : {})
+  }))
   return {
-    acknowledged: readRemoteAccessConfig().acknowledged,
+    acknowledged: config.acknowledged,
+    controlAcknowledged: config.controlAcknowledged,
     running: running !== null,
     ...(running ? { bindAddress: running.bindAddress, port: running.port, pin: running.pin, identityPersistent: running.identityPersistent, ...(running.identityReplaced ? { identityReplaced: true } : {}) } : {}),
     devices,
     connectedCount: devices.filter(d => d.connected).length,
     pairing: running ? pairingWindowState() : { active: false },
     pendingPairings: running ? listPendingPairings() : [],
+    pendingControlGrants: running ? listPendingControlGrants() : [],
+    recentActions: listRecentRemoteActions(),
     ...(lastError ? { error: lastError } : {})
   }
 }
@@ -120,7 +143,7 @@ export async function startRemoteAccess(options: { bindAddress?: string; port?: 
   lastError = undefined
   const seed = [...sessionRegistry.entries()]
     .filter(([, s]) => s.turnInFlight && s.turnStartedAt !== null)
-    .map(([chatId, s]) => ({ chatId, chatTitle: getChatTitle(chatId) ?? chatId, startedAt: s.turnStartedAt as number }))
+    .map(([chatId, s]) => ({ chatId, chatTitle: getChatTitle(chatId) ?? chatId, startedAt: s.turnStartedAt as number, ...(s.currentRunId ? { runId: s.currentRunId } : {}) }))
   startRemoteRecording(seed)
   audit('server-started', { bindAddress, port })
   emitStatus()
@@ -133,6 +156,7 @@ export async function stopRemoteAccess(reason = 'user'): Promise<void> {
   running = null
   stopRemoteRecording() // cierra todos los streams
   clearPairingState()
+  clearRecentRemoteActions()
   await new Promise<void>(resolve => {
     state.server.close(() => resolve())
     state.server.closeAllConnections()
@@ -171,22 +195,46 @@ export function revokeAllRemoteDevices(): number {
   emitStatus()
   return n
 }
+// ---- E5.2: control (lado PC) ----
+export function acknowledgeRemoteControlAccess(): boolean {
+  const ok = acknowledgeRemoteControl()
+  emitStatus()
+  return ok
+}
+export function withdrawRemoteControlAccess(): number {
+  const n = withdrawRemoteControl()
+  emitStatus()
+  return n
+}
+export function confirmRemoteControl(grantId: string, accept: boolean): { ok: boolean } {
+  const result = confirmControlGrant(grantId, accept)
+  emitStatus()
+  return result
+}
+export function removeRemoteControl(deviceId: string): boolean {
+  const removed = removeControl(deviceId)
+  emitStatus()
+  return removed
+}
 
 // ---- HTTP ----
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' })
   res.end(JSON.stringify(body))
 }
-function readBody(req: IncomingMessage): Promise<string | null> {
+/** null = el cuerpo supera el limite. E5.2: lo que sobra se descarta sin guardarlo y se responde 413 (antes se cortaba
+ *  la conexion y el telefono veia "socket hang up" en vez del motivo); un cuerpo sin fin lo corta requestTimeout. */
+function readBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string | null> {
   return new Promise(resolve => {
     let size = 0
+    let tooLarge = false
     const chunks: Buffer[] = []
     req.on('data', (chunk: Buffer) => {
       size += chunk.length
-      if (size > MAX_BODY_BYTES) { resolve(null); req.destroy(); return }
+      if (size > maxBytes) { tooLarge = true; chunks.length = 0; return }
       chunks.push(chunk)
     })
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('end', () => resolve(tooLarge ? null : Buffer.concat(chunks).toString('utf8')))
     req.on('error', () => resolve(null))
   })
 }
@@ -206,7 +254,12 @@ function auditAuthFailure(remoteAddress: string | undefined, route: string): voi
 }
 
 /** Rutas: esta tabla ES la lista blanca. Cualquier otra combinacion de metodo y ruta devuelve 404. */
-export const REMOTE_ROUTES = ['POST /api/v0/pair', 'GET /api/v0/pair/status', 'GET /api/v0/chats', 'GET /api/v0/projects', 'GET /api/v0/events'] as const
+export const REMOTE_ROUTES = [
+  'POST /api/v0/pair', 'GET /api/v0/pair/status', 'GET /api/v0/chats', 'GET /api/v0/projects', 'GET /api/v0/events',
+  // E5.2
+  'GET /api/v1/me', 'GET /api/v1/tasks', 'GET /api/v1/tasks/:taskId', 'POST /api/v1/control/request', 'GET /api/v1/control/status',
+  'POST /api/v1/chats/:chatId/cancel'
+] as const
 
 async function handleRequest(state: Running, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const expectedHost = `${state.bindAddress}:${state.port}`
@@ -244,7 +297,118 @@ async function handleRequest(state: Running, req: IncomingMessage, res: ServerRe
       return openEventStream(state, req, res, device, url)
     }
     default:
+      if (url.pathname.startsWith('/api/v1/')) return handleV1(req, res, url, remoteAddress)
       return sendJson(res, 404, { error: 'not_found' })
+  }
+}
+
+// ---- E5.2: /api/v1 ----
+const TASK_ROUTE = /^\/api\/v1\/tasks\/(task_[A-Za-z0-9-]{1,80})$/
+const CANCEL_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/cancel$/
+const GRANT_ID = /^[0-9a-f-]{36}$/
+type V1Route = 'me' | 'tasks' | 'task' | 'control-request' | 'control-status' | 'cancel'
+
+function matchV1(method: string, pathname: string): { route: V1Route; param: string } | null {
+  if (method === 'GET' && pathname === '/api/v1/me') return { route: 'me', param: '' }
+  if (method === 'GET' && pathname === '/api/v1/tasks') return { route: 'tasks', param: '' }
+  if (method === 'GET') {
+    const task = TASK_ROUTE.exec(pathname)
+    if (task) return { route: 'task', param: task[1] }
+  }
+  if (method === 'POST' && pathname === '/api/v1/control/request') return { route: 'control-request', param: '' }
+  if (method === 'GET' && pathname === '/api/v1/control/status') return { route: 'control-status', param: '' }
+  if (method === 'POST') {
+    const cancel = CANCEL_ROUTE.exec(pathname)
+    if (cancel) {
+      let chatId = ''
+      try { chatId = decodeURIComponent(cancel[1]) } catch { return null }
+      if (CHAT_ID.test(chatId)) return { route: 'cancel', param: chatId }
+    }
+  }
+  return null
+}
+const RATE_CLASS: Record<V1Route, RateClass> = { me: 'read', tasks: 'read', task: 'read', 'control-status': 'read', 'control-request': 'control-request', cancel: 'control' }
+const header = (req: IncomingMessage, name: string): string | undefined => {
+  const value = req.headers[name]
+  return typeof value === 'string' ? value : undefined
+}
+
+async function handleV1(req: IncomingMessage, res: ServerResponse, url: URL, remoteAddress: string | undefined): Promise<void> {
+  const method = req.method ?? ''
+  const match = matchV1(method, url.pathname)
+  if (!match) return sendJson(res, 404, { error: 'not_found' })
+  const route = `${method} ${url.pathname}`
+  const device = authenticateToken(bearer(req, 'Bearer'))
+  if (!device) { auditAuthFailure(remoteAddress, route); return sendJson(res, 401, { error: 'unauthorized' }) }
+  if (!takeRate(device.deviceId, RATE_CLASS[match.route])) {
+    audit('rate-limited', { deviceId: device.deviceId, route: match.route })
+    return sendJson(res, 429, { error: 'rate_limited' })
+  }
+  switch (match.route) {
+    case 'me': {
+      const control = hasControl(device) && device.control
+        ? { grantedAt: device.control.grantedAt, lastUsedAt: device.control.lastUsedAt, expiresAt: controlExpiresAt(device.control.lastUsedAt), keyProtection: device.control.keyProtection }
+        : null
+      return sendJson(res, 200, {
+        deviceId: device.deviceId,
+        name: device.name,
+        scopes: control ? ['read', 'control'] : ['read'],
+        control,
+        controlEnabled: readRemoteAccessConfig().controlAcknowledged,
+        // El telefono ajusta su reloj con esto: la firma lleva la hora y la PC la acepta con ±2 min.
+        serverTime: Date.now()
+      })
+    }
+    case 'tasks':
+      return sendJson(res, 200, listTasksForRemote())
+    case 'task': {
+      const detail = taskDetailForRemote(match.param)
+      return detail ? sendJson(res, 200, detail) : sendJson(res, 404, { error: 'not_found' })
+    }
+    case 'control-request': {
+      const raw = await readBody(req, MAX_CONTROL_REQUEST_BODY)
+      if (raw === null) return sendJson(res, 413, { error: 'too_large' })
+      let body: { publicKey?: unknown; keyProtection?: unknown } = {}
+      try { body = JSON.parse(raw) as typeof body } catch { return sendJson(res, 400, { error: 'bad_json' }) }
+      const result = requestControl(device.deviceId, body.publicKey, body.keyProtection)
+      emitStatus()
+      if (!result.ok) return sendJson(res, result.reason === 'bad_key' ? 400 : result.reason === 'unknown_device' ? 401 : 403, { error: result.reason })
+      // Los 6 digitos NO viajan: el telefono los calcula con su propia clave y el nonce (remote-devices.ts, controlSas).
+      return sendJson(res, 200, { grantId: result.grantId, nonce: result.nonce, expiresAt: result.expiresAt })
+    }
+    case 'control-status': {
+      const grantId = url.searchParams.get('grant') ?? ''
+      if (!GRANT_ID.test(grantId)) return sendJson(res, 400, { error: 'bad_grant' })
+      const status = controlGrantStatus(device.deviceId, grantId)
+      if (status === 'approved' || status === 'rejected') emitStatus()
+      return sendJson(res, 200, { status })
+    }
+    case 'cancel': {
+      const raw = await readBody(req, MAX_CANCEL_BODY)
+      if (raw === null) return sendJson(res, 413, { error: 'too_large' })
+      const check = verifyControlRequest(
+        device,
+        { time: header(req, 'x-amatista-time'), nonce: header(req, 'x-amatista-nonce'), signature: header(req, 'x-amatista-signature') },
+        { method, path: req.url ?? url.pathname, body: raw }
+      )
+      if (!check.ok) {
+        audit('control-rejected', { deviceId: device.deviceId, route: match.route, reason: check.reason })
+        return sendJson(res, check.reason === 'scope_required' ? 403 : 401, { error: check.reason })
+      }
+      touchControlUse(device.deviceId)
+      let body: { runId?: unknown } = {}
+      try { body = JSON.parse(raw) as typeof body } catch { return sendJson(res, 400, { error: 'bad_json' }) }
+      const chatId = match.param
+      const result = cancelRunFromRemote(chatId, body.runId)
+      audit('remote-cancel', {
+        deviceId: device.deviceId, chatId, runId: typeof body.runId === 'string' ? body.runId.slice(0, 80) : undefined,
+        result: result.ok ? (result.destructive ? 'cancelled-destructive' : 'cancelled') : result.error
+      })
+      if (!result.ok) return sendJson(res, result.status, { error: result.error })
+      recordRemoteAction(device.name, `detuvo el turno de «${chatTitleForRemote(chatId)}»`)
+      emitStatus()
+      return sendJson(res, 200, { cancelled: true, runId: result.runId, destructive: result.destructive })
+    }
   }
 }
 

@@ -12,6 +12,8 @@ Lo que el emulador no puede probar (`CONTRACT.md` §9.6):
 3. **Firewall de Windows:** una conexión entrante desde otro dispositivo de la Wi-Fi. La primera vez que Amatista escucha en la red local, Windows puede pedir permiso para `Amatista.exe` en redes **privadas**; si no aparece o se rechazó, el teléfono no llega.
 4. **Corte real:** apagar la Wi-Fi del teléfono en medio de un turno real de un modelo y volver.
 
+> **E5.1 (2026-11-22):** la guía paso a paso, con el APK `0.2.0-e52`, es [PRUEBA_TELEFONO_FISICO.md](PRUEBA_TELEFONO_FISICO.md). Suma lo nuevo de E5.2: pedir control, Detener y las tareas.
+
 Cómo instalar el APK de depuración: `android/remote-viewer/app/build/outputs/apk/debug/app-debug.apk`, con `adb install` o copiándolo al teléfono (requiere permitir apps de origen desconocido).
 
 ## ABIERTO — Decisiones del usuario
@@ -19,7 +21,7 @@ Cómo instalar el APK de depuración: `android/remote-viewer/app/build/outputs/a
 Ver `CONTRACT.md` §6 (revisado con §1.4). Estado tras la Parte 2:
 1. **Transporte:** primer paso **resuelto**, la misma Wi-Fi con HTTPS propio (decisión del usuario). Tailscale sin `serve` queda como opción posterior e intercambiable (`bindAddress` en `remote-access.json`).
 2. **Cliente del teléfono:** **resuelto**, app nativa en Kotlin + Compose, sin WebView (Parte 2, `CONTRACT.md` §9.1).
-3. **Credencial:** token hasheado en F0. ¿Clave no extraíble en el Keystore para F1?
+3. **Credencial:** token hasheado en F0. ¿Clave no extraíble en el Keystore para F1? **Resuelto en E5.2 (2026-11-22):** el token sigue para leer; el control exige además una clave de firma EC P-256 del Keystore, no exportable.
 4. **Aprobaciones pendientes en el teléfono:** **resuelto**, título completo (decisión del usuario).
 5. **Apagado automático:** implementado de forma conservadora, **arranca apagado en cada inicio** (solo se recuerda el consentimiento). Confirmar o pedir otra política.
 6. **Adjuntos en F0:** sin miniaturas (solo nombre, tipo y tamaño).
@@ -43,9 +45,9 @@ Encontrado al diseñar F0 (`CONTRACT.md` §2.4). La Parte 1 lo cubre con la copi
 
 ## Fases posteriores (fuera de F0)
 
-- **F1 — control:** mandar, cancelar y responder; aprobaciones blandas desde el teléfono; subir adjuntos (`attachments:fromDataUrl`); clave no extraíble obligatoria.
+- **F1 — control:** mandar, cancelar y responder; aprobaciones blandas desde el teléfono; subir adjuntos (`attachments:fromDataUrl`); clave no extraíble obligatoria. **Cancelar y la clave no extraíble: hechos en E5.2** (ruta de evolución, 2026-11-22). Mandar y responder son E5.3; las aprobaciones blandas, E5.5.
 - **Mejoras:**
-  - vencimiento automático de dispositivos por inactividad (30 días, §4.3, no implementado);
+  - ~~vencimiento automático de dispositivos por inactividad (30 días, §4.3)~~ hecho en E5.2;
   - redescubrir la IP de la PC cuando cambia (hoy hay que volver a escanear el QR);
   - seguir en vivo más de los 50 chats más recientes (límite actual del stream en la app);
   - notificaciones con la app cerrada del todo (hoy las da el servicio en primer plano mientras está conectada);

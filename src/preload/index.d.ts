@@ -319,6 +319,10 @@ interface UniversalAgentApi {
   confirmRemotePairing(pairingId: string, accept: boolean): Promise<{ success: boolean }>
   revokeRemoteDevice(deviceId: string): Promise<{ success: boolean }>
   revokeAllRemoteDevices(): Promise<{ success: boolean; revoked: number }>
+  acknowledgeRemoteControl(): Promise<RemoteAccessStatus>
+  withdrawRemoteControl(): Promise<{ success: boolean; devices: number }>
+  confirmRemoteControl(grantId: string, accept: boolean): Promise<{ success: boolean }>
+  removeRemoteControl(deviceId: string): Promise<{ success: boolean }>
   onRemoteAccessStatus(callback: (status: RemoteAccessStatus) => void): () => void
 
   /** Voz, VZ1: dictado local (whisper.cpp) y lectura en voz alta (ElevenLabs), ver ipc-voice.ts. */

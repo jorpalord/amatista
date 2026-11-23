@@ -84,7 +84,7 @@ La feature de mayor riesgo y superficie del proyecto — control real del mouse/
 
 Una `WebContentsView` real por panel (no `BrowserView`, deprecado) — vive dentro del propio panel de chat, aislada con su propio sandbox de Chromium (`contextIsolation`/`sandbox` activos, sin `nodeIntegration`), completamente separada del navegador real del usuario. Interacción primaria por DOM/texto (busca el elemento real por su texto visible o etiqueta, nunca coordenadas de pantalla — inmune a scroll/zoom entre que se calcula el click y se ejecuta); coordenadas quedan como fallback explícito para contenido no-semántico. Mismo modelo de aprobación de 2 capas que el control de escritorio, con un flag de sesión propio e independiente (`browserControlActive`).
 
-## Acceso remoto desde Android (experimental, solo lectura)
+## Acceso remoto desde Android (experimental)
 
 Seguir los chats desde el teléfono, en la misma red Wi-Fi, sin servicios de terceros ni certificados públicos. Apagado por default y con doble consentimiento (advertencia + "Entiendo los riesgos" en Configuración, y recién después el interruptor); Amatista arranca siempre con el acceso apagado.
 
@@ -92,7 +92,8 @@ Seguir los chats desde el teléfono, en la misma red Wi-Fi, sin servicios de ter
 - **Emparejamiento:** QR con un código de un solo uso (en el fragmento `#` de la URL) y el hash de la clave del certificado; los mismos 6 dígitos se confirman **solo en la PC**. El token del dispositivo se guarda como hash; revocar un dispositivo corta su stream en el acto. Indicador visible de dispositivos conectados y registro de auditoría.
 - **Datos filtrados:** sin rutas locales ni contenido de adjuntos (solo nombre, tipo y tamaño); de una aprobación pendiente solo viaja el título.
 - **App nativa de Android** ([`android/remote-viewer`](android/remote-viewer), Kotlin + Jetpack Compose): fija el certificado en el handshake TLS, guarda el token cifrado con una clave del Android Keystore, sigue los chats con reanudación (`Last-Event-ID`) y avisa cuando termina un turno en la PC.
-- **Estado:** verificada en emulador; falta la prueba con un teléfono físico. Todavía no permite mandar, cancelar ni aprobar nada. Diseño, verificación y pendientes en [`docs/_experiments/remote-control/`](docs/_experiments/remote-control/CONTRACT.md).
+- **Control desde el teléfono** (E5.2, rama `experiment/amatista-cubic`): un permiso aparte, con un segundo consentimiento en la PC. Cada teléfono lo pide con una clave de firma de su Keystore, que no se puede exportar, y se confirma en la PC con 6 dígitos; cada pedido de control va firmado. Con control, el teléfono puede **detener** el turno en curso (atado a su `runId`) y ver las tareas. Vence a los 30 días sin uso; un dispositivo sin conectarse en 30 días se borra.
+- **Estado:** verificada en emulador; falta la prueba con un teléfono físico (guía: [`PRUEBA_TELEFONO_FISICO.md`](docs/_experiments/remote-control/PRUEBA_TELEFONO_FISICO.md)). Todavía no permite mandar ni aprobar nada. Diseño, verificación y pendientes en [`docs/_experiments/remote-control/`](docs/_experiments/remote-control/CONTRACT.md).
 
 ## LSP real — 20 lenguajes
 

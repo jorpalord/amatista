@@ -34,14 +34,15 @@ export interface RemoteObserver {
   push(event: RemoteEvent): boolean
   close(): void
 }
-export type ActivitySnapshot = Record<string, { chatTitle: string; startedAt: number }>
+/** E5.2: `runId` = la ejecucion en curso (run/started); el telefono la necesita para cancelar (R5). */
+export type ActivitySnapshot = Record<string, { chatTitle: string; startedAt: number; runId?: string }>
 
 let recording = false
 let nextSeq = 1
 const ring: RemoteEvent[] = []
 const observers = new Map<string, RemoteObserver>()
 const observersByChat = new Map<string, Map<string, RemoteObserver>>()
-const activity = new Map<string, { chatTitle: string; startedAt: number }>()
+const activity = new Map<string, { chatTitle: string; startedAt: number; runId?: string }>()
 
 // ---- filtrado: el telefono recibe una COPIA reducida, nunca el objeto original ----
 const DROP_KEYS = new Set(['panelId', 'workspace', 'workspacePath', 'path', 'cwd', 'apiKey', 'encryptedApiKey', 'token', 'pairingSecret'])
@@ -107,8 +108,14 @@ function updateActivity(chatId: string, payload: Record<string, unknown>): void 
   // E1.3: `run/started`/`run/finished` los emite main para TODOS los runtimes (runTurnForWindow) e incluyen los
   // turnos que terminan con error; antes solo Codex mandaba turn/started y la actividad del telefono no veia el resto.
   // turn/* se sigue aceptando (Codex lo manda ademas; un inicio repetido no duplica nada).
+  const params = payload.params && typeof payload.params === 'object' ? payload.params as Record<string, unknown> : {}
+  const runId = method === 'run/started' && typeof params.runId === 'string' ? params.runId : undefined
   if ((method === 'run/started' || method === 'turn/started') && !activity.has(chatId)) {
-    activity.set(chatId, { chatTitle: getChatTitle(chatId) ?? chatId, startedAt: Date.now() })
+    activity.set(chatId, { chatTitle: getChatTitle(chatId) ?? chatId, startedAt: Date.now(), ...(runId ? { runId } : {}) })
+    changed = true
+  } else if (runId && activity.get(chatId)?.runId !== runId) {
+    // E5.2: un run/started de una ejecucion nueva (o despues de un turn/started sin id) actualiza el id.
+    activity.set(chatId, { ...(activity.get(chatId) as { chatTitle: string; startedAt: number }), runId })
     changed = true
   } else if ((method === 'run/finished' || method === 'turn/completed' || method === 'turn/cancelled') && activity.has(chatId)) {
     activity.delete(chatId)
@@ -125,10 +132,10 @@ export function fanOutToRemote(chatId: string, channel: string, payload: Record<
   if (channel === 'agent:event') updateActivity(chatId, payload)
 }
 
-export function startRemoteRecording(seed: Array<{ chatId: string; chatTitle: string; startedAt: number }>): void {
+export function startRemoteRecording(seed: Array<{ chatId: string; chatTitle: string; startedAt: number; runId?: string }>): void {
   recording = true
   activity.clear()
-  for (const s of seed) activity.set(s.chatId, { chatTitle: s.chatTitle, startedAt: s.startedAt })
+  for (const s of seed) activity.set(s.chatId, { chatTitle: s.chatTitle, startedAt: s.startedAt, ...(s.runId ? { runId: s.runId } : {}) })
 }
 export function stopRemoteRecording(): void {
   recording = false

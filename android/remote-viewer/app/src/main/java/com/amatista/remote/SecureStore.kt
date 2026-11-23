@@ -7,7 +7,12 @@ import android.security.keystore.KeyInfo
 import android.security.keystore.KeyProperties
 import android.security.keystore.StrongBoxUnavailableException
 import android.util.Base64
+import java.security.KeyFactory
+import java.security.KeyPairGenerator
 import java.security.KeyStore
+import java.security.PrivateKey
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -49,17 +54,55 @@ class SecureStore(context: Context) {
         get() = prefs.getString("lastEventId", null)
         set(value) { prefs.edit().apply { if (value == null) remove("lastEventId") else putString("lastEventId", value) }.apply() }
 
-    /** "Olvidar esta PC": borra todo, incluida la clave del Keystore. */
+    /** "Olvidar esta PC": borra todo, incluidas las claves del Keystore (la del token y la de firma). */
     fun clear() {
         prefs.edit().clear().apply()
         runCatching { keyStore().deleteEntry(ALIAS) }
+        runCatching { keyStore().deleteEntry(CONTROL_ALIAS) }
     }
 
-    /** Nivel de proteccion real de la clave (para la verificacion y la pantalla de estado). */
-    fun keyProtection(): String {
-        val key = key()
-        val info = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE).getKeySpec(key, KeyInfo::class.java) as KeyInfo
-        return if (Build.VERSION.SDK_INT >= 31) {
+    // ------------------------------------------------------------------ E5.2: clave de firma del control
+    /**
+     * Par EC P-256 que vive en el Keystore (StrongBox si existe; si no, TEE). La privada NUNCA sale: solo firma. La PC
+     * registra la publica al confirmar el control con 6 digitos, y cada pedido de control va firmado con esta clave:
+     * un token robado no alcanza para controlar.
+     */
+    fun controlPublicKey(): String {
+        controlPrivateKey()
+        val encoded = keyStore().getCertificate(CONTROL_ALIAS).publicKey.encoded // SubjectPublicKeyInfo (DER)
+        return Base64.encodeToString(encoded, Base64.NO_WRAP)
+    }
+
+    fun signControl(data: ByteArray): String {
+        val signature = Signature.getInstance("SHA256withECDSA").apply { initSign(controlPrivateKey()); update(data) }.sign() // DER
+        return Base64.encodeToString(signature, Base64.NO_WRAP)
+    }
+
+    fun controlKeyProtection(): String {
+        val key = controlPrivateKey()
+        val info = KeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE).getKeySpec(key, KeyInfo::class.java)
+        return describe(info)
+    }
+
+    private fun controlPrivateKey(): PrivateKey {
+        (keyStore().getKey(CONTROL_ALIAS, null) as? PrivateKey)?.let { return it }
+        fun generate(strongBox: Boolean): PrivateKey {
+            val spec = KeyGenParameterSpec.Builder(CONTROL_ALIAS, KeyProperties.PURPOSE_SIGN)
+                .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .apply { if (Build.VERSION.SDK_INT >= 28) setIsStrongBoxBacked(strongBox) }
+                .build()
+            return KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE).apply { initialize(spec) }.generateKeyPair().private
+        }
+        return if (Build.VERSION.SDK_INT >= 28) {
+            try { generate(strongBox = true) } catch (_: StrongBoxUnavailableException) { generate(strongBox = false) }
+        } else {
+            generate(strongBox = false)
+        }
+    }
+
+    private fun describe(info: KeyInfo): String =
+        if (Build.VERSION.SDK_INT >= 31) {
             when (info.securityLevel) {
                 KeyProperties.SECURITY_LEVEL_STRONGBOX -> "StrongBox (chip seguro dedicado)"
                 KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT -> "TEE (entorno seguro del procesador)"
@@ -70,6 +113,12 @@ class SecureStore(context: Context) {
             @Suppress("DEPRECATION")
             if (info.isInsideSecureHardware) "hardware seguro" else "software"
         }
+
+    /** Nivel de proteccion real de la clave (para la verificacion y la pantalla de estado). */
+    fun keyProtection(): String {
+        val key = key()
+        val info = SecretKeyFactory.getInstance(key.algorithm, ANDROID_KEYSTORE).getKeySpec(key, KeyInfo::class.java) as KeyInfo
+        return describe(info)
     }
 
     private fun keyStore(): KeyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -108,6 +157,7 @@ class SecureStore(context: Context) {
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val ALIAS = "amatista_remote_token_key"
+        private const val CONTROL_ALIAS = "amatista_remote_control_key"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
     }
 }

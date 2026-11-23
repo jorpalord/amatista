@@ -118,7 +118,7 @@ private fun PairScreen(phase: Phase, onQrText: (String) -> Unit) {
     }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("Amatista", style = MaterialTheme.typography.headlineMedium)
-        Text("Ver los chats de tu PC desde el teléfono. Solo lectura: desde acá no se puede enviar, aprobar ni cambiar nada.", color = Color(0xFFB0B0B0))
+        Text("Ver los chats de tu PC desde el teléfono. Al emparejar es solo lectura; detener un turno es un permiso aparte, que se pide después y se confirma en la PC.", color = Color(0xFFB0B0B0))
         when (phase) {
             is Phase.Verifying -> Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.padding(end = 12.dp)); Text(phase.detail)
@@ -160,8 +160,115 @@ private fun PairedApp() {
         RemoteSession.startStream()
     }
     var openChat by remember { mutableStateOf<String?>(null) }
-    val current = openChat
-    if (current == null) ChatListScreen(onOpen = { openChat = it }) else ChatScreen(current, onBack = { openChat = null })
+    var tasksOpen by remember { mutableStateOf(false) }
+    var openTask by remember { mutableStateOf<String?>(null) }
+    val chat = openChat
+    val task = openTask
+    when {
+        task != null -> TaskScreen(task, onBack = { openTask = null })
+        tasksOpen -> TasksScreen(onOpen = { openTask = it }, onBack = { tasksOpen = false })
+        chat != null -> ChatScreen(chat, onBack = { openChat = null })
+        else -> ChatListScreen(onOpen = { openChat = it }, onTasks = { tasksOpen = true })
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ E5.2: control
+@Composable
+private fun ControlCard() {
+    val me by RemoteSession.me.collectAsState()
+    val control by RemoteSession.control.collectAsState()
+    val info = me ?: return // PC sin /api/v1: solo lectura, sin nada que mostrar
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp).background(Color(0xFF2B2420), RoundedCornerShape(10.dp)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        when {
+            info.hasControl -> {
+                Text("Control activo: podés detener turnos desde acá.", color = Color(0xFFE8B9A4))
+                Text("Vence el ${info.controlExpiresAt?.take(10) ?: "?"} si no se usa · firma: ${info.keyProtection ?: "?"}", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+            }
+            !info.controlEnabled -> Text(
+                "Control: la PC no lo permite. Se habilita en la PC: Configuración → Acceso remoto → Control desde el teléfono.",
+                color = Color(0xFF9E9E9E), fontSize = 12.sp
+            )
+            else -> when (val phase = control) {
+                is ControlPhase.AwaitingConfirmation -> {
+                    Text("Confirmá en la PC que ves este mismo código:")
+                    Text("${phase.sas.take(3)} ${phase.sas.drop(3)}", fontSize = 36.sp, fontFamily = FontFamily.Monospace, color = Color(0xFFF0C48A))
+                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.padding(end = 12.dp)); Text("Esperando la confirmación en la PC…")
+                    }
+                }
+                is ControlPhase.Requesting -> Text("Pidiendo control…")
+                is ControlPhase.Failed -> {
+                    Text(phase.message, color = Color(0xFFFF8A80))
+                    TextButton(onClick = { RemoteSession.resetControlError() }) { Text("Volver a intentar") }
+                }
+                ControlPhase.Idle -> {
+                    Text("Con control podés detener un turno en curso. Se confirma en la PC con 6 dígitos y cada pedido va firmado con una clave que no sale del teléfono.", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+                    OutlinedButton(onClick = { RemoteSession.requestControl() }, modifier = Modifier.fillMaxWidth()) { Text("Pedir control") }
+                }
+            }
+        }
+        if (control !is ControlPhase.AwaitingConfirmation) {
+            TextButton(onClick = { RemoteSession.refreshMeAsync() }) { Text("Actualizar") }
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ E5.2: tareas
+@Composable
+private fun TasksScreen(onOpen: (String) -> Unit, onBack: () -> Unit) {
+    BackHandler(onBack = onBack)
+    val tasks by RemoteSession.tasks.collectAsState()
+    LaunchedEffect(Unit) { RemoteSession.refreshTasks() }
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← Chats") }
+            Text("Tareas", style = MaterialTheme.typography.titleMedium)
+        }
+        val list = tasks
+        when {
+            list == null -> Text("Cargando…", color = Color(0xFF9E9E9E))
+            list.isEmpty() -> Text("No hay tareas en la PC.", color = Color(0xFF9E9E9E))
+            else -> LazyColumn(Modifier.weight(1f)) {
+                items(list, key = { it.id }) { task ->
+                    Column(Modifier.fillMaxWidth().clickable { onOpen(task.id) }.padding(vertical = 10.dp)) {
+                        Text(task.title, fontWeight = FontWeight.SemiBold)
+                        Text("${RemoteSession.evidenceLabel(task.evidenceState)} · ${task.updatedAt.take(16).replace('T', ' ')}", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+                    }
+                    HorizontalDivider()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskScreen(taskId: String, onBack: () -> Unit) {
+    BackHandler(onBack = onBack)
+    val task by RemoteSession.task.collectAsState()
+    LaunchedEffect(taskId) { RemoteSession.openTask(taskId) }
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← Tareas") }
+        }
+        val t = task?.takeIf { it.id == taskId }
+        if (t == null) {
+            Text("Cargando…", color = Color(0xFF9E9E9E))
+            return@Column
+        }
+        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            item { Text(t.title, style = MaterialTheme.typography.titleMedium) }
+            item { Text("Estado: ${RemoteSession.evidenceLabel(t.evidenceState)}${if (t.gaps > 0) " · faltan ${t.gaps} comprobaciones" else ""}", color = Color(0xFFC5935F)) }
+            item { Text("Objetivo: ${t.objective}") }
+            if (t.constraints.isNotEmpty()) item { Text("Restricciones: ${t.constraints.joinToString("; ")}", color = Color(0xFF9E9E9E), fontSize = 13.sp) }
+            item { Text("Criterios", fontWeight = FontWeight.SemiBold) }
+            items(t.criteria) { Text("• $it", fontSize = 13.sp) }
+            item { Text("Ejecuciones (${t.runs.size})", fontWeight = FontWeight.SemiBold) }
+            items(t.runs) { Text("• $it", fontSize = 13.sp, color = Color(0xFFB0B0B0)) }
+            item { Text("Comprobaciones (${t.checks.size})", fontWeight = FontWeight.SemiBold) }
+            items(t.checks) { Text("• $it", fontSize = 13.sp, color = Color(0xFFB0B0B0)) }
+            item { Text("Aceptar la tarea se hace en la PC.", color = Color(0xFF9E9E9E), fontSize = 12.sp) }
+        }
+    }
 }
 
 @Composable
@@ -179,19 +286,29 @@ private fun LinkBadge() {
 }
 
 @Composable
-private fun ChatListScreen(onOpen: (String) -> Unit) {
+private fun ChatListScreen(onOpen: (String) -> Unit, onTasks: () -> Unit) {
     val chats by RemoteSession.chats.collectAsState()
     val activity by RemoteSession.activity.collectAsState()
     val approvals by RemoteSession.approvals.collectAsState()
     val projects by RemoteSession.projects.collectAsState()
     val keyProtection by RemoteSession.keyProtection.collectAsState()
+    val me by RemoteSession.me.collectAsState()
     val pc = RemoteSession.pairedPc()
+    // La PC no avisa cuando cambia un permiso (dar, quitar o retirar el control): se vuelve a mirar cada 20 s.
+    LaunchedEffect(Unit) {
+        while (true) {
+            RemoteSession.refreshMeAsync()
+            kotlinx.coroutines.delay(20_000)
+        }
+    }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
-        Text("Amatista · solo lectura", style = MaterialTheme.typography.titleLarge)
+        Text(if (me?.hasControl == true) "Amatista · con control" else "Amatista · solo lectura", style = MaterialTheme.typography.titleLarge)
         LinkBadge()
         Text("PC ${pc?.host}:${pc?.port} · token en Keystore: ${keyProtection ?: "…"}", color = Color(0xFF9E9E9E), fontSize = 12.sp)
         if (projects.isNotEmpty()) Text("Proyectos: ${projects.joinToString(", ")}", color = Color(0xFF9E9E9E), fontSize = 12.sp)
         if (activity.isNotEmpty()) Text("${activity.size} trabajando en la PC ahora", color = Color(0xFFC5935F), modifier = Modifier.padding(top = 6.dp))
+        ControlCard()
+        if (me != null) TextButton(onClick = onTasks) { Text("Tareas →") }
         Spacer(Modifier.height(8.dp))
         LazyColumn(Modifier.weight(1f)) {
             items(chats, key = { it.id }) { chat ->
@@ -216,6 +333,9 @@ private fun ChatScreen(chatId: String, onBack: () -> Unit) {
     val live by RemoteSession.live.collectAsState()
     val approvals by RemoteSession.approvals.collectAsState()
     val flags by RemoteSession.flags.collectAsState()
+    val activity by RemoteSession.activity.collectAsState()
+    val me by RemoteSession.me.collectAsState()
+    val notices by RemoteSession.notices.collectAsState()
     val chat = chats.firstOrNull { it.id == chatId }
     val list = messages[chatId].orEmpty()
     val turn = live[chatId]
@@ -227,6 +347,11 @@ private fun ChatScreen(chatId: String, onBack: () -> Unit) {
         LinkBadge()
         flags[chatId]?.let { Text(it, color = Color(0xFFFF8A80), fontSize = 12.sp) }
         approvals[chatId]?.let { Text("Aprobación pendiente en la PC: $it (se responde en la PC)", color = Color(0xFFFFD54F), fontSize = 13.sp) }
+        // E5.2: Detener, solo con el scope `control` y con un turno en curso del que la PC anuncio el runId.
+        if (me?.hasControl == true && activity[chatId] != null) {
+            OutlinedButton(onClick = { RemoteSession.cancelTurn(chatId) }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) { Text("Detener en la PC") }
+        }
+        notices[chatId]?.let { Text(it, color = Color(0xFFE8B9A4), fontSize = 13.sp) }
         LazyColumn(Modifier.weight(1f).padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(list, key = { it.id }) { message -> MessageBubble(message.role, message.text, message.attachments) }
             if (turn != null && (turn.running || turn.text.isNotEmpty())) {
