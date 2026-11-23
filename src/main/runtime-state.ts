@@ -38,7 +38,7 @@ import { normalizeHistory } from './context-envelope'
 import { getChatSummaryState, getChatTitle, getPersonaText, getTodos, loadChatMessages } from './chat-store'
 import { asRecord, asString, codexTurnKey, eventSystemNotices, extractAssistantText, formatToolDoneStep, formatToolRunningStatus, itemIsUserMessage, summarizeCodexItem } from '../shared/agent-event-text'
 import { persistSystemNotice, type AssistantOutputWriter } from './turn-output'
-import { recordApprovalDecided, recordApprovalRequested, recordSessionEvent, waitedSince } from './run-store'
+import { codexApprovalDecision, recordApprovalDecided, recordApprovalRequested, recordSessionEvent, waitedSince } from './run-store'
 import { listSkillsCatalog } from './skill-manager'
 import { getCachedAgentsMd } from './agents-md'
 import { fanOutToRemote } from './remote-observers'
@@ -52,7 +52,11 @@ import type {
   ProviderProfile,
   RuntimeContextEnvelope,
   SandboxMode,
-  ToolApprovalKind
+  ToolApprovalKind,
+  ApprovalDecision,
+  ApprovalOrigin as ResolvedOrigin,
+  ApprovalRequestOptions,
+  RemoteApprovalPolicy
 } from '../shared/types'
 import { qPersonaText } from './q-assistant'
 import { isQChat } from '../shared/q-assistant'
@@ -63,6 +67,8 @@ export interface PendingToolApproval {
   resolve: (approved: boolean) => void
   kind: ToolApprovalKind
   allowTrust: boolean
+  /** E5.5: si el telefono la puede aprobar ('approve') o solo rechazar. Solo una 'session' marcada puede ser 'approve'. */
+  remote: RemoteApprovalPolicy
   title: string
   /** E1.5: la foto que recibe un panel al reconectar muestra la aprobacion pendiente completa. */
   detail: string
@@ -1176,9 +1182,11 @@ export function disablePlanMode(chatId: string): void {
  * en una llamada FUTURA por culpa de un checkbox tildado en la MISMA
  * llamada (ver App.tsx, visibleToolApproval.allowTrust).
  */
-function requestToolApproval(chatId: string, title: string, detail: string, kind: ToolApprovalKind): Promise<boolean> {
+function requestToolApproval(chatId: string, title: string, detail: string, kind: ToolApprovalKind, remoteRequested: RemoteApprovalPolicy = 'reject-only'): Promise<boolean> {
   const session = getSession(chatId)
   const allowTrust = kind === 'session'
+  // E5.5: una dura o de receta nunca se aprueba desde el telefono, aunque el que pide diga otra cosa.
+  const remote: RemoteApprovalPolicy = kind === 'session' && remoteRequested === 'approve' ? 'approve' : 'reject-only'
   if (allowTrust && session.toolTrustSession) {
     // E2.4: aprobada sola por la confianza de sesion -- queda registrado que no la decidio el humano en ese momento.
     recordApprovalDecided(chatId, { approvalId: randomUUID(), kind, title, decision: 'aprobada', origin: 'confianza', waitedMs: 0 })
@@ -1187,7 +1195,7 @@ function requestToolApproval(chatId: string, title: string, detail: string, kind
 
   return new Promise(resolve => {
     const id = randomUUID()
-    session.pendingToolApprovals.set(id, { resolve, kind, allowTrust, title, detail, requestedAt: new Date().toISOString() })
+    session.pendingToolApprovals.set(id, { resolve, kind, allowTrust, remote, title, detail, requestedAt: new Date().toISOString() })
     recordApprovalRequested(chatId, id, title, kind) // E1.6: diario de la ejecucion
     sendToChatWindow(chatId, 'agent:toolApproval', { id, title, detail, allowTrust, kind })
   })
@@ -1211,6 +1219,9 @@ export function resolveToolApproval(
   const wantsTrust = approved && trustRequested
   if (wantsTrust && pending.allowTrust) setSessionToolTrust(chatId, true)
   pending.resolve(approved)
+  noteResolvedApproval(chatId, id, approved ? 'aprobada' : 'rechazada', origin)
+  // E5.5: la PC cierra el dialogo si la resolvio el telefono (y el telefono vuelve a pedir la lista).
+  sendToChatWindow(chatId, 'agent:toolApprovalResolved', { id, approved, origin })
   // E2.4 (contrato E2 §4.2): la decision con su tipo y su origen.
   recordApprovalDecided(chatId, {
     approvalId: id,
@@ -1230,8 +1241,47 @@ function rejectAllPendingApprovals(session: SessionRuntimeState, chatId: string,
     pending.resolve(false)
     // E2.4: anulada (nadie la decidio): el turno se cancelo o la sesion se desconecto.
     recordApprovalDecided(chatId, { approvalId: id, kind: pending.kind, title: pending.title, decision: 'cancelada', origin: 'sistema', reason, waitedMs: waitedSince(pending.requestedAt) })
+    noteResolvedApproval(chatId, id, 'cancelada', 'sistema')
   }
   session.pendingToolApprovals.clear()
+}
+
+// ---- E5.5: lo ya resuelto, por un rato (un pedido repetido del telefono recibe lo que paso, no un "no existe") ----
+export interface ResolvedApproval { chatId: string; decision: ApprovalDecision; origin: ResolvedOrigin; at: number }
+const RESOLVED_TTL_MS = 30 * 60_000
+const RESOLVED_MAX = 500
+const resolvedApprovals = new Map<string, ResolvedApproval>()
+function noteResolvedApproval(chatId: string, id: string, decision: ApprovalDecision, origin: ResolvedOrigin): void {
+  resolvedApprovals.delete(`${chatId}|${id}`)
+  resolvedApprovals.set(`${chatId}|${id}`, { chatId, decision, origin, at: Date.now() })
+  while (resolvedApprovals.size > RESOLVED_MAX) resolvedApprovals.delete(resolvedApprovals.keys().next().value as string)
+}
+export function findResolvedApproval(chatId: string, id: string, now = Date.now()): ResolvedApproval | null {
+  const found = resolvedApprovals.get(`${chatId}|${id}`)
+  return found && now - found.at <= RESOLVED_TTL_MS ? found : null
+}
+
+/** E5.5: responde un pedido de Codex (la PC con su dialogo, el telefono con su ruta) y deja constancia. false si ese
+ *  pedido ya no esta pendiente o Codex no esta conectado. */
+export function answerServerRequest(chatId: string, requestId: string, result: unknown, origin: ResolvedOrigin): boolean {
+  const session = sessionRegistry.get(chatId)
+  const pending = session?.pendingServerRequests.get(requestId)
+  if (!session?.codexClient || !pending) return false
+  session.codexClient.respondToServerRequest(pending.requestId, result)
+  const decided = codexApprovalDecision(result)
+  // E2.4 (contrato E2 §4.2): la respuesta del humano a un pedido de Codex, con su tipo y origen.
+  recordApprovalDecided(chatId, {
+    approvalId: requestId,
+    kind: 'codex-server-request',
+    title: pending.method,
+    ...decided,
+    origin,
+    waitedMs: waitedSince(pending.requestedAt)
+  })
+  session.pendingServerRequests.delete(requestId) // E1.5
+  noteResolvedApproval(chatId, requestId, decided.decision, origin)
+  sendToChatWindow(chatId, 'agent:serverRequestResolved', { requestId, origin })
+  return true
 }
 
 /** E2.4: anula los pedidos de Codex sin responder (fin del turno o desconexion) y deja constancia en el registro. */
@@ -1267,8 +1317,8 @@ export async function cancelTurnAndWait(chatId: string, timeoutMs: number): Prom
   return finished
 }
 
-export function requestSessionToolApproval(chatId: string, title: string, detail: string): Promise<boolean> {
-  return requestToolApproval(chatId, title, detail, 'session')
+export function requestSessionToolApproval(chatId: string, title: string, detail: string, options?: ApprovalRequestOptions): Promise<boolean> {
+  return requestToolApproval(chatId, title, detail, 'session', options?.remote === 'approve' ? 'approve' : 'reject-only')
 }
 
 /**

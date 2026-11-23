@@ -25,7 +25,7 @@ import {
   withdrawRemoteControl, type PublicRemoteDevice
 } from './remote-devices'
 import {
-  acceptTaskFromRemote, cancelRunFromRemote, chatTitleForRemote, clearRecentRemoteActions, listRecentRemoteActions, listTasksForRemote,
+  acceptTaskFromRemote, answerApprovalFromRemote, cancelRunFromRemote, chatTitleForRemote, clearRecentRemoteActions, listApprovalsForRemote, listRecentRemoteActions, listTasksForRemote,
   recordRemoteAction, sendMessageFromRemote, takeRate, taskDetailForRemote, taskTitleForRemote, verifyControlRequest, type RateClass
 } from './remote-control'
 import {
@@ -267,7 +267,9 @@ export const REMOTE_ROUTES = [
   // E5.3
   'POST /api/v1/chats/:chatId/messages',
   // E5.4
-  'POST /api/v1/tasks/:taskId/accept'
+  'POST /api/v1/tasks/:taskId/accept',
+  // E5.5
+  'GET /api/v1/chats/:chatId/approvals', 'POST /api/v1/chats/:chatId/approvals/:approvalId'
 ] as const
 
 async function handleRequest(state: Running, req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -315,21 +317,32 @@ async function handleRequest(state: Running, req: IncomingMessage, res: ServerRe
 const TASK_ROUTE = /^\/api\/v1\/tasks\/(task_[A-Za-z0-9-]{1,80})$/
 const TASK_ACCEPT_ROUTE = /^\/api\/v1\/tasks\/(task_[A-Za-z0-9-]{1,80})\/accept$/
 const CHAT_ACTION_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/(cancel|messages)$/
+const CHAT_APPROVALS_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/approvals$/
+const CHAT_APPROVAL_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/approvals\/([A-Za-z0-9_-]{1,80})$/
 const GRANT_ID = /^[0-9a-f-]{36}$/
-type V1Route = 'me' | 'tasks' | 'task' | 'control-request' | 'control-status' | 'cancel' | 'message' | 'accept'
+type V1Route = 'me' | 'tasks' | 'task' | 'control-request' | 'control-status' | 'cancel' | 'message' | 'accept' | 'approvals' | 'approval'
 
-function matchV1(method: string, pathname: string): { route: V1Route; param: string } | null {
+const decodeChatId = (raw: string): string | null => {
+  try { const value = decodeURIComponent(raw); return CHAT_ID.test(value) ? value : null } catch { return null }
+}
+function matchV1(method: string, pathname: string): { route: V1Route; param: string; param2?: string } | null {
   if (method === 'GET' && pathname === '/api/v1/me') return { route: 'me', param: '' }
   if (method === 'GET' && pathname === '/api/v1/tasks') return { route: 'tasks', param: '' }
   if (method === 'GET') {
     const task = TASK_ROUTE.exec(pathname)
     if (task) return { route: 'task', param: task[1] }
+    const approvals = CHAT_APPROVALS_ROUTE.exec(pathname)
+    const chatId = approvals ? decodeChatId(approvals[1]) : null
+    if (chatId) return { route: 'approvals', param: chatId }
   }
   if (method === 'POST' && pathname === '/api/v1/control/request') return { route: 'control-request', param: '' }
   if (method === 'GET' && pathname === '/api/v1/control/status') return { route: 'control-status', param: '' }
   if (method === 'POST') {
     const accept = TASK_ACCEPT_ROUTE.exec(pathname)
     if (accept) return { route: 'accept', param: accept[1] }
+    const approval = CHAT_APPROVAL_ROUTE.exec(pathname)
+    const approvalChat = approval ? decodeChatId(approval[1]) : null
+    if (approval && approvalChat) return { route: 'approval', param: approvalChat, param2: approval[2] }
     const action = CHAT_ACTION_ROUTE.exec(pathname)
     if (action) {
       let chatId = ''
@@ -339,7 +352,7 @@ function matchV1(method: string, pathname: string): { route: V1Route; param: str
   }
   return null
 }
-const RATE_CLASS: Record<V1Route, RateClass> = { me: 'read', tasks: 'read', task: 'read', 'control-status': 'read', 'control-request': 'control-request', cancel: 'control', message: 'control', accept: 'control' }
+const RATE_CLASS: Record<V1Route, RateClass> = { me: 'read', tasks: 'read', task: 'read', 'control-status': 'read', 'control-request': 'control-request', cancel: 'control', message: 'control', accept: 'control', approvals: 'read', approval: 'control' }
 const header = (req: IncomingMessage, name: string): string | undefined => {
   const value = req.headers[name]
   return typeof value === 'string' ? value : undefined
@@ -395,10 +408,18 @@ async function handleV1(req: IncomingMessage, res: ServerResponse, url: URL, rem
       if (status === 'approved' || status === 'rejected') emitStatus()
       return sendJson(res, 200, { status })
     }
+    case 'approvals': {
+      // El detalle de una aprobacion solo lo ve un telefono con control (el de solo lectura ve el titulo por el
+      // stream, como en F0). Es una lectura: sin firma.
+      if (!hasControl(device)) return sendJson(res, 403, { error: 'scope_required' })
+      const approvals = listApprovalsForRemote(match.param)
+      return approvals ? sendJson(res, 200, { approvals }) : sendJson(res, 404, { error: 'not_found' })
+    }
     case 'cancel':
     case 'message':
-    case 'accept': {
-      const raw = await readBody(req, match.route === 'cancel' ? MAX_CANCEL_BODY : match.route === 'accept' ? MAX_ACCEPT_BODY : MAX_MESSAGE_BODY)
+    case 'accept':
+    case 'approval': {
+      const raw = await readBody(req, match.route === 'cancel' || match.route === 'approval' ? MAX_CANCEL_BODY : match.route === 'accept' ? MAX_ACCEPT_BODY : MAX_MESSAGE_BODY)
       if (raw === null) return sendJson(res, 413, { error: 'too_large' })
       const check = verifyControlRequest(
         device,
@@ -412,6 +433,7 @@ async function handleV1(req: IncomingMessage, res: ServerResponse, url: URL, rem
       touchControlUse(device.deviceId)
       if (match.route === 'message') return handleRemoteMessage(res, device, match.param, raw)
       if (match.route === 'accept') return handleRemoteAccept(res, device, match.param, raw)
+      if (match.route === 'approval') return handleRemoteApproval(res, device, match.param, match.param2 ?? '', raw)
       let body: { runId?: unknown } = {}
       try { body = JSON.parse(raw) as typeof body } catch { return sendJson(res, 400, { error: 'bad_json' }) }
       const chatId = match.param
@@ -447,6 +469,27 @@ function handleRemoteMessage(res: ServerResponse, device: PublicRemoteDevice, ch
     emitStatus()
   }
   return sendJson(res, 200, { runId: result.runId, duplicate: result.duplicate })
+}
+
+/** E5.5: responder una aprobacion (la firma ya se comprobo). Ni el detalle ni el cuerpo van a la auditoria. */
+function handleRemoteApproval(res: ServerResponse, device: PublicRemoteDevice, chatId: string, approvalId: string, raw: string): void {
+  let body: { approved?: unknown; trust?: unknown } = {}
+  try { body = JSON.parse(raw) as typeof body } catch { return sendJson(res, 400, { error: 'bad_json' }) }
+  if (typeof body !== 'object' || body === null) return sendJson(res, 400, { error: 'bad_json' })
+  const result = answerApprovalFromRemote(chatId, approvalId, body)
+  audit('remote-approval', {
+    deviceId: device.deviceId, chatId, approvalId,
+    requested: body.approved === true ? 'approve' : body.approved === false ? 'reject' : 'invalid',
+    ...(result.ok ? { kind: result.kind } : result.kind ? { kind: result.kind } : {}),
+    result: result.ok ? (result.duplicate ? 'duplicate' : result.approved ? 'approved' : 'rejected') : result.error,
+    ...(body.trust !== undefined ? { trustIgnored: true } : {})
+  })
+  if (!result.ok) return sendJson(res, result.status, { error: result.error, ...(result.resolved ? { resolved: result.resolved } : {}) })
+  if (!result.duplicate) {
+    recordRemoteAction(device.name, `${result.approved ? 'aprobó' : 'rechazó'} «${result.title}» en «${chatTitleForRemote(chatId)}»`)
+    emitStatus()
+  }
+  return sendJson(res, 200, { approved: result.approved, duplicate: result.duplicate })
 }
 
 /** E5.4: aceptar una tarea (la firma ya se comprobo). */

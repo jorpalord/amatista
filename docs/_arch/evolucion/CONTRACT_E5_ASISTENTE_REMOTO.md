@@ -1,7 +1,7 @@
 # CONTRACT — Etapa 5: asistente operativo de Windows y control remoto
 
 > **Estado:** diseño, sin implementar. Base: Amatista 0.16.0, `master` @ `6a06a35`.
-> **Actualizado (2026-11-23):** `E5.0` hecho (2026-11-11). `E5.2` (2026-11-22), `E5.3` y `E5.4` (2026-11-23) hechos en la rama `experiment/amatista-cubic` (detalle en `docs/_arch/CONTRACT.md` → "E5.2", "E5.3" y "E5.4"). `E5.1` la hace el usuario con `docs/_experiments/remote-control/PRUEBA_TELEFONO_FISICO.md`. `E5.5` y `E5.6`, sin implementar.
+> **Actualizado (2026-11-23):** `E5.0` hecho (2026-11-11). `E5.2` (2026-11-22), `E5.3`, `E5.4` y `E5.5` (2026-11-23) hechos en la rama `experiment/amatista-cubic` (detalle en `docs/_arch/CONTRACT.md` → "E5.2" a "E5.5"). `E5.1` la hace el usuario con `docs/_experiments/remote-control/PRUEBA_TELEFONO_FISICO.md`. `E5.6`, sin implementar. Decisiones 1 y 2 de §5: tomadas (2026-11-23).
 > **Ruta:** [`RUTA_EVOLUCION_AMATISTA.md`](../RUTA_EVOLUCION_AMATISTA.md), etapa 5. **Plan:** [`PLAN.md`](PLAN.md).
 > **Depende de:** etapas 1 y 2, y la validación física del acceso remoto. Amplía el experimento F0 ([`docs/_experiments/remote-control/CONTRACT.md`](../../_experiments/remote-control/CONTRACT.md)), que sigue vigente para todo lo que no se cambie acá.
 
@@ -61,8 +61,8 @@ Que el teléfono controle **la misma tarea** que la PC, con permisos trazables, 
 | `GET /api/v1/tasks`, `GET /api/v1/tasks/:id` | etapa 2 | Contrato, estado, ejecuciones, comprobaciones; sin rutas locales ni contenido de archivos. **E5.4**: también los archivos cambiados (relativos al workspace), el procedimiento y la salida de cada comprobación, los errores, el consumo y las notas, sin rutas locales ni secretos; del workspace, solo el nombre |
 | `POST /api/v1/chats/:chatId/cancel {runId}` | `cancelSessionTurn` | Solo si `runId` es el de la ejecución en curso; responde si fue destructiva (Codex) |
 | `POST /api/v1/chats/:chatId/messages {text, clientRequestId}` | `runTurnForWindow` | Solo si la sesión ya está conectada y libre (si no, 409). Proveedor, modelo, sandbox e historial salen de la sesión: **el teléfono no los elige**. Main guarda el mensaje (E1). Idempotente por `clientRequestId`. Devuelve `runId`. **Hecho en E5.3**: además el esfuerzo es el del último turno de la PC, y el historial, lo guardado del chat |
-| `GET /api/v1/chats/:chatId/approvals` | pendientes con tipo | `{id, kind, title, detail, remoteAnswerable}` |
-| `POST /api/v1/chats/:chatId/approvals/:id {approved}` | resolver | Solo `kind: 'session'` (y `'recipe-run'` si se decide). **Nunca** `trust`. `hard` → 403 `local_presence_required` |
+| `GET /api/v1/chats/:chatId/approvals` | pendientes con tipo | `{id, kind, title, detail, remoteAnswerable}`. **Hecho en E5.5**: `{id, source, kind, title, detail, canApprove, onlyAtPc}`, solo con `control` (el de lectura sigue viendo solo el título por el stream); el detalle sin rutas locales ni secretos |
+| `POST /api/v1/chats/:chatId/approvals/:id {approved}` | resolver | Solo `kind: 'session'` (y `'recipe-run'` si se decide). **Nunca** `trust`. `hard` → 403 `local_presence_required`. **Hecho en E5.5**: aprobar solo una `session` de la lista blanca (`tool-registry.ts`, `REMOTE_APPROVABLE`) o un cambio de archivos de Codex; rechazar, cualquiera (decisión 11); `recipe-run`, solo rechazar |
 | `POST /api/v1/tasks/:id/accept` | `acceptTask(…, 'phone')` | Solo con scope `control` y firma válida. **Hecho en E5.4**: además acepta solo la versión que el teléfono revisó (`lastChangeAt` y estado; si cambió, 409) y, sin comprobar, solo con `confirmIncomplete`; repetirlo no acepta dos veces |
 | `POST /api/v1/procedures/:name/run {inputs, clientRequestId}` | §3.5 | Solo procedimientos marcados como remotos |
 
@@ -131,13 +131,13 @@ type ProcedureCheck =
 | E5.2 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-22) Scopes, clave de firma del Keystore, vencimiento; consultar tareas y cancelar con `runId` | Cancelación con `runId` viejo rechazada; dispositivo revocado rechazado; firma inválida rechazada |
 | E5.3 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-23) Enviar mensajes y responder consultas. "Responder consultas" = mandar un mensaje al mismo chat: el agente pregunta en el texto de su respuesta; los pedidos de Codex (`serverRequest`) son aprobaciones y quedan para E5.5 | Reconexión del teléfono no repite el envío (idempotencia por `clientRequestId`) |
 | E5.4 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-23) Revisar cambios, comprobaciones y resultados desde el teléfono. Incluye aceptar la tarea: la ruta de §3.3 no tenía un incremento asignado y aceptar cierra la revisión. Correr comprobaciones desde el teléfono no entra | Sin rutas locales ni contenido sensible en las respuestas |
-| E5.5 | Aprobaciones blandas remotas | Una aprobación dura devuelve 403; nunca se activa la confianza |
+| E5.5 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-23) Aprobaciones blandas remotas. Lista blanca marcada donde se pide la aprobación; todo lo demás, solo rechazar. Codex: cambiar archivos se aprueba con `accept`, nunca `acceptForSession`; comandos, solo rechazar | Una aprobación dura devuelve 403; nunca se activa la confianza |
 | E5.6 | Procedimientos de Windows verificables y su inicio remoto | Procedimiento cuyo `verify` falla queda sin completar; cambio de ventana provoca una nueva resolución |
 
 ## 5. Decisiones abiertas
 
-1. **`run_command` desde el teléfono:** el código lo trata como aprobación blanda (`tool-registry.ts:424-440`), el diseño del acceso Android lo agrupa con las duras (`docs/_arch/verify_android_access_design.md:137`). ¿Blanda o dura para el teléfono? Recomendación: dura (no se aprueba remotamente).
-2. **Rechazar una aprobación dura desde el teléfono:** ¿permitido (dirección segura) o solo en la PC? Recomendación: permitido.
+1. **`run_command` desde el teléfono:** el código lo trata como aprobación blanda (`tool-registry.ts:424-440`), el diseño del acceso Android lo agrupa con las duras (`docs/_arch/verify_android_access_design.md:137`). ¿Blanda o dura para el teléfono? Recomendación: dura (no se aprueba remotamente). **Decidido (2026-11-23): dura para el teléfono**; también `terminal_exec`, la Familia B entera y los comandos de Codex.
+2. **Rechazar una aprobación dura desde el teléfono:** ¿permitido (dirección segura) o solo en la PC? Recomendación: permitido. **Decidido (2026-11-23): permitido**; lo mismo para las recetas, que solo se rechazan desde el teléfono (recomendación del punto 3).
 3. **Aprobaciones de recetas (`recipe-run`) desde el teléfono:** ¿sí o no? Recomendación: no en el primer paso.
 4. **"Pánico remoto"** (cancelar todo y desarmar Familia A desde el teléfono): ¿se agrega? Va en la dirección segura. Recomendación: sí.
 5. **Clave de las recetas:** ¿protegerla con `safeStorage` antes de permitir iniciar procedimientos desde el teléfono? Recomendación: sí.

@@ -21,6 +21,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -47,6 +50,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -126,7 +131,7 @@ private fun PairScreen(phase: Phase, onQrText: (String) -> Unit) {
     }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("Amatista", style = MaterialTheme.typography.headlineMedium)
-        Text("Ver los chats de tu PC desde el teléfono. Al emparejar es solo lectura (también las tareas, con sus cambios y comprobaciones); mandar mensajes, detener un turno y aceptar tareas es un permiso aparte, que se pide después y se confirma en la PC.", color = Color(0xFFB0B0B0))
+        Text("Ver los chats de tu PC desde el teléfono. Al emparejar es solo lectura (también las tareas, con sus cambios y comprobaciones); mandar mensajes, detener un turno, aceptar tareas y responder aprobaciones es un permiso aparte, que se pide después y se confirma en la PC.", color = Color(0xFFB0B0B0))
         when (phase) {
             is Phase.Verifying -> Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.padding(end = 12.dp)); Text(phase.detail)
@@ -189,7 +194,7 @@ private fun ControlCard() {
     Column(Modifier.fillMaxWidth().padding(top = 8.dp).background(Color(0xFF2B2420), RoundedCornerShape(10.dp)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         when {
             info.hasControl -> {
-                Text("Control activo: podés mandar mensajes a un chat conectado, detener turnos y aceptar tareas desde acá.", color = Color(0xFFE8B9A4))
+                Text("Control activo: podés mandar mensajes a un chat conectado, detener turnos, aceptar tareas y responder aprobaciones desde acá.", color = Color(0xFFE8B9A4))
                 Text("Vence el ${info.controlExpiresAt?.take(10) ?: "?"} si no se usa · firma: ${info.keyProtection ?: "?"}", color = Color(0xFF9E9E9E), fontSize = 12.sp)
             }
             !info.controlEnabled -> Text(
@@ -210,7 +215,7 @@ private fun ControlCard() {
                     TextButton(onClick = { RemoteSession.resetControlError() }) { Text("Volver a intentar") }
                 }
                 ControlPhase.Idle -> {
-                    Text("Con control podés mandar mensajes a un chat conectado en la PC, detener un turno en curso y aceptar una tarea que revisaste. Se confirma en la PC con 6 dígitos y cada pedido va firmado con una clave que no sale del teléfono.", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+                    Text("Con control podés mandar mensajes a un chat conectado en la PC, detener un turno en curso, aceptar una tarea que revisaste y responder aprobaciones (aprobar solo las blandas; rechazar cualquiera). Se confirma en la PC con 6 dígitos y cada pedido va firmado con una clave que no sale del teléfono.", color = Color(0xFF9E9E9E), fontSize = 12.sp)
                     OutlinedButton(onClick = { RemoteSession.requestControl() }, modifier = Modifier.fillMaxWidth()) { Text("Pedir control") }
                 }
             }
@@ -375,6 +380,35 @@ private fun CheckCard(check: CheckView, criterion: String) {
     }
 }
 
+/** E5.5: una aprobacion pendiente. Aprobar solo si la PC lo permite; rechazar siempre. */
+@Composable
+private fun ApprovalCard(chatId: String, approval: ApprovalView, busy: Boolean) {
+    var open by rememberSaveable(approval.id) { mutableStateOf(false) }
+    // Una blanda dice solo "Pide aprobación"; las demas, de que tipo son.
+    val kindLabel = when (approval.kind) {
+        "hard" -> " (acción dura)"
+        "recipe-run" -> " (receta)"
+        "codex-server-request" -> " (Codex)"
+        else -> ""
+    }
+    Column(Modifier.fillMaxWidth().padding(top = 6.dp).background(Color(0xFF332B16), RoundedCornerShape(10.dp)).padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Pide aprobación$kindLabel", color = Color(0xFFFFD54F), fontSize = 12.sp)
+        Text(approval.title, fontWeight = FontWeight.SemiBold)
+        if (approval.detail.isNotBlank()) {
+            Text(if (open) "Ocultar detalle ▾" else "Ver detalle ▸", color = Color(0xFFB0B0B0), fontSize = 12.sp,
+                modifier = Modifier.clickable { open = !open })
+            if (open) Text(approval.detail, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = Color(0xFFD0D0D0),
+                modifier = Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()))
+        }
+        approval.onlyAtPc?.let { Text(it, color = Color(0xFF9E9E9E), fontSize = 12.sp) }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (approval.canApprove) Button(enabled = !busy, onClick = { RemoteSession.answerApproval(chatId, approval, true) }) { Text("Aprobar") }
+            OutlinedButton(enabled = !busy, onClick = { RemoteSession.answerApproval(chatId, approval, false) }) { Text("Rechazar") }
+        }
+    }
+}
+
 @Composable
 private fun LinkBadge() {
     val link by RemoteSession.link.collectAsState()
@@ -436,6 +470,8 @@ private fun ChatScreen(chatId: String, onBack: () -> Unit) {
     val messages by RemoteSession.messages.collectAsState()
     val live by RemoteSession.live.collectAsState()
     val approvals by RemoteSession.approvals.collectAsState()
+    val pendingApprovals by RemoteSession.pendingApprovals.collectAsState()
+    val answering by RemoteSession.answering.collectAsState()
     val flags by RemoteSession.flags.collectAsState()
     val activity by RemoteSession.activity.collectAsState()
     val me by RemoteSession.me.collectAsState()
@@ -447,7 +483,9 @@ private fun ChatScreen(chatId: String, onBack: () -> Unit) {
     val turn = live[chatId]
     val pending = outbox.filter { it.chatId == chatId }
     var draft by rememberSaveable(chatId) { mutableStateOf("") }
-    LaunchedEffect(chatId) { RemoteSession.refreshChatsAsync() } // conectado o no, al dia
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(chatId) { RemoteSession.refreshChatsAsync(); RemoteSession.refreshApprovalsAsync(chatId) } // conectado o no, al dia
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("← Chats") }
@@ -455,7 +493,13 @@ private fun ChatScreen(chatId: String, onBack: () -> Unit) {
         }
         LinkBadge()
         flags[chatId]?.let { Text(it, color = Color(0xFFFF8A80), fontSize = 12.sp) }
-        approvals[chatId]?.let { Text("Aprobación pendiente en la PC: $it (se responde en la PC)", color = Color(0xFFFFD54F), fontSize = 13.sp) }
+        // E5.5: con control, cada pendiente con su detalle y sus botones (hasta 2; las demas, por numero). Sin control,
+        // el titulo que llega por el stream, como en F0.
+        val detailed = pendingApprovals[chatId].orEmpty()
+        if (me?.hasControl == true && detailed.isNotEmpty()) {
+            detailed.take(2).forEach { ApprovalCard(chatId, it, it.id in answering) }
+            if (detailed.size > 2) Text("Y ${detailed.size - 2} más pendiente(s).", color = Color(0xFFFFD54F), fontSize = 12.sp)
+        } else approvals[chatId]?.let { Text("Aprobación pendiente en la PC: $it (se responde en la PC)", color = Color(0xFFFFD54F), fontSize = 13.sp) }
         // E5.2: Detener, solo con el scope `control` y con un turno en curso del que la PC anuncio el runId.
         if (me?.hasControl == true && activity[chatId] != null) {
             OutlinedButton(onClick = { RemoteSession.cancelTurn(chatId) }, modifier = Modifier.fillMaxWidth().padding(top = 6.dp)) { Text("Detener en la PC") }
@@ -511,7 +555,9 @@ private fun ChatScreen(chatId: String, onBack: () -> Unit) {
                     maxLines = 4
                 )
                 Button(
-                    onClick = { RemoteSession.sendMessage(chatId, draft); draft = "" },
+                    // E5.5: al mandar se cierra el teclado; si no, empuja hacia arriba la cabecera del chat y una aprobacion
+                    // que llegue no se ve hasta cerrarlo a mano.
+                    onClick = { RemoteSession.sendMessage(chatId, draft); draft = ""; focusManager.clearFocus(); keyboard?.hide() },
                     enabled = draft.isNotBlank() && connected && !busy && !waiting,
                     modifier = Modifier.padding(start = 8.dp)
                 ) { Text("Enviar") }

@@ -63,7 +63,7 @@ import type { UsageBreakdown } from './api-agent-runtime'
 // -> parallel-orchestrator.ts -> ipc-agent.ts -> runtime-state.ts) -- un
 // import de solo-tipos nunca genera esa arista en tiempo de ejecucion.
 import type { ParallelAskOutcome, ParallelSubtaskAssignment } from './parallel-orchestrator'
-import type { ChatAttachment, ModelProfile, ProviderProfile, SandboxMode, TodoItem, TodoList } from '../shared/types'
+import type { ApprovalRequestOptions, ChatAttachment, ModelProfile, ProviderProfile, SandboxMode, TodoItem, TodoList } from '../shared/types'
 import { executeQTool, type QWorkshopAccess } from './q-assistant'
 import { Q_TOOL_NAME_SET, type QToolName } from '../shared/q-assistant'
 
@@ -126,7 +126,15 @@ export interface ToolExecutionResult {
   resultImageDataUrl?: string
 }
 
-export type ConfirmFn = (title: string, detail: string) => Promise<boolean>
+export type ConfirmFn = (title: string, detail: string, options?: ApprovalRequestOptions) => Promise<boolean>
+
+/** E5.5 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.4, decisiones 10 y 11 del plan): LISTA BLANCA de las
+ *  aprobaciones blandas que el telefono puede APROBAR. Se marca en el punto donde se pide, no se deduce del titulo:
+ *  editar archivos del workspace (write_file, apply_patch, revert_file), web_search, web_fetch, generate_image, el plan
+ *  (exit_plan_mode) y la orquestacion (send_to_window, parallel_ask). Todo lo que no esta marcado -- run_command y
+ *  terminal_exec (decision 10: duras para el telefono), las herramientas de sistema de la Familia B, las de servidores
+ *  MCP, las del pipe de los CLI -- el telefono solo lo puede rechazar. */
+const REMOTE_APPROVABLE: ApprovalRequestOptions = { remote: 'approve' }
 
 export interface ExecuteContext {
   workspace: string
@@ -463,11 +471,13 @@ export async function resolveApproval(
   sandbox: SandboxMode,
   confirm: ConfirmFn,
   title: string,
-  detail: string
+  detail: string,
+  /** E5.5: REMOTE_APPROVABLE si el telefono la puede aprobar. */
+  options?: ApprovalRequestOptions
 ): Promise<boolean> {
   if (sandbox === 'read-only') return false
   if (sandbox === 'danger-full-access') return true
-  return confirm(title, detail)
+  return confirm(title, detail, options)
 }
 
 /** Fix real de staleness (docs/_arch/verify_concurrent_write_staleness.md):
@@ -2974,7 +2984,8 @@ export class ToolRegistry {
             ctx.sandbox,
             ctx.confirm,
             `Escribir archivo: ${relPath}`,
-            writeDiff.preview
+            writeDiff.preview,
+            REMOTE_APPROVABLE
           )
           if (!approved) {
             return {
@@ -3099,7 +3110,8 @@ export class ToolRegistry {
             ctx.sandbox,
             ctx.confirm,
             `Editar archivo: ${relPath}`,
-            patchDiff.preview
+            patchDiff.preview,
+            REMOTE_APPROVABLE
           )
           if (!approved) {
             return {
@@ -3576,7 +3588,8 @@ export class ToolRegistry {
             ctx.sandbox,
             ctx.confirm,
             `Restaurar version anterior: ${relPath}`,
-            formatWriteFileDiff(currentContent, restoredContent).preview
+            formatWriteFileDiff(currentContent, restoredContent).preview,
+            REMOTE_APPROVABLE
           )
           if (!approved) {
             return {
@@ -3673,7 +3686,8 @@ export class ToolRegistry {
           // rama de sandbox que ellas si tienen.
           const approved = await ctx.confirm(
             `Enviar mensaje a "${destino}"`,
-            mensaje
+            mensaje,
+            REMOTE_APPROVABLE
           )
           if (!approved) {
             return { ok: false, output: 'El usuario rechazo el envio del mensaje a otra ventana.' }
@@ -3712,7 +3726,8 @@ export class ToolRegistry {
           // ctx.planParallelAsk() arriba, mostrado ANTES de disparar nada.
           const approved = await ctx.confirm(
             `Repartir ${subtasks.length} sub-tarea(s) en paralelo entre ${new Set(plan.assignments.map(a => a.panelId)).size} panel(es)`,
-            formatParallelPlanDetail(plan.assignments)
+            formatParallelPlanDetail(plan.assignments),
+            REMOTE_APPROVABLE
           )
           if (!approved) {
             return { ok: false, output: 'El usuario rechazo repartir las sub-tareas en paralelo.' }
@@ -3737,7 +3752,7 @@ export class ToolRegistry {
           // con el sandbox mode de ESTE turno (que puede ser read-only y
           // esto igual no es "escribir en el workspace"). ctx.confirm()
           // directo, nunca resolveApproval().
-          const approved = await ctx.confirm('Generar imagen', prompt)
+          const approved = await ctx.confirm('Generar imagen', prompt, REMOTE_APPROVABLE)
           if (!approved) {
             return { ok: false, output: 'El usuario rechazo la generacion de la imagen.' }
           }
@@ -3760,7 +3775,7 @@ export class ToolRegistry {
           // generate_image -- buscar en la web real gasta cuota/dinero de
           // Tavily, sin ninguna relacion con el sandbox mode de ESTE turno.
           // ctx.confirm() directo, nunca resolveApproval().
-          const approved = await ctx.confirm('Buscar en la web', query)
+          const approved = await ctx.confirm('Buscar en la web', query, REMOTE_APPROVABLE)
           if (!approved) {
             return { ok: false, output: 'El usuario rechazo la busqueda web.' }
           }
@@ -3787,7 +3802,7 @@ export class ToolRegistry {
 
           // Mismo criterio exacto que generate_image/web_search -- gasta
           // cuota/dinero real de Tavily, aprobacion incondicional.
-          const approved = await ctx.confirm('Extraer contenido de una URL', url)
+          const approved = await ctx.confirm('Extraer contenido de una URL', url, REMOTE_APPROVABLE)
           if (!approved) {
             return { ok: false, output: 'El usuario rechazo la extraccion de la URL.' }
           }
@@ -3852,7 +3867,7 @@ export class ToolRegistry {
           // -- ctx.confirm() incondicional, esto NO es "aprobar una accion
           // puntual" (no hay resolveApproval()/sandbox de por medio), es
           // "aprobar el plan completo antes de dejar ejecutar nada".
-          const approved = await ctx.confirm('Plan propuesto -- aprobar para ejecutar', plan)
+          const approved = await ctx.confirm('Plan propuesto -- aprobar para ejecutar', plan, REMOTE_APPROVABLE)
           if (!approved) {
             return { ok: false, output: 'El usuario rechazo el plan -- segui en modo plan, ajustalo segun su feedback y volve a llamar exit_plan_mode cuando este listo de nuevo.' }
           }

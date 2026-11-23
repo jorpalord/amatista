@@ -574,6 +574,13 @@ Contrato y verificación: `docs/_arch/CONTRACT.md` → "E5.4".
 - El consentimiento de lectura ahora nombra las tareas (sus cambios, comprobaciones y errores): antes de E5.4 decía solo los chats.
 - La app de Android pasa a `0.4.0-e54`. La guía suma la Parte D.
 
+## 13. E5.5: responder aprobaciones (2026-11-23)
+
+Contrato y verificación: `docs/_arch/CONTRACT.md` → "E5.5".
+- Lo de F0 que cambia: el teléfono de **solo lectura** sigue viendo de una aprobación pendiente solo el título (stream). El stream suma `agent:toolApprovalResolved` y `agent:serverRequestResolved`, reducidos a `{resolved: true}` (sin id ni decisión): el teléfono vuelve a pedir la lista.
+- Lo nuevo, con control: `GET /api/v1/chats/:chatId/approvals` (el detalle, sin rutas locales ni secretos) y `POST /api/v1/chats/:chatId/approvals/:id {approved}` con firma. Aprobar solo lo de la lista blanca; rechazar cualquiera; nunca la confianza de sesión ni `acceptForSession`.
+- La app de Android pasa a `0.5.0-e55`. La guía suma la Parte E.
+
 ## Fuentes
 
 - Código: `master` @ `4996703`, citado por archivo y línea.

@@ -7383,6 +7383,91 @@ Capturas: [cambios y salida en el teléfono](../_experiments/remote-control/asse
 
 Archivos: `src/main/remote-sanitize.ts` (nuevo), `src/main/remote-control.ts`, `src/main/remote-server.ts`, `src/main/task-store.ts`, `src/renderer/src/TaskPanel.tsx`, `src/renderer/src/App.tsx`, `tests/regression/remote-review.test.ts` (nuevo), ajuste en `remote-control.test.ts`; Android: `RemoteSession.kt`, `MainActivity.kt`, `app/build.gradle.kts`.
 
+## E5.5 — Aprobaciones blandas desde el teléfono (rama experiment/amatista-cubic)
+
+Cuarto incremento del bloque 5 (`docs/_arch/evolucion/PLAN.md`), en la rama `experiment/amatista-cubic`. Contrato: `evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md` §3.3, §3.4 y §4. Prueba del contrato: **una aprobación dura devuelve 403; nunca se activa la confianza**.
+
+**Decisiones del usuario (plan §4, 2026-11-23):**
+- **10:** `run_command` cuenta como dura para el teléfono.
+- **11:** rechazar una dura desde el teléfono se permite.
+
+De ahí sale el resto:
+- `terminal_exec` corre comandos como `run_command` y va igual;
+- toda la Familia B va a "solo en la PC": el contrato E5 §3.4 la pone entre las duras para el teléfono;
+- las corridas de recetas también, por la recomendación §5.3 ("no en el primer paso");
+- los comandos de Codex, igual que `run_command`.
+
+**Contrato:**
+- **Qué puede aprobar el teléfono: una lista blanca, marcada donde se pide la aprobación.**
+  - **En las herramientas** (`tool-registry.ts`, `REMOTE_APPROVABLE`): editar archivos del workspace (`write_file`, `apply_patch`, `revert_file`), `web_search`, `web_fetch`, `generate_image`, el plan (`exit_plan_mode`) y la orquestación (`send_to_window`, `parallel_ask`).
+  - **De Codex:** cambiar archivos (`item/fileChange/requestApproval`).
+  - **Todo lo demás, solo rechazar:** `run_command`, `terminal_exec`, la Familia B, las herramientas de servidores MCP, lo que llega por el pipe de los CLI, las corridas de recetas, las duras, y los comandos y el resto de los pedidos de Codex.
+  - La marca la guarda main con cada aprobación pendiente (`remote: 'approve' | 'reject-only'`). Sin marca, solo rechazar: si mañana aparece una herramienta nueva, el teléfono no la puede aprobar hasta que se decida. Una dura o una de receta nunca queda aprobable, aunque quien la pide diga otra cosa.
+- **Rutas:**
+  - `GET /api/v1/chats/:chatId/approvals`: solo con `control`; es una lectura y va sin firma. El de solo lectura sigue viendo nada más el título, por el stream, como en F0. Devuelve `{id, source, kind, title, detail, canApprove, onlyAtPc}`; el detalle va sin rutas locales ni secretos (`remote-sanitize.ts`, contra el workspace del chat) y recortado a 6000 caracteres.
+  - `POST /api/v1/chats/:chatId/approvals/:id {approved}`: con `control` y la firma del Keystore; cuerpo de hasta 512 B. Comparte el límite de 20 pedidos de control por minuto.
+- **Reglas al responder:**
+  - aprobar algo que no está en la lista: `403 local_presence_required`, y la aprobación queda pendiente para la PC;
+  - rechazar: cualquier pendiente;
+  - **nunca la confianza de sesión:** un `trust` en el pedido se ignora (queda anotado en la auditoría) y a Codex nunca se le manda `acceptForSession`;
+  - la respuesta usa el mismo `resolveToolApproval` que la PC, con origen `phone` en el registro de la ejecución, o la misma respuesta a Codex (`answerServerRequest`, que ahora usan los dos);
+  - comprobar y resolver ocurren en el mismo tick.
+- **Repetidos:** main recuerda 30 minutos lo resuelto.
+  - El mismo pedido otra vez (una respuesta perdida) devuelve `200 {duplicate: true}` sin responder de nuevo.
+  - Otra decisión, o una que ya respondió la PC: `409 already_resolved` con lo que pasó (decisión y origen).
+  - Desconocida: 404.
+  - La PC tampoco puede responder a Codex lo que ya respondió el teléfono.
+- **En la PC:**
+  - el diálogo de aprobación (o el de Codex) se cierra solo cuando lo responde el teléfono: main avisa `agent:toolApprovalResolved` / `agent:serverRequestResolved`;
+  - una línea por respuesta ("📱 «…» aprobó «…» en «…»");
+  - el consentimiento de control y el pedido de control dicen qué se puede aprobar y qué no.
+- **Para el teléfono:** el stream suma esos dos avisos reducidos a `{resolved: true}`, sin id ni decisión, y el teléfono vuelve a pedir la lista.
+- **Auditoría:** `remote-approval` con dispositivo, chat, id, tipo, lo pedido (aprobar o rechazar), el resultado y si vino un `trust` (ignorado). Nunca el detalle, el token ni la firma.
+- **App de Android** (`0.5.0-e55`):
+  - en el chat, cada pendiente (hasta 2; el resto, por número) con su tipo, el título y "Ver detalle";
+  - **Aprobar** solo si la PC lo permite, **Rechazar** siempre; si no se puede aprobar, dice por qué;
+  - si la respuesta se pierde, la vuelve a pedir y avisa que repetir no la responde dos veces;
+  - sin control, el título como en F0.
+- **Invariantes que no cambian** (E5 §3.6): las duras nunca se aprueban desde el teléfono; la confianza de sesión nunca se activa por la red; el teléfono nunca arma el control de escritorio ni el navegador y nunca cuenta como visible. Ninguna ruta llega a `ipcMain`. La auditoría solo crece.
+
+**Encontrado durante la prueba:**
+- **En el teléfono, después de "Enviar" el teclado quedaba abierto** y empujaba la cabecera del chat fuera de la pantalla. Ahí aparece la aprobación, así que no se veía hasta cerrar el teclado a mano. Pasaba desde E5.3. Ahora el teclado se cierra al mandar.
+- **Del kit de prueba:**
+  - una comprobación ("la confianza de sesión no se activó") miraba un selector que no existe y daba bien siempre; ahora mira la marca real del panel ("Modo confianza activo");
+  - en Android 14, en un emulador recién creado, la carpeta de la app tarda en aparecer; el guion espera a que exista;
+  - un nodo fuera de la pantalla viene con coordenadas `[0,0][0,0]`; el guion ya no lo toca.
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas | `tests/regression/remote-approvals.test.ts`, 9 pruebas, con el servidor real, las herramientas reales (`toolRegistry.execute` con el contexto de la sesión) y un cliente de Codex falso en el borde: <br>• **prueba del contrato:** aprobar una dura, una de receta, `run_command` o una blanda sin marca da 403 y sigue pendiente; nunca se activa la confianza, ni con `trust: true`; <br>• `write_file` se aprueba desde el teléfono y el archivo se escribe; el detalle llega sin el secreto ni la ruta; <br>• rechazar `run_command` desde el teléfono: el comando no corre; las duras y las recetas se rechazan (decisión 11); <br>• Codex: cambiar archivos con `accept`, un comando 403 y `decline`; la PC no responde dos veces; <br>• repetidos (`duplicate`, `already_resolved` con el origen, 404); <br>• permisos (solo lectura 403, sin firma 401); el límite de frecuencia; revocado 401; la auditoría; el stream sin id; <br>• **la lista blanca es exactamente la de arriba** (la prueba lee `tool-registry.ts`). <br>**24 mutaciones de las reglas, todas detectadas.** <br>Las de aprobaciones de E5.0 y E2.4 (`approval-trust` 6/6, `approval-decisions` 6/6) y las del acceso remoto (F0 10/10, E5.2 12/12, E5.3 10/10, E5.4 6/6), sin cambios |
+| 2 | App real y APK real | **19/19**: Amatista real (storage aislado, sin acceso a cuentas, modelo falso que pide herramientas reales) y el APK real en un emulador sin ventana (Android 14), con el puente en 127.0.0.1 y `adb reverse`. Detalle abajo |
+| 3 | No-regresión | E2E de E5.4, E5.3 y E5.2 con el APK nuevo: **27/27**, **25/25** y **21/21**. Suite **408/408 en 3 de 3 corridas**. Typecheck y build limpios. Con el build final, en la app real: **VZ3 18/18, VZ2 36/36, VZ1 34/34 (en la segunda corrida; la primera se cortó esperando el dictado, intermitente y ajeno a E5.5), Q1 31/31 y Q2 20/20**. Ningún log con Codex ni Claude |
+
+**Prueba en la app real:**
+
+- Emparejar con el QR real y dar control: los mismos 6 dígitos. El consentimiento y el pedido de control dicen qué se puede aprobar desde el teléfono y qué no.
+- **Escribir un archivo:** el teléfono manda "escribi la nota" y el agente pide `write_file`.
+  - La PC muestra su diálogo de siempre; el teléfono, "Pide aprobación" con Aprobar y Rechazar. El detalle (el diff) llega sin el secreto ni la ruta del workspace.
+  - Aprobar desde el teléfono: 200. El diálogo de la PC se cierra solo y el archivo se escribe (corrió la herramienta real).
+  - La PC muestra "📱 «…» aprobó «Escribir archivo: nota-del-telefono.txt» en «Remoto»"; la tarjeta desaparece del teléfono.
+  - La confianza de sesión no se activó: el panel no muestra "Modo confianza activo".
+- **Un comando:** el agente pide `run_command`. El teléfono dice que "se aprueban solo en la PC" y no ofrece Aprobar. Rechazar: 200; el diálogo de la PC se cierra, el comando no corrió y el agente recibió el rechazo.
+- **La responde la PC:** con una pendiente en los dos, la aprueba la PC; desaparece del teléfono y el archivo se escribe.
+- Auditoría: 1 aprobada y 1 rechazada desde el teléfono, cada una con su chat y su id; sin el detalle, el secreto ni firmas.
+- "Revocar": el teléfono queda afuera.
+- Ningún log con Codex ni Claude. Al terminar, 0 procesos (app de prueba, emulador y adb).
+
+Capturas: [aprobar un archivo desde el teléfono](../_experiments/remote-control/assets/e55-telefono-aprobar-un-archivo.png) · [el diálogo de la PC mientras decide el teléfono](../_experiments/remote-control/assets/e55-pc-dialogo-mientras-el-telefono-decide.png) · [un comando: solo en la PC](../_experiments/remote-control/assets/e55-telefono-comando-solo-en-la-pc.png).
+
+**No verificado:**
+- **Un teléfono físico** (E5.1, con la guía; Parte E para esto).
+- **Codex de verdad:** se probó con un cliente falso. La respuesta es la misma función que usa la PC.
+- **Los CLI** (Claude, Antigravity): sus aprobaciones llegan por el pipe y quedan "solo en la PC", porque en ese camino no se distingue un comando de una edición.
+- **Un modelo real:** las aprobaciones las pidió un modelo falso, con herramientas reales.
+
+Archivos: `src/shared/types.ts`, `src/main/runtime-state.ts`, `src/main/tool-registry.ts`, `src/main/ipc-agent.ts`, `src/main/remote-control.ts`, `src/main/remote-server.ts`, `src/main/remote-observers.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/renderer/src/App.tsx`, `tests/regression/remote-approvals.test.ts` (nuevo); Android: `RemoteSession.kt`, `MainActivity.kt`, `app/build.gradle.kts`.
+
 ## Espacio cúbico (rama experiment/amatista-cubic)
 
 Rama experimental `experiment/amatista-cubic`, creada desde `master` en `d3b49c7` (con `dc6f369`, 0.17.0, integrado en `4ed62d5`). Diseño vigente: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` (decisiones D1–D7 en §1, incrementos en §5, aceptación en §6); el contrato del experimento es `docs/_experiments/cubic-interface/CONTRACT.md`. Cada subsección fija las interfaces y las invariantes de una etapa; **el detalle de cada verificación está en el doc de su etapa** (`docs/_experiments/cubic-interface/<ETAPA>.md`). Lo abierto de la rama está en PENDING.md ("Espacio cúbico").

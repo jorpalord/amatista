@@ -9,6 +9,9 @@
 // - Cancelar exige el runId de la ejecucion EN CURSO: una cancelacion tardia nunca corta un turno nuevo (R5).
 // - Tareas: proyeccion de solo lectura, sin rutas locales, comandos ni salidas de las comprobaciones.
 //
+// E5.5: aprobaciones blandas desde el telefono: aprobar solo lo de la lista blanca, rechazar cualquiera, nunca la
+// confianza de sesion.
+//
 // E5.4: revisar una tarea desde el telefono -- cambios (archivos relativos al workspace), comprobaciones (procedimiento
 // y salida) y resultados (errores, consumo, notas) -- sin rutas locales ni secretos (remote-sanitize.ts), y aceptarla
 // con control y firma, solo sobre la version del trabajo que el telefono reviso.
@@ -21,7 +24,7 @@ import path from 'node:path'
 import { getChatSessionMeta, getChatTitle, loadChatMessages } from './chat-store'
 import { startTurnFromMain } from './ipc-agent'
 import { findSentRequest, hasControl, recordSentRequest, type PublicRemoteDevice } from './remote-devices'
-import { cancelSessionTurn, sendSessionEvent, sessionRegistry } from './runtime-state'
+import { answerServerRequest, cancelSessionTurn, findResolvedApproval, resolveToolApproval, sendSessionEvent, sessionRegistry } from './runtime-state'
 import { scrubDeep, sanitizeRemotePath, sanitizeRemoteText } from './remote-sanitize'
 import { acceptTask, getTaskDetail, listTasks } from './task-store'
 import { persistSystemNotice } from './turn-output'
@@ -359,4 +362,112 @@ export function acceptTaskFromRemote(
   if (detail.evidence.state !== 'comprobado' && body.confirmIncomplete !== true) return { ok: false, status: 409, error: 'confirmation_required', current }
   const after = acceptTask(taskId, 'phone', device.name)
   return { ok: true, duplicate: false, acceptedAt: after.task.acceptedAt ?? new Date().toISOString(), acceptedSource: 'phone', evidenceState: after.evidence.state }
+}
+
+
+// ---- E5.5: aprobaciones desde el telefono ----
+// Decisiones del usuario (plan §4, 10 y 11): `run_command` cuenta como dura para el telefono, y rechazar una dura desde
+// el telefono se permite (va en la direccion segura). Recetas: solo rechazar (contrato E5 §5.3, recomendacion).
+// - APROBAR: solo una aprobacion blanda que el punto que la pide marco como aprobable (tool-registry.ts,
+//   REMOTE_APPROVABLE) o un cambio de archivos de Codex. Lo demas: 403 `local_presence_required`, y queda pendiente.
+// - RECHAZAR: cualquier pendiente.
+// - La confianza de sesion nunca se activa por la red (un `trust` en el pedido se ignora), y de Codex nunca se manda
+//   `acceptForSession`.
+/** De Codex, lo unico que el telefono puede aprobar: cambiar archivos (como write_file). Comandos y el resto, no. */
+const CODEX_REMOTE_APPROVABLE = new Set(['item/fileChange/requestApproval'])
+const MAX_APPROVAL_DETAIL = 6000
+
+const WHY_PC_ONLY: Record<string, string> = {
+  hard: 'Acción dura (escritorio, navegador, apagar o bloquear la PC): se aprueba solo en la PC.',
+  'recipe-run': 'Corrida de una receta: se aprueba solo en la PC.',
+  session: 'Comandos, herramientas del sistema y de servidores MCP: se aprueban solo en la PC.',
+  codex: 'Comandos y otros pedidos de Codex: se aprueban solo en la PC.'
+}
+
+export interface RemoteApprovalView {
+  id: string
+  source: 'tool' | 'codex'
+  kind: string
+  title: string
+  detail: string
+  requestedAt?: string
+  canApprove: boolean
+  /** Por que no se puede aprobar desde el telefono (rechazar si se puede). */
+  onlyAtPc?: string
+}
+
+function codexTitle(method: string): string {
+  if (method === 'item/fileChange/requestApproval') return 'Codex quiere cambiar archivos'
+  if (method === 'item/commandExecution/requestApproval') return 'Codex quiere ejecutar un comando'
+  return `Codex pide: ${method}`
+}
+
+/** Las pendientes de un chat, para el telefono. El detalle va sin rutas locales ni secretos (remote-sanitize.ts). null
+ *  si el chat no existe. */
+export function listApprovalsForRemote(chatId: string): RemoteApprovalView[] | null {
+  if (!getChatSessionMeta(chatId)) return null
+  const session = sessionRegistry.get(chatId)
+  if (!session) return []
+  const roots = session.activeWorkspace ? [session.activeWorkspace] : []
+  const clean = (text: string): string => {
+    const value = sanitizeRemoteText(text, roots)
+    return value.length > MAX_APPROVAL_DETAIL ? `${value.slice(0, MAX_APPROVAL_DETAIL)}… [recortado]` : value
+  }
+  const tools: RemoteApprovalView[] = [...session.pendingToolApprovals.entries()].map(([id, pending]) => ({
+    id,
+    source: 'tool',
+    kind: pending.kind,
+    title: clean(pending.title),
+    detail: clean(pending.detail),
+    requestedAt: pending.requestedAt,
+    canApprove: pending.remote === 'approve',
+    ...(pending.remote === 'approve' ? {} : { onlyAtPc: WHY_PC_ONLY[pending.kind] ?? WHY_PC_ONLY.session })
+  }))
+  const codex: RemoteApprovalView[] = [...session.pendingServerRequests.entries()].map(([id, pending]) => {
+    const canApprove = CODEX_REMOTE_APPROVABLE.has(pending.method)
+    return {
+      id,
+      source: 'codex',
+      kind: 'codex-server-request',
+      title: codexTitle(pending.method),
+      detail: clean(JSON.stringify(pending.params, null, 2)),
+      ...(pending.requestedAt ? { requestedAt: pending.requestedAt } : {}),
+      canApprove,
+      ...(canApprove ? {} : { onlyAtPc: WHY_PC_ONLY.codex })
+    }
+  })
+  return [...tools, ...codex]
+}
+
+export type RemoteApprovalError = 'bad_request' | 'not_found' | 'local_presence_required' | 'already_resolved'
+export type RemoteApprovalResult =
+  | { ok: true; approved: boolean; duplicate: boolean; title: string; kind: string }
+  | { ok: false; status: 400 | 403 | 404 | 409; error: RemoteApprovalError; kind?: string; resolved?: { decision: string; origin: string } }
+
+/** Responder una aprobacion desde el telefono. Sin awaits: comprobar y resolver ocurren en el mismo tick. */
+export function answerApprovalFromRemote(
+  chatId: string,
+  approvalId: string,
+  body: { approved?: unknown; trust?: unknown }
+): RemoteApprovalResult {
+  if (typeof body.approved !== 'boolean') return { ok: false, status: 400, error: 'bad_request' }
+  const approved = body.approved
+  if (!getChatSessionMeta(chatId)) return { ok: false, status: 404, error: 'not_found' }
+  const view = listApprovalsForRemote(chatId)?.find(item => item.id === approvalId)
+  if (!view) {
+    // Ya resuelta: un pedido repetido del telefono (la respuesta se perdio) recibe lo que paso.
+    const resolved = findResolvedApproval(chatId, approvalId)
+    if (!resolved) return { ok: false, status: 404, error: 'not_found' }
+    const same = resolved.origin === 'phone' && resolved.decision === (approved ? 'aprobada' : 'rechazada')
+    if (same) return { ok: true, approved, duplicate: true, title: '', kind: '' }
+    return { ok: false, status: 409, error: 'already_resolved', resolved: { decision: resolved.decision, origin: resolved.origin } }
+  }
+  if (approved && !view.canApprove) return { ok: false, status: 403, error: 'local_presence_required', kind: view.kind }
+  if (view.source === 'tool') {
+    // `trust` siempre false: la confianza de sesion nunca se activa por la red (E5 §3.4), venga lo que venga.
+    if (!resolveToolApproval(chatId, approvalId, approved, false, 'phone')) return { ok: false, status: 409, error: 'already_resolved' }
+  } else if (!answerServerRequest(chatId, approvalId, { decision: approved ? 'accept' : 'decline' }, 'phone')) {
+    return { ok: false, status: 409, error: 'already_resolved' }
+  }
+  return { ok: true, approved, duplicate: false, title: view.title, kind: view.kind }
 }

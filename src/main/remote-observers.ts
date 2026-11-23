@@ -24,7 +24,10 @@ export const REMOTE_CHANNELS: ReadonlySet<string> = new Set([
   'agent:toolTrust',
   'agent:computerUse',
   'agent:browserControl',
-  INCOMING_MESSAGE_CHANNEL
+  INCOMING_MESSAGE_CHANNEL,
+  // E5.5: una aprobacion (o un pedido de Codex) dejo de estar pendiente: el telefono vuelve a pedir la lista.
+  'agent:toolApprovalResolved',
+  'agent:serverRequestResolved'
 ])
 /** Actividad en 2do plano calculada para el telefono (TODO chat con turno en vuelo, este o no en un panel). */
 export const ACTIVITY_CHANNEL = 'remote:activity'
@@ -87,6 +90,8 @@ export function projectStoredMessage(m: StoredChatMessage): Record<string, unkno
  *  criterio: que existe un pedido pendiente y de que tipo, sin id ni detalle. Se responden solo en la PC. */
 export function projectForRemote(channel: string, payload: Record<string, unknown>): unknown {
   if (channel === 'agent:toolApproval') return { title: typeof payload.title === 'string' ? payload.title : '' }
+  // E5.5: solo que se resolvio (sin id ni decision: el de solo lectura tampoco ve los ids).
+  if (channel === 'agent:toolApprovalResolved' || channel === 'agent:serverRequestResolved') return { resolved: true }
   if (channel === INCOMING_MESSAGE_CHANNEL) return sanitize(projectStoredMessage(payload as unknown as StoredChatMessage), 0)
   if (channel === 'agent:event' && payload.kind === 'serverRequest') {
     const method = typeof payload.method === 'string' ? payload.method : 'server/request'

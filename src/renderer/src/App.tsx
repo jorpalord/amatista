@@ -3211,6 +3211,13 @@ function ChatPanel(props: ChatPanelProps) {
       setToolApprovalTrust(false)
       setToolApproval(request)
     }))
+    // E5.5: si la respondio el telefono (o se anulo), el dialogo de la PC se cierra solo.
+    const stopApprovalResolved = api.onToolApprovalResolved(event => gateSessionEvent(event, () => {
+      setToolApproval(current => (current && current.id === event.id ? null : current))
+    }))
+    const stopServerRequestResolved = api.onServerRequestResolved(event => gateSessionEvent(event, () => {
+      setApproval(current => (current && String(current.requestId) === event.requestId ? null : current))
+    }))
     const stopToolTrust = api.onToolTrustChanged(state => gateSessionEvent(state, () => setToolTrustActive(state.active)))
     const stopComputerUse = api.onComputerUseChanged(state => gateSessionEvent(state, () => setComputerUseActive(state.active)))
     const stopBrowserControl = api.onBrowserControlChanged(state => gateSessionEvent(state, () => setBrowserControlActive(state.active)))
@@ -3223,6 +3230,8 @@ function ChatPanel(props: ChatPanelProps) {
       stopAgent()
       stopIncomingMessage()
       stopToolApproval()
+      stopApprovalResolved()
+      stopServerRequestResolved()
       stopToolTrust()
       stopComputerUse()
       stopBrowserControl()
@@ -6439,7 +6448,7 @@ export default function App() {
             {remoteStatus.pendingControlGrants.map(request => (
               <div key={request.grantId} className="remote-pairing-request remote-control-request">
                 <strong>¿Dar control a «{request.deviceName}»?</strong>
-                <span>Podrá mandar mensajes a un chat conectado, detener turnos y aceptar tareas desde el teléfono. Nunca aprueba acciones duras ni activa «confiar en la sesión».</span>
+                <span>Podrá mandar mensajes a un chat conectado, detener turnos, aceptar tareas y responder aprobaciones blandas desde el teléfono. Nunca aprueba acciones duras, comandos ni herramientas del sistema, y nunca activa «confiar en la sesión».</span>
                 <span>Confirmá solo si el teléfono muestra este mismo código:</span>
                 <span className="remote-sas">{request.sas.slice(0, 3)} {request.sas.slice(3)}</span>
                 <span className="remote-control-key">Clave de firma: {request.keyProtection} (según el teléfono)</span>
@@ -7619,10 +7628,13 @@ export default function App() {
                               conectado acá (con su mismo modelo y su mismo historial; el teléfono no los elige) y
                               <strong> detener un turno en curso</strong>, igual que el botón Detener. También puede
                               <strong> aceptar una tarea</strong> que revisó, solo sobre esa versión del trabajo (si cambió, se
-                              rechaza) y, si no está comprobada, después de confirmarlo, como acá. Más adelante podrá
-                              responder aprobaciones blandas.<br /><br />
+                              rechaza) y, si no está comprobada, después de confirmarlo, como acá. Y puede
+                              <strong> responder aprobaciones</strong>: aprobar solo las blandas (editar archivos del proyecto,
+                              buscar o leer en la web, generar una imagen, aprobar un plan, repartir trabajo entre chats) y
+                              rechazar cualquiera.<br /><br />
                               <strong>Nunca</strong> aprueba acciones duras (escritorio, navegador, apagar o bloquear la PC),
-                              nunca activa «confiar en la sesión» y nunca arma el control de escritorio ni el navegador.<br /><br />
+                              comandos, herramientas del sistema ni de servidores MCP, nunca activa «confiar en la sesión» y
+                              nunca arma el control de escritorio ni el navegador.<br /><br />
                               Cada teléfono lo pide aparte y se confirma acá con 6 dígitos. Cada pedido de control va firmado con
                               una clave que no sale del teléfono, así que el token solo no alcanza. Si no se usa en 30 días,
                               vence y el teléfono vuelve a solo lectura.

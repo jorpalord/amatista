@@ -58,6 +58,11 @@ data class MeInfo(val scopes: List<String>, val controlEnabled: Boolean, val con
     val hasControl: Boolean get() = "control" in scopes
 }
 data class TaskSummary(val id: String, val title: String, val evidenceState: String, val updatedAt: String)
+/** E5.5: una aprobacion pendiente, con su detalle (sin rutas locales ni secretos: los saca la PC). `canApprove` lo
+ *  decide la PC (lista blanca); rechazar se puede siempre. */
+data class ApprovalView(val id: String, val source: String, val kind: String, val title: String, val detail: String,
+                        val canApprove: Boolean, val onlyAtPc: String?)
+
 /** E5.4: un criterio con su procedimiento ya en texto (comando, diagnosticos o instrucciones, limpios en la PC). */
 data class CriterionView(val id: String, val text: String, val required: Boolean, val procedure: String)
 /** E5.4: una ejecucion de la tarea: cambios (archivos relativos al workspace) y resultados (consumo, errores, notas). */
@@ -125,6 +130,11 @@ object RemoteSession {
     val live: StateFlow<Map<String, LiveTurn>> = _live
     private val _approvals = MutableStateFlow<Map<String, String>>(emptyMap())
     val approvals: StateFlow<Map<String, String>> = _approvals
+    /** E5.5: las pendientes de cada chat con su detalle (solo con control) y las que se estan respondiendo. */
+    private val _pendingApprovals = MutableStateFlow<Map<String, List<ApprovalView>>>(emptyMap())
+    val pendingApprovals: StateFlow<Map<String, List<ApprovalView>>> = _pendingApprovals
+    private val _answering = MutableStateFlow<Set<String>>(emptySet())
+    val answering: StateFlow<Set<String>> = _answering
     private val _flags = MutableStateFlow<Map<String, String>>(emptyMap())
     val flags: StateFlow<Map<String, String>> = _flags
     private val _keyProtection = MutableStateFlow<String?>(null)
@@ -421,6 +431,7 @@ object RemoteSession {
                     "turn/completed", "turn/cancelled" -> {
                         scheduleRefresh()
                         _approvals.value = _approvals.value - chatId
+                        _pendingApprovals.value = _pendingApprovals.value - chatId
                         current.copy(running = false, status = if (method == "turn/cancelled") "Cancelado en la PC" else null)
                     }
                     // E1.3/E5.3: el fin de la ejecucion lo anuncia main para todos los motores (tambien si fallo).
@@ -429,7 +440,14 @@ object RemoteSession {
                         current.copy(running = false, status = if (params?.optString("lifecycle") == "fallido") "Terminó con error en la PC" else current.status)
                     }
                     "error" -> current.copy(status = "Error en la PC: ${params?.optString("error").orEmpty().take(200)}")
-                    else -> current
+                    else -> {
+                        // E5.5: un pedido de Codex (la PC solo manda que existe): con control, se pide la lista.
+                        if (payload?.optString("kind") == "serverRequest") {
+                            _approvals.value = _approvals.value + (chatId to payload.optString("title"))
+                            refreshApprovalsAsync(chatId)
+                        }
+                        current
+                    }
                 }
                 _live.value = _live.value + (chatId to updated)
             }
@@ -441,6 +459,12 @@ object RemoteSession {
             }
             "agent:toolApproval" -> if (chatId != null) {
                 _approvals.value = _approvals.value + (chatId to payload?.optString("title").orEmpty())
+                refreshApprovalsAsync(chatId)
+            }
+            // E5.5: una dejo de estar pendiente (la respondio la PC o este telefono, o se anulo).
+            "agent:toolApprovalResolved", "agent:serverRequestResolved" -> if (chatId != null) {
+                _approvals.value = _approvals.value - chatId
+                refreshApprovalsAsync(chatId)
             }
             "agent:computerUse", "agent:browserControl", "agent:planMode", "agent:toolTrust" -> if (chatId != null) {
                 val active = payload?.optBoolean("active") ?: payload?.optBoolean("enabled") ?: false
@@ -468,7 +492,7 @@ object RemoteSession {
         stopStream()
         store.clear()
         _chats.value = emptyList(); _messages.value = emptyMap(); _activity.value = emptyMap(); _live.value = emptyMap()
-        _approvals.value = emptyMap(); _flags.value = emptyMap(); _projects.value = emptyList(); _outbox.value = emptyList()
+        _approvals.value = emptyMap(); _pendingApprovals.value = emptyMap(); _answering.value = emptySet(); _flags.value = emptyMap(); _projects.value = emptyList(); _outbox.value = emptyList()
         clearControlState()
         _phase.value = Phase.Unpaired
     }
@@ -962,6 +986,84 @@ object RemoteSession {
         if (endedAt == null) return "en curso"
         val seconds = runCatching { ((Instant.parse(endedAt).toEpochMilli() - Instant.parse(startedAt).toEpochMilli()) / 1000).coerceAtLeast(0) }.getOrNull() ?: return "—"
         return if (seconds < 60) "$seconds s" else "${seconds / 60} min ${seconds % 60} s"
+    }
+
+    // ---------------------------------------------------------------- E5.5: aprobaciones
+    /** GET /api/v1/chats/:id/approvals: solo con control (sin control la PC responde 403 y queda el titulo del stream). */
+    fun refreshApprovalsAsync(chatId: String) {
+        if (_me.value?.hasControl != true) return
+        scope.launch {
+            try {
+                val transport = transport() ?: return@launch
+                val token = store.token() ?: return@launch
+                val (code, text) = transport.request("GET", "/api/v1/chats/" + URLEncoder.encode(chatId, "UTF-8") + "/approvals", auth(token))
+                if (code == 401) { onRevoked(); return@launch }
+                if (code == 403) { _pendingApprovals.value = _pendingApprovals.value - chatId; return@launch }
+                if (code != 200) { Log.w(TAG, "APROBACIONES: HTTP $code"); return@launch }
+                val list = JSONObject(text).optJSONArray("approvals").objects().map { a ->
+                    ApprovalView(a.optString("id"), a.optString("source"), a.optString("kind"), a.optString("title"), a.optString("detail"),
+                        a.optBoolean("canApprove"), a.textOrNull("onlyAtPc"))
+                }
+                _pendingApprovals.value = if (list.isEmpty()) _pendingApprovals.value - chatId else _pendingApprovals.value + (chatId to list)
+                if (list.isEmpty()) _approvals.value = _approvals.value - chatId
+                Log.i(TAG, "APROBACIONES: chat=$chatId ${list.size} pendiente(s): ${list.joinToString { "${it.kind}/${if (it.canApprove) "aprobable" else "solo-rechazar"}" }}")
+            } catch (e: Exception) {
+                Log.w(TAG, "APROBACIONES fallo: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+    }
+
+    /** Responder una aprobacion. Va firmada; la PC nunca activa la confianza de sesion por la red. Una respuesta perdida
+     *  se puede repetir: la PC devuelve lo que paso, no la responde dos veces. */
+    fun answerApproval(chatId: String, approval: ApprovalView, approved: Boolean) {
+        if (approval.id in _answering.value) return
+        _answering.value = _answering.value + approval.id
+        setNotice(chatId, if (approved) "Aprobando en la PC…" else "Rechazando en la PC…")
+        scope.launch {
+            try {
+                val transport = transport() ?: return@launch
+                val path = "/api/v1/chats/" + URLEncoder.encode(chatId, "UTF-8") + "/approvals/" + URLEncoder.encode(approval.id, "UTF-8")
+                val body = JSONObject().put("approved", approved).toString()
+                val (code, text) = transport.request("POST", path, signedHeaders("POST", path, body), body)
+                if (BuildConfig.DEBUG && loseNextSendResponse) {
+                    loseNextSendResponse = false
+                    Log.i(TAG, "DEPURACION: la PC respondio HTTP $code a la aprobacion pero se descarta la respuesta")
+                    throw IOException("respuesta descartada (depuracion)")
+                }
+                val error = errorOf(text, code)
+                Log.i(TAG, "APROBAR: chat=$chatId id=${approval.id} tipo=${approval.kind} aprobar=$approved -> HTTP $code${if (code == 200) " duplicado=${runCatching { JSONObject(text).optBoolean("duplicate") }.getOrDefault(false)}" else " ($error)"}")
+                val message = when (code) {
+                    200 -> when {
+                        JSONObject(text).optBoolean("duplicate") -> "La PC ya lo tenía: no se respondió dos veces."
+                        approved -> "Aprobado en la PC."
+                        else -> "Rechazado en la PC."
+                    }
+                    401 -> when (error) {
+                        "unauthorized" -> { onRevoked(); return@launch }
+                        "stale" -> { refreshMe(); "La hora del teléfono no coincidía con la de la PC; ya se ajustó: probá de nuevo." }
+                        else -> "La PC rechazó la firma ($error)."
+                    }
+                    403 -> if (error == "local_presence_required") "Esto se aprueba solo en la PC. Desde acá se puede rechazar."
+                        else { refreshMe(); "Este teléfono ya no tiene control. Pedilo de nuevo." }
+                    404 -> "Esa aprobación ya no está pendiente."
+                    409 -> {
+                        val resolved = runCatching { JSONObject(text).optJSONObject("resolved") }.getOrNull()
+                        val by = if (resolved?.optString("origin") == "phone") "desde un teléfono" else if (resolved?.optString("origin") == "pc") "en la PC" else ""
+                        "Ya estaba respondida${if (by.isEmpty()) "" else " $by"}${resolved?.optString("decision")?.let { if (it.isEmpty()) "" else " ($it)" } ?: ""}."
+                    }
+                    429 -> "Demasiados pedidos seguidos: esperá un minuto."
+                    else -> "La PC respondió HTTP $code."
+                }
+                setNotice(chatId, message)
+            } catch (e: Exception) {
+                Log.w(TAG, "APROBAR fallo: ${e.javaClass.simpleName}: ${e.message}")
+                setNotice(chatId, if (PinnedTransport.isPinMismatch(e)) "El certificado de la PC no coincide: no se envió nada."
+                    else "No se supo la respuesta de la PC. Al actualizar se ve si quedó respondida; repetirlo no la responde dos veces.")
+            } finally {
+                _answering.value = _answering.value - approval.id
+                refreshApprovalsAsync(chatId)
+            }
+        }
     }
 
     // ---------------------------------------------------------------- notificaciones

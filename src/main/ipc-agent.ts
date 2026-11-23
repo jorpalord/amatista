@@ -62,6 +62,7 @@ import {
   panelToChatId,
   resolveChatIdForPanel,
   resolveToolApproval,
+  answerServerRequest,
   requestHardToolApproval,
   requestRecipeRunApproval,
   requestSessionToolApproval,
@@ -93,7 +94,7 @@ import type { ExecuteContext } from './tool-registry'
 import { listComposedToolDefinitions } from './composed-tools'
 import type { ChatAttachment, ConversationMessage, EngineIdentity, RunError, RunLifecycle, SandboxMode, TodoList } from '../shared/types'
 import { classifyCodexTurnError, classifyDeepSeekVerdict, RunFailure, runErrorExcerpt, runErrorFrom } from './run-error'
-import { appendRunEvent, beginRun, codexApprovalDecision, endRun, recordApprovalDecided, setRunUsage, setRunWorkspaceSnapshot, waitedSince } from './run-store'
+import { appendRunEvent, beginRun, endRun, setRunUsage, setRunWorkspaceSnapshot } from './run-store'
 import { describeWorkspaceChange, enterWorkspace, leaveWorkspace, takeWorkspaceSnapshot } from './workspace-snapshot'
 import type { WorkspaceSnapshot } from '../shared/types'
 import { usageFromAntigravityEnvelope, usageFromApiResult, usageFromClaudeResult, usageFromCodexTurn, usageFromDeepSeekRounds } from './usage'
@@ -210,7 +211,7 @@ export function buildSessionToolContext(chatId: string, session: SessionRuntimeS
     workspace: session.activeWorkspace!,
     sandbox: session.sandbox,
     sessionId: chatId,
-    confirm: (title, detail) => requestSessionToolApproval(chatId, title, detail),
+    confirm: (title, detail, options) => requestSessionToolApproval(chatId, title, detail, options),
     hardConfirm: (title, detail) => requestHardToolApproval(chatId, title, detail),
     ...(isQChat(chatId) ? { assistantRole: 'q' as const, qWorkshop: qWorkshopAccess() } : {}),
     computerUseActive: session.computerUseActive,
@@ -1499,7 +1500,7 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
         // este chat AHORA (session.visiblePanelId, ver
         // requestSessionToolApproval()/sendToChatWindow() en
         // runtime-state.ts) -- se bufferiza si ninguno lo muestra.
-        confirm: (title, detail) => requestSessionToolApproval(chatId, title, detail),
+        confirm: (title, detail, options) => requestSessionToolApproval(chatId, title, detail, options),
         // read_document (paginas PDF escaneadas): declara si ESTE
         // runtime puede recibir la imagen en un tool_result (hoy solo
         // anthropic-api) -- sin esto, foundry/gemini-api/openai-chat
@@ -1912,20 +1913,12 @@ export function registerAgentIpc(): void {
   })
 
   ipcMain.handle('agent:reply', (_event, payload: { panelId: string; requestId: number | string; result: unknown }) => {
-    const session = getSession(resolveChatIdForPanel(payload.panelId))
+    const chatId = resolveChatIdForPanel(payload.panelId)
+    const session = getSession(chatId)
     if (!session.codexClient) throw new Error('Codex no esta conectado.')
-    session.codexClient.respondToServerRequest(payload.requestId, payload.result)
-    // E2.4 (contrato E2 §4.2): la respuesta del humano a un pedido de Codex, con su tipo y origen.
-    const pending = session.pendingServerRequests.get(String(payload.requestId))
-    recordApprovalDecided(resolveChatIdForPanel(payload.panelId), {
-      approvalId: String(payload.requestId),
-      kind: 'codex-server-request',
-      title: pending?.method ?? 'server/request',
-      ...codexApprovalDecision(payload.result),
-      origin: 'pc',
-      waitedMs: waitedSince(pending?.requestedAt)
-    })
-    session.pendingServerRequests.delete(String(payload.requestId)) // E1.5
+    // E5.5: la misma respuesta que usa el telefono (answerServerRequest). Un pedido que ya no esta pendiente (lo
+    // respondio el telefono) no se manda dos veces.
+    if (!answerServerRequest(chatId, String(payload.requestId), payload.result, 'pc')) return { success: false }
     return { success: true }
   })
 

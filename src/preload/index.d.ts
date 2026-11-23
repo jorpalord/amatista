@@ -109,6 +109,10 @@ interface PanelApi {
 
   onToolApprovalRequest(callback: (request: ToolApprovalRequest) => void): () => void
   respondToolApproval(id: string, approved: boolean, trust?: boolean): Promise<{ success: boolean; trustIgnored?: boolean }>
+  /** E5.5: una aprobacion dejo de estar pendiente (la respondio la PC, el telefono o se anulo). */
+  onToolApprovalResolved(callback: (event: { id: string; approved: boolean; origin: string }) => void): () => void
+  /** E5.5: un pedido de Codex dejo de estar pendiente. */
+  onServerRequestResolved(callback: (event: { requestId: string; origin: string }) => void): () => void
   onToolTrustChanged(callback: (state: { active: boolean }) => void): () => void
   disableToolTrust(): Promise<{ success: boolean }>
 

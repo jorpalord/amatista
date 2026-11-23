@@ -127,6 +127,13 @@ function forPanel(panelId: string) {
     respondToolApproval: (id: string, approved: boolean, trust?: boolean): Promise<{ success: boolean; trustIgnored?: boolean }> =>
       ipcRenderer.invoke('agent:toolApproval:respond', { panelId, id, approved, trust }),
 
+    // E5.5: una aprobacion o un pedido de Codex dejo de estar pendiente (por ejemplo, lo respondio el telefono).
+    onToolApprovalResolved: (callback: (event: { id: string; approved: boolean; origin: string }) => void) =>
+      filteredListener('agent:toolApprovalResolved', callback),
+
+    onServerRequestResolved: (callback: (event: { requestId: string; origin: string }) => void) =>
+      filteredListener('agent:serverRequestResolved', callback),
+
     onToolTrustChanged: (callback: (state: { active: boolean }) => void) =>
       filteredListener('agent:toolTrust', callback),
 

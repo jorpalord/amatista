@@ -553,6 +553,12 @@ export interface StoredTaskCheck {
  *  crear recetas). Solo 'session' puede activar la confianza de sesion, y lo hace cumplir main. */
 export type ToolApprovalKind = 'session' | 'recipe-run' | 'hard'
 
+/** E5.5 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.4): que puede hacer el telefono con una aprobacion
+ *  pendiente. 'approve' = aprobarla o rechazarla; 'reject-only' = solo rechazarla (aprobar exige estar en la PC).
+ *  Lo decide el punto donde se pide la aprobacion (lista blanca); si no dice nada, 'reject-only'. */
+export type RemoteApprovalPolicy = 'approve' | 'reject-only'
+export interface ApprovalRequestOptions { remote?: 'approve' }
+
 /** E2.4 (docs/_arch/evolucion/CONTRACT_E2_TAREAS_CON_EVIDENCIA.md §4.2): decisiones humanas registradas. Ademas de los
  *  tipos de E5.0, los pedidos de Codex (`serverRequest`: comandos, cambios, permisos). */
 export type RecordedApprovalKind = ToolApprovalKind | 'codex-server-request'

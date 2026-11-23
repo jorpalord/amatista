@@ -1,17 +1,18 @@
-# Prueba con un teléfono físico (E5.1, y lo nuevo de E5.2, E5.3 y E5.4)
+# Prueba con un teléfono físico (E5.1, y lo nuevo de E5.2 a E5.5)
 
-Fecha: 2026-11-22 (Partes C y D: 2026-11-23). Es la prueba que el emulador no puede hacer. La hacés vos, con tu teléfono Android (8.0 o más nuevo) y tu PC en la **misma red Wi-Fi**.
+Fecha: 2026-11-22 (Partes C, D y E: 2026-11-23). Es la prueba que el emulador no puede hacer. La hacés vos, con tu teléfono Android (8.0 o más nuevo) y tu PC en la **misma red Wi-Fi**.
 
 - **Parte A (E5.1):** valida el acceso remoto de solo lectura. Sirve tu Amatista instalada de siempre.
 - **Parte B (E5.2):** el control desde el teléfono. Necesita la versión de la rama `experiment/amatista-cubic`, porque todavía no está en `master`.
 - **Parte C (E5.3):** mandar mensajes desde el teléfono. La misma versión de la rama.
 - **Parte D (E5.4):** revisar una tarea desde el teléfono y aceptarla. La misma versión de la rama.
+- **Parte E (E5.5):** responder aprobaciones desde el teléfono. La misma versión de la rama.
 
 Anotá para cada punto "OK" o lo que viste. Si algo falla, una captura del teléfono ayuda.
 
 ## Antes de empezar: instalar la app en el teléfono
 
-El APK de depuración (versión `0.4.0-e54`) está en:
+El APK de depuración (versión `0.5.0-e55`) está en:
 
 `D:\APLICACIONES\universal-agent-studio-v0.4.4\amatista-cubic\android\remote-viewer\app\build\outputs\apk\debug\app-debug.apk`
 
@@ -23,7 +24,7 @@ Dos formas de instalarlo:
 & "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r "D:\APLICACIONES\universal-agent-studio-v0.4.4\amatista-cubic\android\remote-viewer\app\build\outputs\apk\debug\app-debug.apk"
 ```
 
-Si ya tenías una versión anterior (`0.1.0-f0`, `0.2.0-e52` o `0.3.0-e53`), se actualiza y conserva el emparejamiento.
+Si ya tenías una versión anterior (`0.1.0-f0`, `0.2.0-e52`, `0.3.0-e53` o `0.4.0-e54`), se actualiza y conserva el emparejamiento.
 
 ## Parte A — E5.1: el acceso remoto de solo lectura en un teléfono real
 
@@ -83,6 +84,19 @@ Con el mismo perfil de prueba y el teléfono **con control** (B3). Antes, en la 
 | D5 | **El trabajo cambia mientras mirás.** En otra tarea, abrila en el teléfono; en la PC, cambiá algo (otro turno que toque un archivo, o corré de nuevo sus comprobaciones). Recién ahí tocá **Aceptar** en el teléfono. | Dice que el trabajo o su estado cambiaron, **no la acepta** y la vuelve a cargar. |
 | D6 | **Corte justo al aceptar.** Tocá **Aceptar** y apagá el Wi-Fi enseguida; prendelo a los 10 s y tocá **Actualizar**. | Si llegó, se ve aceptada **una sola vez** (en la PC, una sola nota "Aceptada desde el telefono «…»"). Si no llegó, sigue sin aceptar y se puede volver a intentar. |
 
+## Parte E — E5.5: responder aprobaciones desde el teléfono
+
+Con el mismo perfil de prueba y el teléfono **con control** (B3), en un chat conectado con un modelo que use herramientas y el modo de permisos de siempre (no "Acceso completo", que aprueba solo, ni "Solo lectura", que rechaza solo).
+
+| # | Qué hacer | Qué tiene que pasar |
+|---|---|---|
+| E1 | **Una blanda.** Desde el teléfono (o la PC), pedí algo que escriba un archivo del proyecto ("creá notas.txt con…"). | La PC muestra su diálogo de siempre. En el teléfono, en ese chat, aparece "Pide aprobación" con el título ("Escribir archivo: …"), **Aprobar** y **Rechazar**; "Ver detalle" muestra el cambio, sin rutas de tu PC ni claves. |
+| E2 | **Aprobar desde el teléfono.** Tocá **Aprobar**. | El diálogo de la PC **se cierra solo**, el archivo se escribe y el agente sigue. La PC muestra "📱 «…» aprobó «…» en «…»". La confianza de sesión no se activa (la PC no deja de preguntar). |
+| E3 | **Un comando.** Pedí algo que corra un comando ("corré npm test"). | En el teléfono la tarjeta dice "Comandos, herramientas del sistema y de servidores MCP: se aprueban solo en la PC" y **no** hay **Aprobar**; solo **Rechazar**. |
+| E4 | **Rechazar desde el teléfono.** Tocá **Rechazar**. | El diálogo de la PC se cierra, el comando **no** corre y el agente recibe el rechazo. |
+| E5 | **La responde la PC.** Con una aprobación pendiente en los dos, respondela en la PC. | En el teléfono la tarjeta desaparece sola. |
+| E6 | **Corte justo al responder.** Tocá **Aprobar** y apagá el Wi-Fi enseguida; prendelo a los 10 s. | Queda respondida **una sola vez**. Si tocás de nuevo, el teléfono dice que ya estaba respondida. |
+
 Al terminar, podés borrar la carpeta del perfil de prueba (`D:\AMATISTA-prueba-telefono`).
 
 ## Qué se prueba acá y no en el emulador
@@ -95,3 +109,4 @@ Al terminar, podés borrar la carpeta del perfil de prueba (`D:\AMATISTA-prueba-
 - **Mandar con un modelo real y un corte de Wi-Fi real** (C3, C5 y C6). En el emulador el corte se simuló sacando el túnel de `adb`, y "la respuesta se perdió" con un modo de depuración.
 - **Revisar las salidas de tus propias comprobaciones** (D3): en el emulador se revisaron salidas preparadas, con rutas y secretos sembrados. Si en tu salida ves una ruta de tu PC o algo que parece una clave, anotalo con una captura.
 - **Aceptar con un corte de Wi-Fi real** (D6). En el emulador, "la respuesta se perdió" con un modo de depuración.
+- **Responder aprobaciones de un modelo real** (E1 a E6): en el emulador las pidió un modelo falso con herramientas reales. Una aprobación de **Codex** no se probó con Codex de verdad.

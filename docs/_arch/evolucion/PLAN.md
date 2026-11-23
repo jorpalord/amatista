@@ -57,7 +57,7 @@ Disciplina de cada incremento (de la ruta): **hallazgo o necesidad → contrato 
 
 ### Bloque 5 — control remoto y procedimientos
 
-Después de los bloques 1 y 2 y de `E5.1`: `E5.2` → `E5.3` → `E5.4` → `E5.5` → `E5.6`. **`E5.2` hecho en la rama `experiment/amatista-cubic`** (2026-11-22; lo necesitan X2 y VZ4 del espacio cúbico, por decisión del usuario), antes de `E5.1`: la prueba con el teléfono físico la hace el usuario con la guía nueva, que ya incluye lo de `E5.2`. **`E5.3` también hecho en esa rama** (2026-11-23): mandar mensajes desde el teléfono, idempotente por `clientRequestId`; la guía suma su Parte C. **`E5.4` también** (2026-11-23): revisar desde el teléfono los cambios, las comprobaciones y los resultados de una tarea, sin rutas locales ni secretos, y aceptarla sobre la versión revisada; la guía suma su Parte D. Sigue `E5.5`, que necesita las decisiones 10 y 11 de §4.
+Después de los bloques 1 y 2 y de `E5.1`: `E5.2` → `E5.3` → `E5.4` → `E5.5` → `E5.6`. **`E5.2` hecho en la rama `experiment/amatista-cubic`** (2026-11-22; lo necesitan X2 y VZ4 del espacio cúbico, por decisión del usuario), antes de `E5.1`: la prueba con el teléfono físico la hace el usuario con la guía nueva, que ya incluye lo de `E5.2`. **`E5.3` también hecho en esa rama** (2026-11-23): mandar mensajes desde el teléfono, idempotente por `clientRequestId`; la guía suma su Parte C. **`E5.4` también** (2026-11-23): revisar desde el teléfono los cambios, las comprobaciones y los resultados de una tarea, sin rutas locales ni secretos, y aceptarla sobre la versión revisada; la guía suma su Parte D. **`E5.5` también** (2026-11-23), con las decisiones 10 y 11 tomadas: el teléfono aprueba solo las aprobaciones blandas de una lista blanca y rechaza cualquiera; nunca activa la confianza de sesión. La guía suma su Parte E. Sigue `E5.6`.
 
 ## 4. Decisiones abiertas del usuario (consolidadas)
 
@@ -72,8 +72,8 @@ Después de los bloques 1 y 2 y de `E5.1`: `E5.2` → `E5.3` → `E5.4` → `E5.
 | 7 | Sandbox de implementadores CLI en worktrees | E3 §6.3 | Forzar `workspace-write` |
 | 8 | Tareas del experimento | E4 §5.1 | 5 tareas reales en copias temporales |
 | 9 | Política al alcanzar un presupuesto | E4 §5.2 | Pausar |
-| 10 | `run_command` desde el teléfono | E5 §5.1 | Tratarlo como aprobación dura |
-| 11 | Rechazar aprobaciones duras desde el teléfono | E5 §5.2 | Permitido |
+| 10 | `run_command` desde el teléfono | E5 §5.1 | Tratarlo como aprobación dura — **decidido: así** (2026-11-23) |
+| 11 | Rechazar aprobaciones duras desde el teléfono | E5 §5.2 | Permitido — **decidido: permitido** (2026-11-23) |
 | 12 | Pánico remoto | E5 §5.4 | Sí |
 
 ## 5. Primer paso recomendado
