@@ -11,15 +11,20 @@
 // telefono conectado -- asi un turno que corre sin ningun panel ni telefono mirando queda disponible para
 // reanudar con Last-Event-ID (hueco "mensajes no guardados" de F0: los guarda el renderer, no el motor).
 import { getChatTitle } from './chat-store'
+import type { StoredChatMessage } from '../shared/types'
 
-/** Los 6 canales de sesion que salen por sendToChatWindow() -- lista BLANCA: cualquier otro no se reenvia. */
+/** Los canales de sesion que salen por sendToChatWindow() -- lista BLANCA: cualquier otro no se reenvia.
+ *  E5.3: `chat:incomingMessage` (un mensaje que guardo main: el del telefono, el de otro chat) con la misma proyeccion
+ *  que GET /api/v0/chats: el telefono ve su mensaje en el chat sin esperar a recargar la foto. */
+export const INCOMING_MESSAGE_CHANNEL = 'chat:incomingMessage'
 export const REMOTE_CHANNELS: ReadonlySet<string> = new Set([
   'agent:event',
   'agent:toolApproval',
   'agent:planMode',
   'agent:toolTrust',
   'agent:computerUse',
-  'agent:browserControl'
+  'agent:browserControl',
+  INCOMING_MESSAGE_CHANNEL
 ])
 /** Actividad en 2do plano calculada para el telefono (TODO chat con turno en vuelo, este o no en un panel). */
 export const ACTIVITY_CHANNEL = 'remote:activity'
@@ -64,12 +69,25 @@ function sanitize(value: unknown, depth: number): unknown {
   }
   return value
 }
+/** Un mensaje guardado, para el telefono: sin rutas locales ni contenido de adjuntos (solo nombre, tipo y tamano). */
+export function projectStoredMessage(m: StoredChatMessage): Record<string, unknown> {
+  return {
+    id: m.id, chatId: m.chatId, role: m.role, text: m.text, createdAt: m.createdAt, providerId: m.providerId, modelId: m.modelId,
+    runtime: m.runtime, toolSteps: m.toolSteps,
+    crossWindow: m.crossWindow
+      ? { direction: m.crossWindow.direction, windowLabel: m.crossWindow.windowLabel, ...(m.crossWindow.source ? { source: m.crossWindow.source } : {}) }
+      : undefined,
+    attachments: m.attachments?.map(a => ({ id: a.id, name: a.name, mimeType: a.mimeType, size: a.size, kind: a.kind, origin: a.origin }))
+  }
+}
+
 /** Aprobacion pendiente: SOLO el titulo completo (decision del usuario), sin id de respuesta ni detalle.
  *  E5.0: los pedidos de Codex (`serverRequest`: aprobaciones de comandos/cambios, elicitaciones) viajan como
  *  `agent:event` y antes pasaban con su `id` y sus `params` (el comando, por ejemplo) -- se reducen al mismo
  *  criterio: que existe un pedido pendiente y de que tipo, sin id ni detalle. Se responden solo en la PC. */
 export function projectForRemote(channel: string, payload: Record<string, unknown>): unknown {
   if (channel === 'agent:toolApproval') return { title: typeof payload.title === 'string' ? payload.title : '' }
+  if (channel === INCOMING_MESSAGE_CHANNEL) return sanitize(projectStoredMessage(payload as unknown as StoredChatMessage), 0)
   if (channel === 'agent:event' && payload.kind === 'serverRequest') {
     const method = typeof payload.method === 'string' ? payload.method : 'server/request'
     return {

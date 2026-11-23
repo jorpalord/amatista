@@ -31,6 +31,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -41,6 +42,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -94,6 +96,11 @@ class MainActivity : ComponentActivity() {
             text?.let { onQrText(it) }
         }
         intent.getStringExtra("qr_text")?.let { onQrText(it) }
+        // E5.3: la proxima respuesta a un envio se pierde (como un corte justo despues de que la PC lo recibio).
+        if (intent.getBooleanExtra("lose_next_send_response", false)) {
+            RemoteSession.loseNextSendResponse = true
+            Log.i(TAG, "DEPURACION: la proxima respuesta a un envio se va a descartar")
+        }
     }
 }
 
@@ -118,7 +125,7 @@ private fun PairScreen(phase: Phase, onQrText: (String) -> Unit) {
     }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("Amatista", style = MaterialTheme.typography.headlineMedium)
-        Text("Ver los chats de tu PC desde el teléfono. Al emparejar es solo lectura; detener un turno es un permiso aparte, que se pide después y se confirma en la PC.", color = Color(0xFFB0B0B0))
+        Text("Ver los chats de tu PC desde el teléfono. Al emparejar es solo lectura; mandar mensajes y detener un turno es un permiso aparte, que se pide después y se confirma en la PC.", color = Color(0xFFB0B0B0))
         when (phase) {
             is Phase.Verifying -> Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.padding(end = 12.dp)); Text(phase.detail)
@@ -181,7 +188,7 @@ private fun ControlCard() {
     Column(Modifier.fillMaxWidth().padding(top = 8.dp).background(Color(0xFF2B2420), RoundedCornerShape(10.dp)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         when {
             info.hasControl -> {
-                Text("Control activo: podés detener turnos desde acá.", color = Color(0xFFE8B9A4))
+                Text("Control activo: podés mandar mensajes a un chat conectado y detener turnos desde acá.", color = Color(0xFFE8B9A4))
                 Text("Vence el ${info.controlExpiresAt?.take(10) ?: "?"} si no se usa · firma: ${info.keyProtection ?: "?"}", color = Color(0xFF9E9E9E), fontSize = 12.sp)
             }
             !info.controlEnabled -> Text(
@@ -202,7 +209,7 @@ private fun ControlCard() {
                     TextButton(onClick = { RemoteSession.resetControlError() }) { Text("Volver a intentar") }
                 }
                 ControlPhase.Idle -> {
-                    Text("Con control podés detener un turno en curso. Se confirma en la PC con 6 dígitos y cada pedido va firmado con una clave que no sale del teléfono.", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+                    Text("Con control podés mandar mensajes a un chat conectado en la PC y detener un turno en curso. Se confirma en la PC con 6 dígitos y cada pedido va firmado con una clave que no sale del teléfono.", color = Color(0xFF9E9E9E), fontSize = 12.sp)
                     OutlinedButton(onClick = { RemoteSession.requestControl() }, modifier = Modifier.fillMaxWidth()) { Text("Pedir control") }
                 }
             }
@@ -336,9 +343,14 @@ private fun ChatScreen(chatId: String, onBack: () -> Unit) {
     val activity by RemoteSession.activity.collectAsState()
     val me by RemoteSession.me.collectAsState()
     val notices by RemoteSession.notices.collectAsState()
+    val outbox by RemoteSession.outbox.collectAsState()
+    val link by RemoteSession.link.collectAsState()
     val chat = chats.firstOrNull { it.id == chatId }
     val list = messages[chatId].orEmpty()
     val turn = live[chatId]
+    val pending = outbox.filter { it.chatId == chatId }
+    var draft by rememberSaveable(chatId) { mutableStateOf("") }
+    LaunchedEffect(chatId) { RemoteSession.refreshChatsAsync() } // conectado o no, al dia
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("← Chats") }
@@ -353,7 +365,23 @@ private fun ChatScreen(chatId: String, onBack: () -> Unit) {
         }
         notices[chatId]?.let { Text(it, color = Color(0xFFE8B9A4), fontSize = 13.sp) }
         LazyColumn(Modifier.weight(1f).padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(list, key = { it.id }) { message -> MessageBubble(message.role, message.text, message.attachments) }
+            items(list, key = { it.id }) { message -> MessageBubble(message.role, message.text, message.attachments, message.fromPhone) }
+            // E5.3: lo escrito aca que la PC todavia no acepto (mismo id en cada reintento).
+            items(pending, key = { "outbox-" + it.clientRequestId }) { item ->
+                Column(Modifier.fillMaxWidth().background(Color(0xFF26303A), RoundedCornerShape(10.dp)).padding(10.dp)) {
+                    Text("Vos · desde este teléfono", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+                    Text(item.text)
+                    if (item.failed) {
+                        Text(item.error ?: "La PC no lo mandó.", color = Color(0xFFFF8A80), fontSize = 12.sp)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { RemoteSession.retrySend(item.clientRequestId) }) { Text("Reintentar") }
+                            TextButton(onClick = { RemoteSession.discardSend(item.clientRequestId) }) { Text("Descartar") }
+                        }
+                    } else {
+                        Text(if (item.waitingNetwork || link != LinkState.CONNECTED) "Pendiente: se manda solo al volver la conexión." else "Enviando…", color = Color(0xFFC5935F), fontSize = 12.sp)
+                    }
+                }
+            }
             if (turn != null && (turn.running || turn.text.isNotEmpty())) {
                 item(key = "live") {
                     Column(Modifier.fillMaxWidth().background(Color(0xFF2B2520), RoundedCornerShape(10.dp)).padding(10.dp)) {
@@ -364,14 +392,48 @@ private fun ChatScreen(chatId: String, onBack: () -> Unit) {
                 }
             }
         }
+        // E5.3: escribir en el chat, solo con control. La PC usa el modelo y el historial de ese chat.
+        if (me?.hasControl == true) {
+            val connected = chat?.connected == true
+            val busy = activity[chatId] != null
+            val waiting = pending.any { !it.failed }
+            val hint = when {
+                !connected -> "Este chat no está conectado en la PC: para escribirle, conectalo allá."
+                busy -> "Trabajando en la PC: podés escribir cuando termine."
+                waiting -> "Esperando que la PC acepte el mensaje anterior."
+                else -> null
+            }
+            hint?.let { Text(it, color = Color(0xFF9E9E9E), fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp)) }
+            if (!connected) TextButton(onClick = { RemoteSession.refreshChatsAsync() }) { Text("Actualizar") }
+            Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it.take(RemoteSession.MAX_MESSAGE_CHARS) },
+                    label = { Text("Mensaje para la PC") },
+                    modifier = Modifier.weight(1f),
+                    maxLines = 4
+                )
+                Button(
+                    onClick = { RemoteSession.sendMessage(chatId, draft); draft = "" },
+                    enabled = draft.isNotBlank() && connected && !busy && !waiting,
+                    modifier = Modifier.padding(start = 8.dp)
+                ) { Text("Enviar") }
+            }
+        }
     }
 }
 
 @Composable
-private fun MessageBubble(role: String, text: String, attachments: List<String>) {
+private fun MessageBubble(role: String, text: String, attachments: List<String>, fromPhone: String? = null) {
     val mine = role == "user"
     Column(Modifier.fillMaxWidth().background(if (mine) Color(0xFF26303A) else Color(0xFF242424), RoundedCornerShape(10.dp)).padding(10.dp)) {
-        Text(if (mine) "Vos" else if (role == "assistant") "Amatista" else role, color = Color(0xFF9E9E9E), fontSize = 12.sp)
+        val who = when {
+            mine && fromPhone != null -> "Vos · desde el teléfono «$fromPhone»"
+            mine -> "Vos"
+            role == "assistant" -> "Amatista"
+            else -> role
+        }
+        Text(who, color = Color(0xFF9E9E9E), fontSize = 12.sp)
         Text(text)
         if (attachments.isNotEmpty()) Text("Adjuntos: ${attachments.joinToString(", ")}", color = Color(0xFF9E9E9E), fontSize = 12.sp)
     }

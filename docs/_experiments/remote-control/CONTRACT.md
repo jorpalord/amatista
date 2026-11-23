@@ -559,6 +559,13 @@ El control desde el teléfono empezó con E5.2, en la rama `experiment/amatista-
 - Lo nuevo: el scope `control`, con un segundo consentimiento local, la clave de firma del Keystore (la "alternativa más fuerte" de §4.2, para el control) y la confirmación con 6 dígitos en la PC; cancelar el turno en curso por su `runId`; tareas de solo lectura; rutas `/api/v1`.
 - La app de Android pasa a `0.2.0-e52`. La prueba con un teléfono físico (§9.6) tiene guía: [PRUEBA_TELEFONO_FISICO.md](PRUEBA_TELEFONO_FISICO.md).
 
+## 11. E5.3: mandar mensajes (2026-11-23)
+
+Contrato y verificación: `docs/_arch/CONTRACT.md` → "E5.3".
+- Lo de F0 que cambia: `GET /api/v0/chats` agrega `connected` por chat y la marca de los mensajes que mandó un teléfono; el stream agrega `chat:incomingMessage` (un mensaje que guardó main), con la misma proyección que la foto.
+- Lo nuevo: `POST /api/v1/chats/:chatId/messages`, con control y firma, solo a un chat conectado y libre; proveedor, modelo, sandbox, esfuerzo e historial salen de la sesión. Idempotente por `clientRequestId`: el teléfono guarda cada mensaje cifrado con su id antes de mandarlo y lo repite al reintentar.
+- La app de Android pasa a `0.3.0-e53`. La guía suma la Parte C.
+
 ## Fuentes
 
 - Código: `master` @ `4996703`, citado por archivo y línea.

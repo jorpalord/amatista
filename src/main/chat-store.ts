@@ -308,7 +308,8 @@ function parseCrossWindow(value: string | null): CrossWindowMeta | undefined {
       direction,
       windowLabel,
       providerType: typeof record.providerType === 'string' ? record.providerType as CrossWindowMeta['providerType'] : undefined,
-      ...(typeof record.chatId === 'string' && record.chatId ? { chatId: record.chatId } : {})
+      ...(typeof record.chatId === 'string' && record.chatId ? { chatId: record.chatId } : {}),
+      ...(record.source === 'phone' ? { source: 'phone' as const } : {}) // E5.3
     }
   } catch {
     return undefined

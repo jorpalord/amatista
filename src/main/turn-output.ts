@@ -169,10 +169,11 @@ export function persistSystemNotice(chatId: string | null, text: string): string
 }
 
 /** Turno que inicia main (send_to_window, parallel_ask): el pedido queda como mensaje de usuario del chat destino,
- *  con la marca de que llego de otro chat. Antes ese pedido no se guardaba en ningun lado. */
-export function persistInjectedUserMessage(chatId: string | null, text: string, fromLabel: string): ReturnType<typeof saveChatMessage> | null {
+ *  con la marca de que llego de otro chat. Antes ese pedido no se guardaba en ningun lado.
+ *  E5.3: `source: 'phone'` = lo mando un telefono emparejado (`fromLabel` es su nombre). */
+export function persistInjectedUserMessage(chatId: string | null, text: string, fromLabel: string, source?: 'phone'): ReturnType<typeof saveChatMessage> | null {
   if (!chatId || !text.trim()) return null
-  const crossWindow: CrossWindowMeta = { direction: 'received', windowLabel: fromLabel }
+  const crossWindow: CrossWindowMeta = { direction: 'received', windowLabel: fromLabel, ...(source ? { source } : {}) }
   try {
     return saveChatMessage({ id: `msg_${randomUUID()}`, chatId, role: 'user', text, crossWindow })
   } catch (error) {

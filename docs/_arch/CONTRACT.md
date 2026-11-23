@@ -7230,6 +7230,81 @@ Capturas: [pedido de control en la PC](../_experiments/remote-control/assets/e52
 
 Archivos: `src/main/remote-control.ts` (nuevo), `src/main/remote-devices.ts`, `src/main/remote-server.ts`, `src/main/remote-observers.ts`, `src/main/ipc-remote-access.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/shared/types.ts`, `src/renderer/src/App.tsx`, `main.css`, `tests/regression/remote-control.test.ts` (nuevo); Android: `SecureStore.kt`, `RemoteSession.kt`, `MainActivity.kt`, `app/build.gradle.kts`.
 
+## E5.3 — Mandar mensajes desde el teléfono, idempotente por clientRequestId (rama experiment/amatista-cubic)
+
+Segundo incremento del bloque 5 (`docs/_arch/evolucion/PLAN.md`), en la rama `experiment/amatista-cubic`, como E5.2: lo necesita la voz en visores (VZ4) para mandar mensajes. Contrato: `evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md` §3.3 y §4. Prueba del contrato: **una reconexión del teléfono no repite el envío** (idempotencia por `clientRequestId`).
+
+**"Responder consultas del agente"** (el otro nombre de E5.3 en la ruta): en Amatista el agente pregunta en el texto de su respuesta; no hay una herramienta de preguntas. Responderle es mandar un mensaje al mismo chat, con esta misma ruta. Los pedidos de Codex (`serverRequest`, incluidas las elicitaciones) son aprobaciones: quedan para E5.5.
+
+**Contrato:**
+- **Ruta:** `POST /api/v1/chats/:chatId/messages {text, clientRequestId}`. Exige el scope `control` y la firma del Keystore, como Detener (403 sin el scope, 401 sin firma válida). Cuerpo de hasta 32 KB; texto de 1 a 4000 caracteres, recortado. Comparte con Detener el límite de 20 pedidos de control por minuto por teléfono.
+- **Solo a un chat conectado y libre.** Sin agente conectado en la PC: `409 not_connected`. Con un turno en curso: `409 busy`. Chat que no existe: 404. El teléfono no conecta ni elige nada: **proveedor, modelo, sandbox y esfuerzo salen de la sesión**, y el esfuerzo es el del último turno que mandó la PC en ese chat (`lastPcEffort`; el selector vive en el panel). Lo que el cuerpo traiga de más (proveedor, modelo, historial, esfuerzo) se ignora.
+- **El historial sale de lo guardado** (`remoteTurnHistory`): los mensajes del chat en la base, con el mismo tope (500) y el mismo armado que la interfaz de la PC. Nunca lo manda el teléfono.
+- **Main guarda el mensaje** como mensaje de usuario del chat, marcado `crossWindow { direction: 'received', windowLabel: <nombre del teléfono>, source: 'phone' }`, y lo avisa por `chat:incomingMessage`: al panel de la PC (si lo muestra) y al teléfono.
+- **El turno corre con `runTurnForWindow`**, el mismo motor que los turnos de la PC, sin esperarlo (`startTurnFromMain`, `ipc-agent.ts`): los guards se comprueban antes, sincrónicos, y el `runId` de la ejecución que se abre vuelve en la respuesta: `200 {runId, duplicate}`. Con ese `runId` el teléfono puede detenerlo (E5.2).
+- **Idempotencia por `clientRequestId`** (por teléfono). El teléfono crea el id una vez por mensaje (UUID) y lo repite en cada reintento.
+  - Un id ya atendido devuelve la **misma ejecución** con `duplicate: true` y no manda nada de nuevo, aunque el chat siga ocupado justamente por ese turno.
+  - El mismo id con otro texto o en otro chat: `409 request_id_conflict` (la huella es SHA-256 del chat y el texto).
+  - Un rechazo (ocupado, no conectado…) **no** queda registrado: el mismo id se puede volver a intentar.
+  - Lo atendido se guarda en `config/remote-requests.json` (id, chat, `runId`, huella; **nunca el texto**) y en memoria, en el mismo tick en que arranca el turno: un reinicio de la app no lo olvida. Se recuerda 30 días, lo mismo que dura un dispositivo sin conectarse.
+- **Un turno del teléfono que falla** deja el aviso en el chat, como un turno propio de la PC: "ERROR AGENTE: …" guardado, con el mismo id que viaja en el evento `error` (un solo mensaje).
+- **En la PC:**
+  - el mensaje con la marca "📱 <teléfono>";
+  - el panel trata el turno del teléfono como propio desde `run/started` (`source: 'phone'`): vigilancia del turno, botón Detener y cola de mensajes; `run/finished` lo cierra si el modelo falló sin `turn/completed`. Los turnos de la PC no cambian;
+  - una línea por envío ("📱 «…» mandó un mensaje a «…»");
+  - los textos del consentimiento y del pedido de control dicen que con control se pueden mandar mensajes.
+- **Para el teléfono:** `GET /api/v0/chats` agrega `connected` por chat y la marca `source` de cada mensaje; el stream agrega `chat:incomingMessage` con la misma proyección que la foto (sin rutas ni contenido de adjuntos).
+- **Auditoría:** `remote-message` con dispositivo, chat, `clientRequestId`, `runId`, resultado (`started`, `duplicate` o el error) y la cantidad de caracteres. **Nunca el texto**, el token ni la firma.
+- **App de Android** (`0.3.0-e53`):
+  - un campo "Mensaje para la PC" y "Enviar", solo con control, en un chat conectado y libre; si no, dice por qué ("no está conectado en la PC", "Trabajando en la PC", "Esperando que la PC acepte el mensaje anterior");
+  - **bandeja de salida**: el mensaje se guarda cifrado (como el token) **antes** de mandarlo, con su `clientRequestId`. Un corte lo deja pendiente y se reintenta solo, con el mismo id, al reconectar y con espera creciente (2 a 30 s). Un rechazo de la PC lo deja con "Reintentar" (mismo id) y "Descartar";
+  - "Actualizar" y una recarga al abrir el chat: la PC no avisa cuando conecta o desconecta un chat;
+  - el mensaje propio se ve marcado ("Vos · desde el teléfono «…»");
+  - solo en depuración, `--ez lose_next_send_response true` descarta la próxima respuesta, como un corte justo después de que la PC recibió el mensaje.
+- **Invariantes que no cambian** (E5 §3.6): el teléfono nunca aprueba nada, nunca activa la confianza de sesión, nunca arma el control de escritorio ni el navegador, y nunca cuenta como visible. Ninguna ruta llega a `ipcMain`. La auditoría solo crece.
+
+**Encontrado durante la prueba:**
+- **Dos pruebas viejas usaban como ejemplo de "lo que no existe" justo lo que agrega E5.3:** `POST …/messages` en la lista blanca de E5.2 y `chat:incomingMessage` en la de F0. Ahora usan otros que siguen sin existir (`GET …/messages`, `POST …/approvals`, `chat:deleted`), sin aflojar lo que comprueban.
+- **El teléfono no se enteraba de que la PC conectó un chat:** la PC no lo avisa. Se agregaron "Actualizar" y una recarga al abrir el chat; la ruta igual responde 409 si no está conectado.
+- **En el teléfono, la caja "Recién terminado" repetía la respuesta ya guardada.** Pasaba desde F0; con los mensajes del teléfono se notaba más. Al recargar la foto se borra la caja de un turno terminado.
+- **Sin red, el mensaje pendiente decía "Enviando…"** mientras el stream todavía no había notado el corte. Ahora el mensaje recuerda que su último intento no llegó y dice "Pendiente: se manda solo al volver la conexión".
+- **Del kit de prueba:** con un solo teléfono, la prueba llegó al límite de 20 pedidos de control por minuto (el límite funciona). Ahora reparte los envíos entre varios teléfonos y tiene una prueba propia del límite.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas | `tests/regression/remote-messages.test.ts`, 10 pruebas, con el servidor real, turnos reales de `runTurnForWindow` y un runtime API falso que registra qué recibe: <br>• sin control 403 y sin firma 401; <br>• **el turno usa el modelo, el sandbox, el esfuerzo y el historial de la sesión; lo que trae el pedido se ignora**; <br>• el `runId` devuelto es el de la ejecución que se abrió; <br>• **el mismo `clientRequestId` no repite el envío, tampoco después de "reiniciar"** (sin la copia en memoria); otro texto o chat con el mismo id, 409; el id es de cada teléfono; <br>• ocupado 409 sin guardar ni registrar nada, y el mismo id se manda al liberarse; <br>• no conectado 409 y chat inexistente 404; <br>• el cuerpo (texto vacío, de más de 4000, id inválido, JSON roto, 413); <br>• un turno que falla deja el aviso con el mismo id; <br>• `connected` y la marca en la foto y en el stream, sin rutas ni contenido de adjuntos; <br>• el límite de frecuencia compartido con Detener; <br>• revocado 401 y la auditoría sin el texto. <br>**26 mutaciones de las reglas, todas detectadas.** <br>`remote-control.test.ts` de E5.2 y `remote-access.test.ts` de F0: 12/12 y 10/10 |
+| 2 | App real y APK real | **25/25**: Amatista real (storage aislado, sin acceso a cuentas, modelo falso) y el APK real en un emulador sin ventana (Android 14), con el puente en 127.0.0.1 y `adb reverse` (nada se abrió en la red local). Detalle abajo |
+| 3 | No-regresión | E2E de E5.2 con el APK nuevo: **21/21**. Suite **393/393 en 3 de 3 corridas**. Typecheck y build limpios. Con el build final, en la app real: **VZ3 18/18, VZ2 36/36, VZ1 34/34, Q1 31/31 y Q2 20/20**. Ningún log con Codex ni Claude |
+
+**Prueba en la app real:**
+
+- Emparejar con el QR real y dar control: los mismos 6 dígitos. El consentimiento y el pedido de control ya dicen que se pueden mandar mensajes, con el modelo y el historial del chat.
+- Chat sin conectar en la PC: el teléfono lo dice y "Enviar" no se puede usar. Conectado en la PC, "Actualizar" y ya se puede escribir.
+- **Mandar "hola desde el telefono":**
+  - HTTP 200 con una ejecución nueva;
+  - el modelo falso lo recibió una vez, con el modelo de la sesión (`e53-test`) y los dos mensajes previos guardados como historial;
+  - en el panel de la PC aparece marcado "📱 Google sdk_gphone64_x86_64", con su respuesta, y la PC muestra "📱 «…» mandó un mensaje a «Remoto»";
+  - en el teléfono, el mensaje marcado y la respuesta, una sola vez.
+- **Respuesta perdida** (modo de depuración): la PC respondió 200 y el teléfono descartó la respuesta. El reintento con el mismo `clientRequestId` volvió "repetido": el modelo lo recibió una vez, el panel lo muestra una vez y el teléfono avisa "La PC ya lo había recibido: no se mandó dos veces".
+- **Sin red** (sin el `adb reverse`): el mensaje queda "Pendiente…" y no llega a la PC. Al volver el túnel se manda solo, una vez, con el mismo id.
+- Ningún mensaje se mandó dos veces.
+- **Un turno largo mandado desde el teléfono:** el panel de la PC muestra "Pensando…" y Detener, como un turno propio; el teléfono dice "Trabajando en la PC" y no deja escribir. Detener en la PC lo corta (el pedido al modelo se aborta) y el teléfono vuelve a dejar escribir.
+- Auditoría: 4 envíos "started" y 1 "duplicate", cada uno con su `clientRequestId`; sin el texto de los mensajes ni firmas.
+- "Revocar": el teléfono queda afuera.
+- Ningún log con Codex ni Claude. Al terminar, 0 procesos (app de prueba, emulador y adb).
+
+Capturas: [el mensaje del teléfono en la PC](../_experiments/remote-control/assets/e53-mensaje-del-telefono-en-la-pc.png) · [el mensaje y la respuesta en el teléfono](../_experiments/remote-control/assets/e53-telefono-mensaje-y-respuesta.png) · [pendiente sin red](../_experiments/remote-control/assets/e53-telefono-pendiente-sin-red.png) · [un turno del teléfono en curso en la PC](../_experiments/remote-control/assets/e53-turno-del-telefono-en-la-pc.png).
+
+**No verificado:**
+- **Un teléfono físico** (E5.1, con la guía): la cámara, el Keystore en hardware, el firewall, una conexión desde otro equipo de la Wi-Fi y un corte real de Wi-Fi. El corte se simuló sacando el `adb reverse`.
+- **Un modelo real:** los turnos del teléfono corrieron contra el modelo falso. El motor es el mismo `runTurnForWindow` de la PC.
+- **Codex y los CLI desde el teléfono:** la prueba usó un modelo por API. El camino es el mismo de `send_to_window`, que ya corre en los tres.
+- **Escribir por voz** (VZ4): sigue bloqueado por X1, X2 y E5.1.
+
+Archivos: `src/main/remote-control.ts`, `src/main/remote-devices.ts`, `src/main/remote-server.ts`, `src/main/remote-observers.ts`, `src/main/ipc-agent.ts`, `src/main/runtime-state.ts`, `src/main/turn-output.ts`, `src/main/chat-store.ts`, `src/shared/types.ts`, `src/renderer/src/App.tsx`, `tests/regression/remote-messages.test.ts` (nuevo), ajustes en `remote-control.test.ts` y `remote-access.test.ts`; Android: `SecureStore.kt`, `RemoteSession.kt`, `MainActivity.kt`, `app/build.gradle.kts`.
+
 ## Espacio cúbico (rama experiment/amatista-cubic)
 
 Rama experimental `experiment/amatista-cubic`, creada desde `master` en `d3b49c7` (con `dc6f369`, 0.17.0, integrado en `4ed62d5`). Diseño vigente: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` (decisiones D1–D7 en §1, incrementos en §5, aceptación en §6); el contrato del experimento es `docs/_experiments/cubic-interface/CONTRACT.md`. Cada subsección fija las interfaces y las invariantes de una etapa; **el detalle de cada verificación está en el doc de su etapa** (`docs/_experiments/cubic-interface/<ETAPA>.md`). Lo abierto de la rama está en PENDING.md ("Espacio cúbico").

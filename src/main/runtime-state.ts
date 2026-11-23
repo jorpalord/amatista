@@ -362,6 +362,9 @@ export interface SessionRuntimeState {
   /** E1.5: pedidos de Codex (`serverRequest`) sin responder. Antes solo vivian en el eventLog; la foto al reconectar
    *  los incluye para que la aprobacion siga visible. */
   pendingServerRequests: Map<string, { requestId: string | number; method: string; params: Record<string, unknown>; requestedAt?: string }>
+  /** E5.3: esfuerzo del ultimo turno que mando la PC en este chat (el selector vive en el panel). Un mensaje del
+   *  telefono usa este: el telefono no elige proveedor, modelo, sandbox ni esfuerzo. */
+  lastPcEffort: string | undefined
 }
 
 function createEmptySession(): SessionRuntimeState {
@@ -407,7 +410,8 @@ function createEmptySession(): SessionRuntimeState {
     turnSettled: null,
     currentRunDiscarded: false,
     currentOutput: null,
-    pendingServerRequests: new Map()
+    pendingServerRequests: new Map(),
+    lastPcEffort: undefined
   }
 }
 

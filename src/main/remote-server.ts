@@ -9,6 +9,7 @@
 // E5.2 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.3): rutas /api/v1 con scope por ruta, limite de cuerpo
 // y de frecuencia propios. Lectura (`read`): quien soy, tareas. Control (`control` + firma del Keystore): cancelar la
 // ejecucion en curso por su runId. Cada una llama a una funcion de main (remote-control.ts); tampoco reenvian IPC.
+// E5.3: mandar un mensaje a un chat conectado y libre (control + firma), idempotente por `clientRequestId`.
 import { randomBytes, randomUUID } from 'node:crypto'
 import https from 'node:https'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -24,12 +25,12 @@ import {
   withdrawRemoteControl, type PublicRemoteDevice
 } from './remote-devices'
 import {
-  cancelRunFromRemote, chatTitleForRemote, clearRecentRemoteActions, listRecentRemoteActions, listTasksForRemote, recordRemoteAction, takeRate,
-  taskDetailForRemote, verifyControlRequest, type RateClass
+  cancelRunFromRemote, chatTitleForRemote, clearRecentRemoteActions, listRecentRemoteActions, listTasksForRemote, recordRemoteAction,
+  sendMessageFromRemote, takeRate, taskDetailForRemote, verifyControlRequest, type RateClass
 } from './remote-control'
 import {
   activitySnapshot, addObserver, closeObserversForDevice, connectedDeviceIds, currentRemoteSeq, observerCount, projectForRemote,
-  remoteEventsSince, removeObserver, startRemoteRecording, stopRemoteRecording, type RemoteEvent
+  projectStoredMessage, remoteEventsSince, removeObserver, startRemoteRecording, stopRemoteRecording, type RemoteEvent
 } from './remote-observers'
 import { issueSelfSignedCertificate, loadOrCreateRemoteIdentity } from './remote-tls'
 import { waitForSafeStorageKeyOnDisk } from './safe-storage-guard'
@@ -42,6 +43,8 @@ const MAX_BODY_BYTES = 4096
 /** E5.2: limite de cuerpo por ruta (las de lectura no leen cuerpo). */
 const MAX_CONTROL_REQUEST_BODY = 1024
 const MAX_CANCEL_BODY = 512
+/** E5.3: hasta 4000 caracteres de texto (un caracter fuera de ASCII puede ocupar varios bytes, o 6 si va escapado). */
+const MAX_MESSAGE_BODY = 32_768
 const HEARTBEAT_MS = 25_000
 
 interface Running { server: https.Server; bindAddress: string; port: number; bootId: string; pin: string; identityPersistent: boolean; identityReplaced: boolean }
@@ -258,7 +261,9 @@ export const REMOTE_ROUTES = [
   'POST /api/v0/pair', 'GET /api/v0/pair/status', 'GET /api/v0/chats', 'GET /api/v0/projects', 'GET /api/v0/events',
   // E5.2
   'GET /api/v1/me', 'GET /api/v1/tasks', 'GET /api/v1/tasks/:taskId', 'POST /api/v1/control/request', 'GET /api/v1/control/status',
-  'POST /api/v1/chats/:chatId/cancel'
+  'POST /api/v1/chats/:chatId/cancel',
+  // E5.3
+  'POST /api/v1/chats/:chatId/messages'
 ] as const
 
 async function handleRequest(state: Running, req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -304,9 +309,9 @@ async function handleRequest(state: Running, req: IncomingMessage, res: ServerRe
 
 // ---- E5.2: /api/v1 ----
 const TASK_ROUTE = /^\/api\/v1\/tasks\/(task_[A-Za-z0-9-]{1,80})$/
-const CANCEL_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/cancel$/
+const CHAT_ACTION_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/(cancel|messages)$/
 const GRANT_ID = /^[0-9a-f-]{36}$/
-type V1Route = 'me' | 'tasks' | 'task' | 'control-request' | 'control-status' | 'cancel'
+type V1Route = 'me' | 'tasks' | 'task' | 'control-request' | 'control-status' | 'cancel' | 'message'
 
 function matchV1(method: string, pathname: string): { route: V1Route; param: string } | null {
   if (method === 'GET' && pathname === '/api/v1/me') return { route: 'me', param: '' }
@@ -318,16 +323,16 @@ function matchV1(method: string, pathname: string): { route: V1Route; param: str
   if (method === 'POST' && pathname === '/api/v1/control/request') return { route: 'control-request', param: '' }
   if (method === 'GET' && pathname === '/api/v1/control/status') return { route: 'control-status', param: '' }
   if (method === 'POST') {
-    const cancel = CANCEL_ROUTE.exec(pathname)
-    if (cancel) {
+    const action = CHAT_ACTION_ROUTE.exec(pathname)
+    if (action) {
       let chatId = ''
-      try { chatId = decodeURIComponent(cancel[1]) } catch { return null }
-      if (CHAT_ID.test(chatId)) return { route: 'cancel', param: chatId }
+      try { chatId = decodeURIComponent(action[1]) } catch { return null }
+      if (CHAT_ID.test(chatId)) return { route: action[2] === 'cancel' ? 'cancel' : 'message', param: chatId }
     }
   }
   return null
 }
-const RATE_CLASS: Record<V1Route, RateClass> = { me: 'read', tasks: 'read', task: 'read', 'control-status': 'read', 'control-request': 'control-request', cancel: 'control' }
+const RATE_CLASS: Record<V1Route, RateClass> = { me: 'read', tasks: 'read', task: 'read', 'control-status': 'read', 'control-request': 'control-request', cancel: 'control', message: 'control' }
 const header = (req: IncomingMessage, name: string): string | undefined => {
   const value = req.headers[name]
   return typeof value === 'string' ? value : undefined
@@ -383,8 +388,9 @@ async function handleV1(req: IncomingMessage, res: ServerResponse, url: URL, rem
       if (status === 'approved' || status === 'rejected') emitStatus()
       return sendJson(res, 200, { status })
     }
-    case 'cancel': {
-      const raw = await readBody(req, MAX_CANCEL_BODY)
+    case 'cancel':
+    case 'message': {
+      const raw = await readBody(req, match.route === 'cancel' ? MAX_CANCEL_BODY : MAX_MESSAGE_BODY)
       if (raw === null) return sendJson(res, 413, { error: 'too_large' })
       const check = verifyControlRequest(
         device,
@@ -396,6 +402,7 @@ async function handleV1(req: IncomingMessage, res: ServerResponse, url: URL, rem
         return sendJson(res, check.reason === 'scope_required' ? 403 : 401, { error: check.reason })
       }
       touchControlUse(device.deviceId)
+      if (match.route === 'message') return handleRemoteMessage(res, device, match.param, raw)
       let body: { runId?: unknown } = {}
       try { body = JSON.parse(raw) as typeof body } catch { return sendJson(res, 400, { error: 'bad_json' }) }
       const chatId = match.param
@@ -412,19 +419,37 @@ async function handleV1(req: IncomingMessage, res: ServerResponse, url: URL, rem
   }
 }
 
+/** E5.3: un mensaje del telefono (la firma ya se comprobo). El texto nunca va a la auditoria: solo su largo. */
+function handleRemoteMessage(res: ServerResponse, device: PublicRemoteDevice, chatId: string, raw: string): void {
+  let body: { text?: unknown; clientRequestId?: unknown } = {}
+  try { body = JSON.parse(raw) as typeof body } catch { return sendJson(res, 400, { error: 'bad_json' }) }
+  if (typeof body !== 'object' || body === null) return sendJson(res, 400, { error: 'bad_json' })
+  const result = sendMessageFromRemote(device, chatId, body)
+  const clientRequestId = typeof body.clientRequestId === 'string' ? body.clientRequestId.slice(0, 80) : undefined
+  audit('remote-message', {
+    deviceId: device.deviceId, chatId, clientRequestId,
+    ...(result.ok ? { runId: result.runId } : {}),
+    result: result.ok ? (result.duplicate ? 'duplicate' : 'started') : result.error,
+    chars: typeof body.text === 'string' ? body.text.length : 0
+  })
+  if (!result.ok) return sendJson(res, result.status, { error: result.error })
+  if (!result.duplicate) {
+    recordRemoteAction(device.name, `mandó un mensaje a «${chatTitleForRemote(chatId)}»`)
+    emitStatus()
+  }
+  return sendJson(res, 200, { runId: result.runId, duplicate: result.duplicate })
+}
+
 // ---- lectura 1/2: chats:load, filtrado (sin rutas locales ni contenido de adjuntos) ----
+/** E5.3: `connected` = el chat tiene un agente conectado en la PC (solo a esos el telefono les puede escribir). */
 export function projectChats(snapshot: ChatDatabaseSnapshot): unknown {
   return {
     sessions: snapshot.sessions.map(s => ({
       id: s.id, title: s.title, workspaceName: s.workspaceName, createdAt: s.createdAt, updatedAt: s.updatedAt,
-      providerId: s.providerId, modelId: s.modelId, runtime: s.runtime, parentChatId: s.parentChatId
+      providerId: s.providerId, modelId: s.modelId, runtime: s.runtime, parentChatId: s.parentChatId,
+      connected: Boolean(sessionRegistry.get(s.id)?.activeRuntime)
     })),
-    messages: Object.fromEntries(Object.entries(snapshot.messages).map(([chatId, list]) => [chatId, list.map(m => ({
-      id: m.id, chatId: m.chatId, role: m.role, text: m.text, createdAt: m.createdAt, providerId: m.providerId, modelId: m.modelId,
-      runtime: m.runtime, toolSteps: m.toolSteps,
-      crossWindow: m.crossWindow ? { direction: m.crossWindow.direction, windowLabel: m.crossWindow.windowLabel } : undefined,
-      attachments: m.attachments?.map(a => ({ id: a.id, name: a.name, mimeType: a.mimeType, size: a.size, kind: a.kind, origin: a.origin }))
-    }))]))
+    messages: Object.fromEntries(Object.entries(snapshot.messages).map(([chatId, list]) => [chatId, list.map(projectStoredMessage)]))
   }
 }
 // ---- lectura 2/2: projects:list, solo nombres ----

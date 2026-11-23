@@ -1815,6 +1815,8 @@ function ChatPanel(props: ChatPanelProps) {
   // el mensaje de otro) y `assistant-turn-${Date.now()}`.
   const fallbackMessageIdRef = useRef<string | null>(null)
   const fallbackMessageId = (): string => (fallbackMessageIdRef.current ??= `msg_${crypto.randomUUID()}`)
+  // E5.3: ejecucion en curso que mando el telefono (run/started con source 'phone'); su run/finished cierra el turno.
+  const phoneRunIdRef = useRef<string | null>(null)
   // E1.5 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.3): deduplicacion por `eventSeq` y cola de los
   // eventos que llegan mientras se espera la foto de un attach (src/shared/session-event-gate.ts). Una sola instancia
   // por panel: los listeners se registran una vez (efecto de [panelId]) y la usan siempre.
@@ -2335,6 +2337,26 @@ function ChatPanel(props: ChatPanelProps) {
       kind !== 'notification' &&
       kind !== 'raw'
     ) {
+      return
+    }
+
+    // E5.3: un turno que mando el telefono. El panel lo trata como uno propio desde que arranca (vigilancia, boton
+    // Detener y cola de mensajes), igual que si se hubiera escrito aca; los turnos de la PC no cambian.
+    if (method === 'run/started' && params.source === 'phone') {
+      if (isOwnChat) {
+        phoneRunIdRef.current = asString(params.runId) || null
+        setAgentError('')
+        startTurnWatch(workspace, true)
+      }
+      return
+    }
+    // Un turno del telefono que termina sin turn/completed (el modelo fallo): el panel no queda "trabajando".
+    if (method === 'run/finished' && phoneRunIdRef.current !== null && asString(params.runId) === phoneRunIdRef.current) {
+      phoneRunIdRef.current = null
+      if (isOwnChat) {
+        clearTurnWatch()
+        setToolStatus('')
+      }
       return
     }
 
@@ -3686,9 +3708,11 @@ function ChatPanel(props: ChatPanelProps) {
                 <div
                   className="cross-window-badge"
                   style={{ color: crossWindowBrand(message.crossWindow).accent }}
-                  title={`Recibido de la ventana "${message.crossWindow.windowLabel}"`}
+                  title={message.crossWindow.source === 'phone'
+                    ? `Mandado desde el teléfono «${message.crossWindow.windowLabel}»`
+                    : `Recibido de la ventana "${message.crossWindow.windowLabel}"`}
                 >
-                  ⇄ {message.crossWindow.windowLabel}
+                  {message.crossWindow.source === 'phone' ? '📱' : '⇄'} {message.crossWindow.windowLabel}
                   {/* Q2: la respuesta de una delegacion de Q quedo en ese panel: un click lo trae (lo enfoca o lo abre). */}
                   {message.crossWindow.chatId && onOpenChat && (
                     <button
@@ -6415,7 +6439,7 @@ export default function App() {
             {remoteStatus.pendingControlGrants.map(request => (
               <div key={request.grantId} className="remote-pairing-request remote-control-request">
                 <strong>¿Dar control a «{request.deviceName}»?</strong>
-                <span>Podrá detener turnos desde el teléfono. Nunca aprueba acciones duras ni activa «confiar en la sesión».</span>
+                <span>Podrá mandar mensajes a un chat conectado y detener turnos desde el teléfono. Nunca aprueba acciones duras ni activa «confiar en la sesión».</span>
                 <span>Confirmá solo si el teléfono muestra este mismo código:</span>
                 <span className="remote-sas">{request.sas.slice(0, 3)} {request.sas.slice(3)}</span>
                 <span className="remote-control-key">Clave de firma: {request.keyProtection} (según el teléfono)</span>
@@ -7484,7 +7508,7 @@ export default function App() {
                         teléfono emparejado pueda <strong>ver</strong> sus chats: la lista de chats, los mensajes guardados,
                         los turnos en curso y el título de las aprobaciones pendientes.<br /><br />
                         Este permiso es de <strong>solo lectura</strong>: desde el teléfono no se puede enviar, cancelar,
-                        aprobar ni cambiar nada. Detener turnos desde el teléfono es un permiso aparte, que se pide después.
+                        aprobar ni cambiar nada. Mandar mensajes y detener turnos desde el teléfono es un permiso aparte, que se pide después.
                         Nunca se exponen su configuración, sus API keys, las rutas de sus archivos ni el contenido de los
                         adjuntos.<br /><br />
                         Cualquier equipo de la misma red puede intentar conectarse al puerto, pero solo los teléfonos que
@@ -7589,8 +7613,10 @@ export default function App() {
                         {!remoteStatus.controlAcknowledged ? (
                           <>
                             <p className="settings-hint computer-use-warning">
-                              Con control, un teléfono emparejado puede <strong>detener un turno en curso</strong>, igual que el
-                              botón Detener. Más adelante podrá mandar mensajes y responder aprobaciones blandas.<br /><br />
+                              Con control, un teléfono emparejado puede <strong>mandar mensajes</strong> a un chat que ya esté
+                              conectado acá (con su mismo modelo y su mismo historial; el teléfono no los elige) y
+                              <strong> detener un turno en curso</strong>, igual que el botón Detener. Más adelante podrá
+                              responder aprobaciones blandas.<br /><br />
                               <strong>Nunca</strong> aprueba acciones duras (escritorio, navegador, apagar o bloquear la PC),
                               nunca activa «confiar en la sesión» y nunca arma el control de escritorio ni el navegador.<br /><br />
                               Cada teléfono lo pide aparte y se confirma acá con 6 dígitos. Cada pedido de control va firmado con

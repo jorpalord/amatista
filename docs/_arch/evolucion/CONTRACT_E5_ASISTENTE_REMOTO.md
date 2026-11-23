@@ -1,7 +1,7 @@
 # CONTRACT — Etapa 5: asistente operativo de Windows y control remoto
 
 > **Estado:** diseño, sin implementar. Base: Amatista 0.16.0, `master` @ `6a06a35`.
-> **Actualizado (2026-11-22):** `E5.0` hecho (2026-11-11). `E5.2` hecho en la rama `experiment/amatista-cubic` (detalle en `docs/_arch/CONTRACT.md` → "E5.2"). `E5.1` la hace el usuario con `docs/_experiments/remote-control/PRUEBA_TELEFONO_FISICO.md`. `E5.3` a `E5.6`, sin implementar.
+> **Actualizado (2026-11-23):** `E5.0` hecho (2026-11-11). `E5.2` (2026-11-22) y `E5.3` (2026-11-23) hechos en la rama `experiment/amatista-cubic` (detalle en `docs/_arch/CONTRACT.md` → "E5.2" y "E5.3"). `E5.1` la hace el usuario con `docs/_experiments/remote-control/PRUEBA_TELEFONO_FISICO.md`. `E5.4` a `E5.6`, sin implementar.
 > **Ruta:** [`RUTA_EVOLUCION_AMATISTA.md`](../RUTA_EVOLUCION_AMATISTA.md), etapa 5. **Plan:** [`PLAN.md`](PLAN.md).
 > **Depende de:** etapas 1 y 2, y la validación física del acceso remoto. Amplía el experimento F0 ([`docs/_experiments/remote-control/CONTRACT.md`](../../_experiments/remote-control/CONTRACT.md)), que sigue vigente para todo lo que no se cambie acá.
 
@@ -60,7 +60,7 @@ Que el teléfono controle **la misma tarea** que la PC, con permisos trazables, 
 | `GET /api/v1/me` | — | `{deviceId, name, scopes}` |
 | `GET /api/v1/tasks`, `GET /api/v1/tasks/:id` | etapa 2 | Contrato, estado, ejecuciones, comprobaciones; sin rutas locales ni contenido de archivos |
 | `POST /api/v1/chats/:chatId/cancel {runId}` | `cancelSessionTurn` | Solo si `runId` es el de la ejecución en curso; responde si fue destructiva (Codex) |
-| `POST /api/v1/chats/:chatId/messages {text, clientRequestId}` | `runTurnForWindow` | Solo si la sesión ya está conectada y libre (si no, 409). Proveedor, modelo, sandbox e historial salen de la sesión: **el teléfono no los elige**. Main guarda el mensaje (E1). Idempotente por `clientRequestId`. Devuelve `runId` |
+| `POST /api/v1/chats/:chatId/messages {text, clientRequestId}` | `runTurnForWindow` | Solo si la sesión ya está conectada y libre (si no, 409). Proveedor, modelo, sandbox e historial salen de la sesión: **el teléfono no los elige**. Main guarda el mensaje (E1). Idempotente por `clientRequestId`. Devuelve `runId`. **Hecho en E5.3**: además el esfuerzo es el del último turno de la PC, y el historial, lo guardado del chat |
 | `GET /api/v1/chats/:chatId/approvals` | pendientes con tipo | `{id, kind, title, detail, remoteAnswerable}` |
 | `POST /api/v1/chats/:chatId/approvals/:id {approved}` | resolver | Solo `kind: 'session'` (y `'recipe-run'` si se decide). **Nunca** `trust`. `hard` → 403 `local_presence_required` |
 | `POST /api/v1/tasks/:id/accept` | `acceptTask(…, 'phone')` | Solo con scope `control` y firma válida |
@@ -129,7 +129,7 @@ type ProcedureCheck =
 | E5.0 | En main: tipo y `allowTrust` por aprobación; rechazar `trust` no permitido (R1, R2); clasificar las de Codex (R3); corregir la documentación de F0 (R11) | Responder con `trust: true` una aprobación dura no activa la confianza |
 | E5.1 | Validación con teléfono físico: escanear con la cámara, Keystore en hardware, firewall de Windows, corte real durante un turno real | Lista de comprobación de `docs/_experiments/remote-control/PENDING.md`, ejecutada por el usuario |
 | E5.2 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-22) Scopes, clave de firma del Keystore, vencimiento; consultar tareas y cancelar con `runId` | Cancelación con `runId` viejo rechazada; dispositivo revocado rechazado; firma inválida rechazada |
-| E5.3 | Enviar mensajes y responder consultas | Reconexión del teléfono no repite el envío (idempotencia por `clientRequestId`) |
+| E5.3 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-23) Enviar mensajes y responder consultas. "Responder consultas" = mandar un mensaje al mismo chat: el agente pregunta en el texto de su respuesta; los pedidos de Codex (`serverRequest`) son aprobaciones y quedan para E5.5 | Reconexión del teléfono no repite el envío (idempotencia por `clientRequestId`) |
 | E5.4 | Revisar cambios, comprobaciones y resultados desde el teléfono | Sin rutas locales ni contenido sensible en las respuestas |
 | E5.5 | Aprobaciones blandas remotas | Una aprobación dura devuelve 403; nunca se activa la confianza |
 | E5.6 | Procedimientos de Windows verificables y su inicio remoto | Procedimiento cuyo `verify` falla queda sin completar; cambio de ventana provoca una nueva resolución |

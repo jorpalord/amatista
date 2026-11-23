@@ -132,6 +132,8 @@ export interface CrossWindowMeta {
   providerType?: ProviderType
   /** Q2: chat del taller que respondio una delegacion de Q (la tarjeta en el chat de Q ofrece "Ver en el panel"). */
   chatId?: string
+  /** E5.3: el mensaje lo mando un telefono emparejado (con control); `windowLabel` es el nombre del telefono. */
+  source?: 'phone'
 }
 
 export interface StoredChatMessage {

@@ -22,15 +22,30 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.UUID
 
-data class ChatSummary(val id: String, val title: String, val project: String?, val updatedAt: String)
-data class ChatMessage(val id: String, val role: String, val text: String, val createdAt: String, val attachments: List<String>)
+/** E5.3: `connected` = el chat tiene un agente conectado en la PC (solo a esos se les puede escribir). */
+data class ChatSummary(val id: String, val title: String, val project: String?, val updatedAt: String, val connected: Boolean = false)
+/** E5.3: `fromPhone` = nombre del telefono que lo mando (null si se escribio en la PC). */
+data class ChatMessage(val id: String, val role: String, val text: String, val createdAt: String, val attachments: List<String>, val fromPhone: String? = null)
+
+/**
+ * E5.3: un mensaje escrito en el telefono, hasta que la PC lo acepta. `clientRequestId` se crea UNA vez y viaja igual
+ * en cada reintento: si la PC ya lo habia recibido (se corto la conexion antes de la respuesta), lo reconoce y no lo
+ * manda dos veces. `failed` = la PC lo rechazo sin mandarlo (chat ocupado, no conectado...): Reintentar o Descartar.
+ */
+data class OutboxItem(val clientRequestId: String, val chatId: String, val text: String, val createdAt: Long, val failed: Boolean = false, val error: String? = null,
+                      /** El ultimo intento no llego a la PC (sin conexion): se reintenta solo, con el mismo id. */
+                      val waitingNetwork: Boolean = false)
 /** E5.2: `runId` = la ejecucion en curso; cancelar la exige (una cancelacion tardia nunca corta un turno nuevo). */
 data class ActivityInfo(val title: String, val startedAt: Long, val runId: String? = null)
 data class LiveTurn(val text: String = "", val status: String? = null, val running: Boolean = true)
@@ -107,6 +122,16 @@ object RemoteSession {
     val notices: StateFlow<Map<String, String>> = _notices
     /** Hora de la PC menos la del telefono: la firma lleva la hora y la PC la acepta con ±2 min. */
     @Volatile private var clockOffsetMs = 0L
+    // E5.3
+    private val _outbox = MutableStateFlow<List<OutboxItem>>(emptyList())
+    val outbox: StateFlow<List<OutboxItem>> = _outbox
+    private val sendMutex = Mutex()
+    private val outboxLock = Any()
+    private var outboxRetryJob: Job? = null
+    @Volatile private var outboxBackoffMs = 2_000L
+    /** Solo depuracion (verificacion en el emulador): la proxima respuesta de la PC a un envio se descarta, como si la
+     *  conexion se cortara justo despues de que la PC lo recibio. */
+    @Volatile var loseNextSendResponse = false
 
     fun init(appContext: Context) {
         if (::context.isInitialized) return
@@ -116,6 +141,7 @@ object RemoteSession {
         if (store.pairing() != null && store.token() != null) {
             _phase.value = Phase.Paired
             _keyProtection.value = runCatching { store.keyProtection() }.getOrNull()
+            _outbox.value = loadOutbox()
         }
     }
 
@@ -194,19 +220,17 @@ object RemoteSession {
         val sessions = json.getJSONArray("sessions")
         val list = (0 until sessions.length()).map { i ->
             val s = sessions.getJSONObject(i)
-            ChatSummary(s.getString("id"), s.optString("title", "(sin titulo)"), s.optString("workspaceName").ifEmpty { null }, s.optString("updatedAt"))
+            ChatSummary(s.getString("id"), s.optString("title", "(sin titulo)"), s.optString("workspaceName").ifEmpty { null }, s.optString("updatedAt"), s.optBoolean("connected"))
         }.sortedByDescending { it.updatedAt }
         val byChat = json.getJSONObject("messages")
         val messages = byChat.keys().asSequence().associateWith { chatId ->
             val arr = byChat.getJSONArray(chatId)
-            (0 until arr.length()).map { i ->
-                val m = arr.getJSONObject(i)
-                val attachments = m.optJSONArray("attachments")?.let { a -> (0 until a.length()).map { a.getJSONObject(it).optString("name") } } ?: emptyList()
-                ChatMessage(m.getString("id"), m.optString("role"), m.optString("text"), m.optString("createdAt"), attachments)
-            }
+            (0 until arr.length()).map { i -> parseMessage(arr.getJSONObject(i)) }
         }
         _chats.value = list
         _messages.value = messages
+        // Un turno ya terminado ya esta en la foto (lo guardo la PC): su caja "en vivo" repetiria la respuesta.
+        _live.value = _live.value.filterValues { it.running }
         Log.i(TAG, "CHATS: ${list.size} chats leidos (${messages.values.sumOf { it.size }} mensajes)")
         val (pcode, ptext) = transport.request("GET", "/api/v0/projects", mapOf("Authorization" to "Bearer $token"))
         if (pcode == 200) {
@@ -214,6 +238,16 @@ object RemoteSession {
             _projects.value = (0 until arr.length()).map { arr.getString(it) }
         }
     }
+
+    private fun parseMessage(m: JSONObject): ChatMessage {
+        val attachments = m.optJSONArray("attachments")?.let { a -> (0 until a.length()).map { a.getJSONObject(it).optString("name") } } ?: emptyList()
+        val crossWindow = m.optJSONObject("crossWindow")
+        val fromPhone = if (crossWindow?.optString("source") == "phone") crossWindow.optString("windowLabel") else null
+        return ChatMessage(m.getString("id"), m.optString("role"), m.optString("text"), m.optString("createdAt"), attachments, fromPhone)
+    }
+
+    /** E5.3: la PC no avisa cuando conecta o desconecta un chat; al abrirlo (o con "Actualizar") se vuelve a mirar. */
+    fun refreshChatsAsync() { scope.launch { runCatching { refreshChats() } } }
 
     private fun scheduleRefresh() {
         refreshJob?.cancel()
@@ -260,6 +294,7 @@ object RemoteSession {
                 _link.value = LinkState.CONNECTED
                 backoff = 1_000L
                 runCatching { refreshMe() } // permisos y desfase de reloj al dia en cada conexion
+                if (_outbox.value.any { !it.failed }) scope.launch { flushOutbox() } // E5.3: lo que quedo sin entregar
                 readEvents(conn)
                 conn.disconnect()
             } catch (e: CancellationException) {
@@ -354,7 +389,7 @@ object RemoteSession {
                 if (chatId == null) return
                 val current = _live.value[chatId] ?: LiveTurn()
                 val updated = when (method) {
-                    "turn/started" -> LiveTurn(running = true)
+                    "turn/started", "run/started" -> if (method == "run/started" || !current.running) LiveTurn(running = true) else current
                     "item/agentMessage/delta" -> current.copy(text = current.text + params?.optString("delta").orEmpty())
                     "item/toolCall/status" -> {
                         val name = params?.optString("name").orEmpty()
@@ -365,9 +400,21 @@ object RemoteSession {
                         _approvals.value = _approvals.value - chatId
                         current.copy(running = false, status = if (method == "turn/cancelled") "Cancelado en la PC" else null)
                     }
+                    // E1.3/E5.3: el fin de la ejecucion lo anuncia main para todos los motores (tambien si fallo).
+                    "run/finished" -> {
+                        scheduleRefresh()
+                        current.copy(running = false, status = if (params?.optString("lifecycle") == "fallido") "Terminó con error en la PC" else current.status)
+                    }
+                    "error" -> current.copy(status = "Error en la PC: ${params?.optString("error").orEmpty().take(200)}")
                     else -> current
                 }
                 _live.value = _live.value + (chatId to updated)
+            }
+            // E5.3: un mensaje que guardo main (el que mando este telefono, o el de otro chat): se ve sin recargar.
+            "chat:incomingMessage" -> if (chatId != null && payload != null && payload.has("id")) {
+                val message = parseMessage(payload)
+                val current = _messages.value[chatId].orEmpty()
+                if (current.none { it.id == message.id }) _messages.value = _messages.value + (chatId to current + message)
             }
             "agent:toolApproval" -> if (chatId != null) {
                 _approvals.value = _approvals.value + (chatId to payload?.optString("title").orEmpty())
@@ -388,7 +435,8 @@ object RemoteSession {
     private fun onRevoked() {
         Log.w(TAG, "REVOCADO: la PC rechazo el token (401) -- se borran las credenciales locales")
         _link.value = LinkState.REVOKED
-        store.clear()
+        store.clear() // tambien la bandeja de salida: sin acceso ya no se puede entregar
+        _outbox.value = emptyList()
         clearControlState()
         _phase.value = Phase.Failed("Esta PC revoco el acceso de este telefono. Para volver, emparejalo de nuevo.")
     }
@@ -397,7 +445,7 @@ object RemoteSession {
         stopStream()
         store.clear()
         _chats.value = emptyList(); _messages.value = emptyMap(); _activity.value = emptyMap(); _live.value = emptyMap()
-        _approvals.value = emptyMap(); _flags.value = emptyMap(); _projects.value = emptyList()
+        _approvals.value = emptyMap(); _flags.value = emptyMap(); _projects.value = emptyList(); _outbox.value = emptyList()
         clearControlState()
         _phase.value = Phase.Unpaired
     }
@@ -552,6 +600,142 @@ object RemoteSession {
             }
         }
     }
+
+    // ---------------------------------------------------------------- E5.3: mandar mensajes
+    private fun loadOutbox(): List<OutboxItem> = runCatching {
+        val arr = JSONArray(store.outbox() ?: "[]")
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            OutboxItem(o.getString("clientRequestId"), o.getString("chatId"), o.getString("text"), o.optLong("createdAt"), o.optBoolean("failed"),
+                if (o.isNull("error")) null else o.optString("error"), o.optBoolean("waitingNetwork"))
+        }
+    }.getOrDefault(emptyList())
+
+    /** Cambia la bandeja y la guarda (cifrada, sincronica) antes de seguir. */
+    private fun mutateOutbox(change: (List<OutboxItem>) -> List<OutboxItem>) {
+        synchronized(outboxLock) {
+            val next = change(_outbox.value)
+            val arr = JSONArray()
+            next.forEach {
+                arr.put(JSONObject().put("clientRequestId", it.clientRequestId).put("chatId", it.chatId).put("text", it.text)
+                    .put("createdAt", it.createdAt).put("failed", it.failed).put("error", it.error ?: JSONObject.NULL).put("waitingNetwork", it.waitingNetwork))
+            }
+            store.saveOutbox(arr.toString())
+            _outbox.value = next
+        }
+    }
+
+    /** Escribir en un chat de la PC. El id del pedido se crea aca, una sola vez, y queda guardado antes de mandarlo. */
+    fun sendMessage(chatId: String, text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed.length > MAX_MESSAGE_CHARS) return
+        val item = OutboxItem(UUID.randomUUID().toString(), chatId, trimmed, System.currentTimeMillis())
+        scope.launch {
+            mutateOutbox { it + item }
+            Log.i(TAG, "ENVIAR: guardado en la bandeja de salida (clientRequestId=${item.clientRequestId}, ${trimmed.length} caracteres)")
+            flushOutbox()
+        }
+    }
+
+    /** Reintentar lo que la PC rechazo (chat ocupado, no conectado): con el MISMO id. */
+    fun retrySend(clientRequestId: String) {
+        scope.launch {
+            mutateOutbox { list -> list.map { if (it.clientRequestId == clientRequestId) it.copy(failed = false, error = null, waitingNetwork = false) else it } }
+            Log.i(TAG, "ENVIAR: reintento pedido por el usuario (clientRequestId=$clientRequestId)")
+            flushOutbox()
+        }
+    }
+
+    fun discardSend(clientRequestId: String) {
+        scope.launch {
+            mutateOutbox { list -> list.filterNot { it.clientRequestId == clientRequestId } }
+            Log.i(TAG, "ENVIAR: descartado por el usuario (clientRequestId=$clientRequestId)")
+        }
+    }
+
+    private sealed interface SendOutcome {
+        data class Delivered(val runId: String, val duplicate: Boolean) : SendOutcome
+        data object Retry : SendOutcome
+        data class Rejected(val message: String) : SendOutcome
+        data object Revoked : SendOutcome
+    }
+
+    /** Entrega en orden lo pendiente. Un corte deja el mensaje pendiente (se reintenta solo, con el MISMO id). */
+    private suspend fun flushOutbox() {
+        sendMutex.withLock {
+            while (true) {
+                val item = _outbox.value.firstOrNull { !it.failed } ?: return
+                when (val outcome = deliver(item, allowClockRetry = true)) {
+                    is SendOutcome.Delivered -> {
+                        mutateOutbox { list -> list.filterNot { it.clientRequestId == item.clientRequestId } }
+                        outboxBackoffMs = 2_000L
+                        setNotice(item.chatId, if (outcome.duplicate) "La PC ya lo había recibido: no se mandó dos veces." else "Enviado a la PC.")
+                        scheduleRefresh()
+                    }
+                    is SendOutcome.Rejected -> mutateOutbox { list ->
+                        list.map { if (it.clientRequestId == item.clientRequestId) it.copy(failed = true, error = outcome.message) else it }
+                    }
+                    SendOutcome.Retry -> {
+                        mutateOutbox { list -> list.map { if (it.clientRequestId == item.clientRequestId) it.copy(waitingNetwork = true) else it } }
+                        scheduleOutboxRetry()
+                        return
+                    }
+                    SendOutcome.Revoked -> return
+                }
+            }
+        }
+    }
+
+    private fun scheduleOutboxRetry() {
+        outboxRetryJob?.cancel()
+        val wait = outboxBackoffMs
+        outboxBackoffMs = (outboxBackoffMs * 2).coerceAtMost(30_000L)
+        outboxRetryJob = scope.launch { delay(wait); flushOutbox() }
+    }
+
+    private fun deliver(item: OutboxItem, allowClockRetry: Boolean): SendOutcome {
+        val transport = transport() ?: return SendOutcome.Retry
+        val path = "/api/v1/chats/" + URLEncoder.encode(item.chatId, "UTF-8") + "/messages"
+        val body = JSONObject().put("text", item.text).put("clientRequestId", item.clientRequestId).toString()
+        val (code, text) = try {
+            transport.request("POST", path, signedHeaders("POST", path, body), body)
+        } catch (e: Exception) {
+            if (PinnedTransport.isPinMismatch(e)) return SendOutcome.Rejected("El certificado de la PC no coincide: no se envió nada.")
+            Log.i(TAG, "ENVIAR: sin conexion (${e.javaClass.simpleName}) -- queda pendiente con el mismo clientRequestId=${item.clientRequestId}")
+            return SendOutcome.Retry
+        }
+        if (BuildConfig.DEBUG && loseNextSendResponse) {
+            loseNextSendResponse = false
+            Log.i(TAG, "DEPURACION: la PC respondio HTTP $code pero se descarta la respuesta (como un corte justo despues de enviar); se reintenta con el mismo clientRequestId=${item.clientRequestId}")
+            return SendOutcome.Retry
+        }
+        val error = errorOf(text, code)
+        if (code == 200) {
+            val json = JSONObject(text)
+            Log.i(TAG, "ENVIAR: chat=${item.chatId} clientRequestId=${item.clientRequestId} -> HTTP 200 runId=${json.optString("runId")} duplicado=${json.optBoolean("duplicate")}")
+            return SendOutcome.Delivered(json.optString("runId"), json.optBoolean("duplicate"))
+        }
+        Log.i(TAG, "ENVIAR: chat=${item.chatId} clientRequestId=${item.clientRequestId} -> HTTP $code ($error)")
+        return when (code) {
+            401 -> when (error) {
+                "unauthorized" -> { onRevoked(); SendOutcome.Revoked }
+                "stale" -> { refreshMe(); if (allowClockRetry) deliver(item, allowClockRetry = false) else SendOutcome.Rejected("La hora del teléfono no coincide con la de la PC.") }
+                else -> SendOutcome.Rejected("La PC rechazó la firma ($error).")
+            }
+            403 -> { refreshMe(); SendOutcome.Rejected("Este teléfono ya no tiene control. Pedilo de nuevo.") }
+            404 -> SendOutcome.Rejected("Ese chat ya no existe en la PC.")
+            409 -> SendOutcome.Rejected(when (error) {
+                "busy" -> "El chat está trabajando en la PC: esperá a que termine y reintentá."
+                "not_connected" -> "Ese chat no está conectado en la PC: conectalo allá y reintentá."
+                "request_id_conflict" -> "La PC ya tiene otro mensaje con este mismo id: descartalo."
+                else -> "La PC no lo mandó ($error)."
+            })
+            400, 413 -> SendOutcome.Rejected("La PC no aceptó el mensaje ($error).")
+            else -> SendOutcome.Retry // 429, 5xx: se reintenta con el mismo id
+        }
+    }
+
+    const val MAX_MESSAGE_CHARS = 4000
 
     private val EVIDENCE_LABEL = mapOf(
         "propuesto" to "propuesta", "implementado" to "implementada", "pendiente_de_comprobar" to "pendiente de comprobar",

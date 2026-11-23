@@ -1,15 +1,16 @@
-# Prueba con un teléfono físico (E5.1, y lo nuevo de E5.2)
+# Prueba con un teléfono físico (E5.1, y lo nuevo de E5.2 y E5.3)
 
-Fecha: 2026-11-22. Es la prueba que el emulador no puede hacer. La hacés vos, con tu teléfono Android (8.0 o más nuevo) y tu PC en la **misma red Wi-Fi**.
+Fecha: 2026-11-22 (Parte C: 2026-11-23). Es la prueba que el emulador no puede hacer. La hacés vos, con tu teléfono Android (8.0 o más nuevo) y tu PC en la **misma red Wi-Fi**.
 
 - **Parte A (E5.1):** valida el acceso remoto de solo lectura. Sirve tu Amatista instalada de siempre.
 - **Parte B (E5.2):** el control desde el teléfono. Necesita la versión de la rama `experiment/amatista-cubic`, porque todavía no está en `master`.
+- **Parte C (E5.3):** mandar mensajes desde el teléfono. La misma versión de la rama.
 
 Anotá para cada punto "OK" o lo que viste. Si algo falla, una captura del teléfono ayuda.
 
 ## Antes de empezar: instalar la app en el teléfono
 
-El APK de depuración (versión `0.2.0-e52`) está en:
+El APK de depuración (versión `0.3.0-e53`) está en:
 
 `D:\APLICACIONES\universal-agent-studio-v0.4.4\amatista-cubic\android\remote-viewer\app\build\outputs\apk\debug\app-debug.apk`
 
@@ -21,7 +22,7 @@ Dos formas de instalarlo:
 & "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r "D:\APLICACIONES\universal-agent-studio-v0.4.4\amatista-cubic\android\remote-viewer\app\build\outputs\apk\debug\app-debug.apk"
 ```
 
-Si ya tenías la versión anterior (`0.1.0-f0`), se actualiza y conserva el emparejamiento.
+Si ya tenías una versión anterior (`0.1.0-f0` o `0.2.0-e52`), se actualiza y conserva el emparejamiento.
 
 ## Parte A — E5.1: el acceso remoto de solo lectura en un teléfono real
 
@@ -55,6 +56,19 @@ En ese perfil vas a tener que agregar una conexión a un modelo para poder corre
 | B6 | **Quitar control.** En la PC, en la lista de dispositivos: **Quitar control**. En el teléfono: **Actualizar**. | El teléfono vuelve a "solo lectura" y "Detener en la PC" desaparece. |
 | B7 | **Revocar.** En la PC: **Revocar**. | El teléfono dice que la PC revocó el acceso y borra sus credenciales. |
 
+## Parte C — E5.3: mandar mensajes desde el teléfono
+
+Con el mismo perfil de prueba y el teléfono **con control** (B3). Hacela antes de B7 (Revocar), o volvé a emparejar y a pedir control.
+
+| # | Qué hacer | Qué tiene que pasar |
+|---|---|---|
+| C1 | **Chat sin conectar.** En el teléfono, abrí un chat que en la PC todavía no esté conectado. | Dice "Este chat no está conectado en la PC…" y **Enviar** no se puede usar. |
+| C2 | **Conectar en la PC.** Conectá ese chat en la PC (elegí el modelo y tocá Conectar). En el teléfono, tocá **Actualizar**. | El aviso desaparece y se puede escribir. |
+| C3 | **Mandar.** Escribí algo en "Mensaje para la PC" y tocá **Enviar**. Mejor una pregunta que dependa de lo que ya se habló en ese chat. | En la PC el mensaje aparece en el chat marcado "📱 <tu teléfono>" y la respuesta tiene en cuenta lo anterior (el teléfono no elige el modelo ni el historial). La PC muestra "📱 «…» mandó un mensaje a «…»". En el teléfono se ven tu mensaje ("Vos · desde el teléfono") y la respuesta. |
+| C4 | **Mientras trabaja.** Mandá desde el teléfono un pedido que tarde. | En la PC el panel muestra **Detener**, como en un turno escrito ahí. El teléfono dice "Trabajando en la PC" y no deja escribir hasta que termina. |
+| C5 | **Sin red.** Apagá el Wi-Fi del teléfono, escribí un mensaje y tocá **Enviar**. | Queda "Pendiente: se manda solo al volver la conexión". Prendé el Wi-Fi: se manda **una sola vez** (miralo en la PC). |
+| C6 | **Corte justo después de enviar.** Tocá **Enviar** y apagá el Wi-Fi enseguida; prendelo a los 10 s. | El mensaje aparece **una sola vez** en la PC. Si la PC ya lo tenía, el teléfono dice "La PC ya lo había recibido: no se mandó dos veces". |
+
 Al terminar, podés borrar la carpeta del perfil de prueba (`D:\AMATISTA-prueba-telefono`).
 
 ## Qué se prueba acá y no en el emulador
@@ -64,3 +78,4 @@ Al terminar, podés borrar la carpeta del perfil de prueba (`D:\AMATISTA-prueba-
 - El **firewall** y una conexión **entrante desde otro dispositivo** de la Wi-Fi (A1). El emulador llega por adentro de la propia PC.
 - Un **corte de Wi-Fi real** durante un turno real (A5).
 - **Detener un turno de un modelo real** (B4). En el emulador se cortó un turno contra un modelo falso.
+- **Mandar con un modelo real y un corte de Wi-Fi real** (C3, C5 y C6). En el emulador el corte se simuló sacando el túnel de `adb`, y "la respuesta se perdió" con un modo de depuración.

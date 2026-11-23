@@ -14,8 +14,8 @@ android {
         applicationId = "com.amatista.remote"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0-e52"
+        versionCode = 3
+        versionName = "0.3.0-e53"
     }
 
     buildTypes {

@@ -272,7 +272,7 @@ export interface RunTurnPayload {
   /** E1.4: presente solo cuando el turno lo inicia main (send_to_window, parallel_ask): main guarda `text` como
    *  mensaje de usuario del chat destino, con la marca del chat que lo mando. Sin esto, ese pedido no quedaba
    *  guardado en ningun lado. */
-  injectedBy?: { fromLabel: string }
+  injectedBy?: { fromLabel: string; source?: 'phone' } // E5.3: `source: 'phone'` = lo mando un telefono emparejado
   /** E2.2: tarea explicita de este turno (sub-tareas de la etapa 3, el telefono en la etapa 5). Sin esto, el turno se
    *  une a la tarea activa del chat, si hay (task-store.ts, resolveTaskForRun). */
   taskId?: string
@@ -393,6 +393,8 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
   // queda intacto como handle de cancel de API (desconflaciado: turnInFlight
   // es la SEÑAL de ocupacion, currentTurnAbort el HANDLE de cancel de API).
   session.turnInFlight = true
+  // E5.3: un turno de la PC deja su esfuerzo para los mensajes del telefono (que no lo eligen).
+  if (!payload.injectedBy) session.lastPcEffort = payload.effort
   // E1.6: promesa que se resuelve al final del `finally` de abajo (el turno termino del todo). cancelTurnAndWait()
   // (runtime-state.ts) la usa para cerrar la app, editar o regenerar sin pisar un turno a medio terminar.
   let markTurnSettled!: () => void
@@ -423,7 +425,12 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
   sendSessionEvent(chatId, {
     kind: 'notification',
     method: 'run/started',
-    params: { runId: run.runId, startedAt: run.startedAt, runtime: session.activeRuntime, providerId: session.provider?.id ?? payload.providerId, modelId: session.model?.id ?? payload.modelId, ...(run.taskId ? { taskId: run.taskId } : {}) }
+    params: {
+      runId: run.runId, startedAt: run.startedAt, runtime: session.activeRuntime, providerId: session.provider?.id ?? payload.providerId, modelId: session.model?.id ?? payload.modelId,
+      ...(run.taskId ? { taskId: run.taskId } : {}),
+      // E5.3: el panel de la PC trata como propio un turno que mando el telefono (vigilancia, Detener, cola).
+      ...(payload.injectedBy?.source ? { source: payload.injectedBy.source } : {})
+    }
   })
   // E1.4 (docs/_arch/evolucion/CONTRACT_E1_EJECUCION_CONFIABLE.md §3.2): el texto del asistente lo guarda main, con
   // el mismo id que viaja como `itemId` y que el renderer usa para ese mensaje (doble escritura idempotente).
@@ -547,6 +554,22 @@ export async function runTurnForWindow(chatId: string, payload: RunTurnPayload):
   }
 }
 
+/** E5.3 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.3): arranca un turno que inicia main (un mensaje del
+ *  telefono) SIN esperarlo y devuelve el id de su ejecucion. Los dos guards de runTurnForWindow se comprueban antes,
+ *  sincronicos: un rechazo es un resultado, nunca una promesa rechazada. runTurnForWindow abre la ejecucion (beginRun)
+ *  antes de su primer await, asi que al volver de la llamada el id ya esta en la sesion (lo comprueba
+ *  remote-messages.test.ts). Quien llama atiende `settled` (un error del turno no queda sin manejar). */
+export type StartTurnResult =
+  | { ok: true; runId: string; settled: Promise<RunTurnResult> }
+  | { ok: false; error: 'not_connected' | 'busy' }
+export function startTurnFromMain(chatId: string, payload: RunTurnPayload): StartTurnResult {
+  const session = sessionRegistry.get(chatId)
+  if (!session?.activeRuntime) return { ok: false, error: 'not_connected' }
+  if (session.turnInFlight) return { ok: false, error: 'busy' }
+  const settled = runTurnForWindow(chatId, payload)
+  return { ok: true, runId: session.currentRunId ?? '', settled }
+}
+
 /** E1.3: identidad del motor de una ejecucion, tomada de la sesion (lo conectado), no del panel. */
 function engineIdentityOf(session: SessionRuntimeState, payload: RunTurnPayload): EngineIdentity {
   return {
@@ -578,7 +601,7 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
   // E1.4: turno iniciado por main -- el pedido se guarda como mensaje de usuario del chat destino y, si ese chat se
   // ve en un panel, se le muestra (mismo canal que el resultado de send_to_window en el chat de origen).
   if (payload.injectedBy) {
-    const stored = persistInjectedUserMessage(requestChatId, payload.text, payload.injectedBy.fromLabel)
+    const stored = persistInjectedUserMessage(requestChatId, payload.text, payload.injectedBy.fromLabel, payload.injectedBy.source)
     if (stored && requestChatId) sendToChatWindow(requestChatId, 'chat:incomingMessage', stored as unknown as Record<string, unknown>)
   }
   // Fase 22c: si esta sesion ya se conecto, provider/model ya estan

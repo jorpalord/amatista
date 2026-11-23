@@ -228,7 +228,8 @@ test('aprobacion pendiente: solo el titulo completo, sin id de respuesta ni deta
   const stream = sse('/api/v0/events?chat=chat-f')
   await sleep(250)
   fanOutToRemote('chat-f', 'agent:toolApproval', { id: 'ID-RESPUESTA', title: 'Ejecutar comando: npm run build en el proyecto', detail: 'DETALLE', allowTrust: true })
-  fanOutToRemote('chat-f', 'chat:incomingMessage', { text: 'NO-DEBE-SALIR' })
+  // E5.3 sumo chat:incomingMessage a la lista (remote-messages.test.ts); este sigue afuera.
+  fanOutToRemote('chat-f', 'chat:deleted', { text: 'NO-DEBE-SALIR' })
   fanOutToRemote('chat-f', 'settings:get', { providers: 'NO-DEBE-SALIR' })
   await sleep(150)
   const approval = stream.events.find(e => e.event === 'agent:toolApproval')

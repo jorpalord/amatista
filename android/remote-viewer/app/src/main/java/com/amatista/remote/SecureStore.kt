@@ -54,6 +54,17 @@ class SecureStore(context: Context) {
         get() = prefs.getString("lastEventId", null)
         set(value) { prefs.edit().apply { if (value == null) remove("lastEventId") else putString("lastEventId", value) }.apply() }
 
+    /**
+     * E5.3: mensajes escritos que la PC todavia no acepto. Van cifrados como el token (son texto del usuario) y se
+     * guardan con commit() ANTES de mandarlos: si la app se cierra a mitad del envio, el reintento usa el mismo
+     * clientRequestId y la PC no lo manda dos veces.
+     */
+    fun saveOutbox(json: String) {
+        prefs.edit().apply { if (json == "[]") remove("outbox_ct") else putString("outbox_ct", encrypt(json)) }.commit()
+    }
+
+    fun outbox(): String? = prefs.getString("outbox_ct", null)?.let { runCatching { decrypt(it) }.getOrNull() }
+
     /** "Olvidar esta PC": borra todo, incluidas las claves del Keystore (la del token y la de firma). */
     fun clear() {
         prefs.edit().clear().apply()

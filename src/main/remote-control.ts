@@ -8,12 +8,18 @@
 //   robado no alcanza para controlar. Ventana de hora de ±2 min y nonces de un solo uso (contra la repeticion).
 // - Cancelar exige el runId de la ejecucion EN CURSO: una cancelacion tardia nunca corta un turno nuevo (R5).
 // - Tareas: proyeccion de solo lectura, sin rutas locales, comandos ni salidas de las comprobaciones.
+//
+// E5.3: mandar un mensaje a un chat ya conectado y libre. Proveedor, modelo, sandbox, esfuerzo e historial salen de la
+// sesion y de lo guardado: el telefono solo manda el texto. Idempotente por `clientRequestId` (una reconexion que
+// repite el pedido devuelve la misma ejecucion y no manda nada de nuevo).
 import { createHash, createPublicKey, verify as verifySignature } from 'node:crypto'
-import { getChatTitle } from './chat-store'
-import { hasControl, type PublicRemoteDevice } from './remote-devices'
-import { cancelSessionTurn, sessionRegistry } from './runtime-state'
+import { getChatSessionMeta, getChatTitle, loadChatMessages } from './chat-store'
+import { startTurnFromMain } from './ipc-agent'
+import { findSentRequest, hasControl, recordSentRequest, type PublicRemoteDevice } from './remote-devices'
+import { cancelSessionTurn, sendSessionEvent, sessionRegistry } from './runtime-state'
 import { getTaskDetail, listTasks } from './task-store'
-import type { StoredTask, TaskDetail } from '../shared/types'
+import { persistSystemNotice } from './turn-output'
+import type { ConversationMessage, StoredTask, TaskDetail } from '../shared/types'
 
 export const SIGNATURE_MAX_SKEW_MS = 120_000
 const NONCE_TTL_MS = 2 * SIGNATURE_MAX_SKEW_MS + 10_000
@@ -119,6 +125,73 @@ export function cancelRunFromRemote(chatId: string, runId: unknown): CancelResul
   return { ok: true, runId, destructive }
 }
 export const chatTitleForRemote = (chatId: string): string => getChatTitle(chatId) ?? chatId
+
+// ---- E5.3: mandar un mensaje ----
+export const MAX_REMOTE_MESSAGE_CHARS = 4000
+const CLIENT_REQUEST_ID = /^[A-Za-z0-9-]{16,64}$/
+/** Mismo tope y mismo armado que la interfaz de la PC (App.tsx: toRuntimeHistory, IPC_HISTORY_PAYLOAD_CAP). */
+const HISTORY_CAP = 500
+
+/** Historial del turno: lo GUARDADO del chat (la base es la fuente de verdad, E1.4), nunca algo que mande el telefono. */
+export function remoteTurnHistory(chatId: string): ConversationMessage[] {
+  return loadChatMessages(chatId)
+    .filter(m => m.text.trim())
+    .slice(-HISTORY_CAP)
+    .map(m => ({ role: m.role, text: m.text.trim() }))
+}
+
+export type RemoteSendError = 'bad_request_id' | 'bad_text' | 'not_found' | 'not_connected' | 'busy' | 'request_id_conflict'
+export type RemoteSendResult =
+  | { ok: true; runId: string; duplicate: boolean }
+  | { ok: false; status: 400 | 404 | 409; error: RemoteSendError }
+
+/** Un mensaje del telefono. El orden importa: primero el id (un repetido devuelve lo que ya paso, aunque el chat ahora
+ *  este ocupado justamente por ese turno), despues el chat y la sesion. Un rechazo no queda registrado: el mismo id se
+ *  puede volver a intentar cuando el chat se libere. Entre comprobar y registrar no hay ningun await. */
+export function sendMessageFromRemote(
+  device: Pick<PublicRemoteDevice, 'deviceId' | 'name'>,
+  chatId: string,
+  body: { text?: unknown; clientRequestId?: unknown },
+  now = Date.now()
+): RemoteSendResult {
+  const clientRequestId = body.clientRequestId
+  if (typeof clientRequestId !== 'string' || !CLIENT_REQUEST_ID.test(clientRequestId)) return { ok: false, status: 400, error: 'bad_request_id' }
+  const text = typeof body.text === 'string' ? body.text.trim() : ''
+  if (!text || text.length > MAX_REMOTE_MESSAGE_CHARS) return { ok: false, status: 400, error: 'bad_text' }
+  const fingerprint = sha256Hex(`${chatId}\n${text}`)
+  const previous = findSentRequest(device.deviceId, clientRequestId, now)
+  if (previous) {
+    if (previous.fingerprint !== fingerprint) return { ok: false, status: 409, error: 'request_id_conflict' }
+    return { ok: true, runId: previous.runId, duplicate: true }
+  }
+  if (!getChatSessionMeta(chatId)) return { ok: false, status: 404, error: 'not_found' }
+  const session = sessionRegistry.get(chatId)
+  if (!session?.activeRuntime) return { ok: false, status: 409, error: 'not_connected' }
+  if (session.turnInFlight) return { ok: false, status: 409, error: 'busy' }
+  const started = startTurnFromMain(chatId, {
+    text,
+    chatId,
+    providerId: session.provider?.id ?? '',
+    modelId: session.model?.id ?? '',
+    sandbox: session.sandbox,
+    history: remoteTurnHistory(chatId),
+    ...(session.lastPcEffort ? { effort: session.lastPcEffort } : {}),
+    injectedBy: { fromLabel: device.name, source: 'phone' }
+  })
+  if (!started.ok) return { ok: false, status: 409, error: started.error }
+  recordSentRequest({ deviceId: device.deviceId, clientRequestId, chatId, runId: started.runId, fingerprint }, now)
+  started.settled.catch(error => reportRemoteTurnFailure(chatId, error))
+  return { ok: true, runId: started.runId, duplicate: false }
+}
+
+/** Un turno del telefono que termina con error: en la PC, lo que hace la interfaz cuando falla un turno propio (aviso
+ *  guardado y estado de error del panel); el telefono lo ve por el stream. Mismo texto que el renderer guarda para un
+ *  evento 'error' (App.tsx), con el mismo id: un solo mensaje. */
+function reportRemoteTurnFailure(chatId: string, error: unknown): void {
+  const detail = error instanceof Error ? error.message : String(error)
+  const messageId = persistSystemNotice(chatId, `ERROR AGENTE: ${detail}`)
+  sendSessionEvent(chatId, { kind: 'notification', method: 'error', params: { error: detail, messageId } })
+}
 
 // ---- tareas: solo lectura, sin rutas locales ni contenidos ----
 const MAX_TEXT = 4000

@@ -330,7 +330,8 @@ test('tareas: lista y detalle sin rutas locales, comandos ni salidas; id descono
 })
 
 test('lista blanca v1: metodo o ruta desconocidos 404 aunque el token sea valido; cuerpo grande 413; frecuencia 429', async () => {
-  for (const [method, p] of [['GET', '/api/v1/chats/chat-c/cancel'], ['POST', '/api/v1/chats/chat-c/messages'], ['GET', '/api/v1/settings'],
+  // E5.3 agrego POST .../messages (remote-messages.test.ts): aca queda el GET, y una ruta de E5.5 que todavia no existe.
+  for (const [method, p] of [['GET', '/api/v1/chats/chat-c/cancel'], ['GET', '/api/v1/chats/chat-c/messages'], ['POST', '/api/v1/chats/chat-c/approvals'], ['GET', '/api/v1/settings'],
     ['POST', '/api/v1/me'], ['DELETE', '/api/v1/tasks'], ['POST', '/api/v1/chats/../settings/cancel'], ['POST', '/api/v1/chats/a%2Fb/cancel'], ['GET', '/api/v1/tasks/otra-cosa']]) {
     assert.equal((await request(method, p, bearer(phoneC), method === 'POST' ? '{}' : undefined)).status, 404, `${method} ${p}`)
   }

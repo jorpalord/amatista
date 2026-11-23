@@ -12,6 +12,9 @@
 // privada vive en su Keystore y no se puede exportar), y confirmacion EN LA PC con 6 digitos que el telefono calcula
 // de su propia clave. Vencimientos por inactividad: el dispositivo a los 30 dias sin verse; el control, a los 30 dias
 // sin usarse (vuelve a solo lectura). Se aplican al leer, sin temporizadores.
+//
+// E5.3: remote-requests.json -- los mensajes del telefono ya atendidos, por `clientRequestId` (idempotencia: una
+// reconexion que repite el pedido no repite el envio). Guarda la huella del pedido (hash), nunca el texto.
 import { createHash, createHmac, createPublicKey, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
@@ -47,6 +50,7 @@ const configDir = (): string => getAppDataSubdir('config')
 const accessFile = (): string => path.join(configDir(), 'remote-access.json')
 const devicesFile = (): string => path.join(configDir(), 'remote-devices.json')
 const auditFile = (): string => path.join(configDir(), 'remote-access.log')
+const sentRequestsFile = (): string => path.join(configDir(), 'remote-requests.json')
 
 function readJson<T>(file: string, fallback: T): T {
   if (!existsSync(file)) return fallback
@@ -462,4 +466,53 @@ export function touchControlUse(deviceId: string): void {
   const devices = readDevices()
   const now = new Date().toISOString()
   writeDevices(devices.map(d => d.deviceId === deviceId && d.control ? { ...d, control: { ...d.control, lastUsedAt: now } } : d))
+}
+
+// ---- E5.3: pedidos ya atendidos (idempotencia por clientRequestId) ----
+/** Un mensaje del telefono que ya arranco un turno. `fingerprint` = SHA-256 del chat y el texto: el mismo id con otro
+ *  contenido es un error del telefono, no una repeticion. */
+export interface SentRequest { deviceId: string; clientRequestId: string; chatId: string; runId: string; fingerprint: string; at: number }
+/** Lo que dura el recuerdo: lo mismo que un dispositivo sin conectarse (despues, el dispositivo mismo ya vencio). */
+export const SENT_REQUEST_TTL_MS = DEVICE_IDLE_EXPIRY_MS
+const SENT_REQUESTS_MAX = 500
+/** Copia en memoria: si el disco fallara al guardar, el mismo proceso igual reconoce la repeticion. */
+const sentInMemory = new Map<string, SentRequest>()
+const sentKey = (deviceId: string, clientRequestId: string): string => `${deviceId}|${clientRequestId}`
+const isSentRequest = (value: unknown): value is SentRequest => {
+  const r = value as Partial<SentRequest> | null
+  return !!r && typeof r.deviceId === 'string' && typeof r.clientRequestId === 'string' && typeof r.chatId === 'string' &&
+    typeof r.runId === 'string' && typeof r.fingerprint === 'string' && typeof r.at === 'number'
+}
+function readSentRequests(now: number): SentRequest[] {
+  const list = readJson<unknown>(sentRequestsFile(), [])
+  return Array.isArray(list) ? list.filter(isSentRequest).filter(r => now - r.at <= SENT_REQUEST_TTL_MS) : []
+}
+
+export function findSentRequest(deviceId: string, clientRequestId: string, now = Date.now()): SentRequest | null {
+  const key = sentKey(deviceId, clientRequestId)
+  const inMemory = sentInMemory.get(key)
+  if (inMemory && now - inMemory.at <= SENT_REQUEST_TTL_MS) return inMemory
+  return readSentRequests(now).find(r => sentKey(r.deviceId, r.clientRequestId) === key) ?? null
+}
+
+/** Solo para verificacion: olvida la copia en memoria (como un reinicio de la app); queda lo guardado en disco. */
+export function forgetSentRequestsInMemoryForTests(): void { sentInMemory.clear() }
+
+/** Se llama en el mismo tick en que arranca el turno (sin await de por medio): un pedido repetido que llegue despues
+ *  ya lo encuentra. */
+export function recordSentRequest(entry: Omit<SentRequest, 'at'>, now = Date.now()): void {
+  const record: SentRequest = { ...entry, at: now }
+  const key = sentKey(entry.deviceId, entry.clientRequestId)
+  sentInMemory.set(key, record)
+  if (sentInMemory.size > SENT_REQUESTS_MAX) {
+    const oldest = sentInMemory.keys().next().value
+    if (oldest !== undefined) sentInMemory.delete(oldest)
+  }
+  try {
+    const list = readSentRequests(now).filter(r => sentKey(r.deviceId, r.clientRequestId) !== key)
+    list.push(record)
+    writeJsonAtomic(sentRequestsFile(), list.slice(-SENT_REQUESTS_MAX))
+  } catch (error) {
+    audit('sent-request-not-saved', { deviceId: entry.deviceId, reason: error instanceof Error ? error.message.slice(0, 120) : 'desconocido' })
+  }
 }
