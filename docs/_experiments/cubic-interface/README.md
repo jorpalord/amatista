@@ -2,14 +2,14 @@
 
 Fecha: 2026-11-11 (mockup); 2026-11-22 (implementación). Rama: `experiment/amatista-cubic`, creada desde `master`. El mockup vino de `codex/amatista-cubic-interface`, un worktree aparte que ya se quitó.
 
-Estado: la aplicación incorpora esta interfaz en la rama `experiment/amatista-cubic`, por incrementos K1 a VZ2: el cubo con los paneles reales, su visibilidad conectada a main, arriba y abajo con los datos del chat de frente, accesibilidad, manipulación manual, voz (dictado, lectura y conversación), y Q, el asistente personal. **No está integrada en `master`.** El diseño vigente es [DISENO_V2_PANELES_Y_XR.md](DISENO_V2_PANELES_Y_XR.md); el mockup de esta página es la propuesta visual original y sus datos son simulados.
+Estado: la aplicación incorpora esta interfaz en la rama `experiment/amatista-cubic`, por incrementos K1 a VZ3: el cubo con los paneles reales, su visibilidad conectada a main, arriba y abajo con los datos del chat de frente, accesibilidad, manipulación manual, voz (dictado, lectura, conversación y comandos para el cubo), y Q, el asistente personal. **No está integrada en `master`.** El diseño vigente es [DISENO_V2_PANELES_Y_XR.md](DISENO_V2_PANELES_Y_XR.md); el mockup de esta página es la propuesta visual original y sus datos son simulados.
 
 ## Abrir la guía
 
 - [Especificación de producto y diseño](SPEC.md).
 - [Contrato de implementación](CONTRACT.md).
 - [Diseño vigente: los paneles son las caras, pensado para VR y lentes](DISENO_V2_PANELES_Y_XR.md).
-- Etapas implementadas: [K1](K1.md) · [K2](K2.md) · [K3](K3.md) · [K4](K4.md) · [M1](M1.md) · [VZ1](VZ1.md) · [Q1](Q1.md) · [Q2](Q2.md) · [VZ2](VZ2.md).
+- Etapas implementadas: [K1](K1.md) · [K2](K2.md) · [K3](K3.md) · [K4](K4.md) · [M1](M1.md) · [VZ1](VZ1.md) · [Q1](Q1.md) · [Q2](Q2.md) · [VZ2](VZ2.md) · [VZ3](VZ3.md).
 - [Imagen original, referencia visual normativa](assets/amatista-cubic-reference.png).
 - [Mockup interactivo](mockup/index.html): abrir en Chrome/Edge con doble clic.
 - [Verificación del mockup](VERIFICATION.md).

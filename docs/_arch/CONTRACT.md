@@ -7402,7 +7402,7 @@ Archivos (commit "Espacio cubico Q2: Q delega al taller"): `src/main/q-assistant
   - **Un comando es la frase entera**; nunca se escribe ni se manda.
   - **Al modelo barato le llega solo la prosa**, recortada en main. Sin modelo barato elegido, no se usa otra conexión.
   - **El texto del chat de Q no sale a otro modelo**, ni por el resumen hablado ni por la compactación.
-  - **Un solo uso del micrófono a la vez.** La conversación se apaga (y se cortan las pistas):
+  - **Un solo uso del micrófono a la vez.** La conversación se apaga (y se cortan las pistas). **Cambiado en VZ3:** la conversación pasa a ser de la ventana y sigue al chat de frente; girar ya no la apaga (ver VZ3):
     - si el panel deja de estar de frente;
     - si se cierra el globo de Q;
     - si otro uso toma el micrófono.
@@ -7423,6 +7423,57 @@ Archivos (commit "Espacio cubico Q2: Q delega al taller"): `src/main/q-assistant
 - Los comandos con Whisper real.
 
 Archivos: `src/shared/voice-conversation.ts`, `src/main/voice-summary.ts`, `src/renderer/src/VoiceConversation.tsx`, `tests/regression/voice-conversation.test.ts` (nuevos), `src/main/ipc-voice.ts`, `src/main/compaction-engine.ts`, `src/renderer/src/Voice.tsx`, `src/renderer/src/App.tsx`, `src/renderer/src/CubeLayout.tsx` (el aviso "Aprobación pendiente", con tilde), `src/renderer/src/assets/main.css`, `src/shared/types.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`.
+
+### VZ3 — Comandos de voz para el cubo, y Q por voz
+
+**Contrato:**
+- **Intenciones del cubo como datos** (`src/shared/spatial-layout.ts`):
+  - `CubeIntent = { kind: 'ring'; steps: 1 | -1 } | { kind: 'panel'; index } | { kind: 'top' } | { kind: 'bottom' } | { kind: 'overview' } | { kind: 'expand' } | { kind: 'back' }` y `CubeViewState { orientation, overview, expanded }`.
+  - `applyCubeIntent(intent, state, panelCount): CubeViewState | null` es pura y tiene las mismas reglas que los botones y las teclas:
+    - girar o traer un panel sale de la vista general;
+    - la vista general reduce;
+    - `back` es `escapeAction` (reduce primero);
+    - `null` si no cambia nada: no hay ese panel, no hay paneles, ya está en la vista general o en un panel sin nada que reducir.
+- **`CubeView`** (`CubeLayout.tsx`) suma:
+  - `applyIntent(intent): boolean`;
+  - `frontPanelId`: el panel de frente si es una cara lateral con panel y fuera de la vista general; si no, `null`;
+  - `derivedPanelId`: el panel cuyos datos muestran arriba o abajo.
+- **Comandos** (`src/shared/voice-conversation.ts`):
+  - `parseVoiceNavigation(text): VoiceNavigation | null`, con `VoiceNavigation` = las intenciones de `CubeIntent` (`back` con `toCube?`), más `{ kind: 'layout'; mode: 'grid' | 'cube' }`, `{ kind: 'q' }` y `{ kind: 'workshop' }`;
+  - frase entera, normalizada con `normalizeSpoken`. El nombre adelante y "por favor" son opcionales; Q se reconoce como "q", "cu" o "kiu".
+  - `voiceTargetPanel({ mode, qOpen, qPanelId, layout, focusedPanelId, cubeFrontPanelId }): string | null`.
+- **Conversación de la ventana** (`VoiceConversation.tsx`, cambia la de VZ2):
+  - `useConversation(host)` vive en `App`;
+  - `ConversationHost { targetPanelId, getTarget(), getCommandTarget(), voice?, navigate(navigation): string }`;
+  - `VoiceTarget { panelId, chatId, title, turnActive, approvalPending, readComposer, insertText, submit, cancelTurn }`, que cada `ChatPanel` registra (`registerVoiceTarget`) con sus funciones al día;
+  - `speakAnswer(messageId, markdown, chatId)`;
+  - `ConversationButton { conversation, isTarget, disabled?, onPress }` y `ConversationStatus { conversation, floating? }`.
+- **`App`:**
+  - `voiceMode: 'front' | 'q'`;
+  - `voiceNavigate(navigation)` hace la navegación y devuelve el aviso. En la grilla, siguiente, anterior y "panel N" mueven el foco; lo demás del cubo avisa "decí «vista de cubo»";
+  - `pressConversation(panelId)`;
+  - cerrar el globo de Q con un click mientras se le habla termina la conversación;
+  - `ChatPanelProps` suma `conversation`, `isVoiceTarget`, `onConversationPress` y `registerVoiceTarget`.
+- **Invariantes:**
+  - **Ningún comando de voz envía, aprueba ni cierra un panel.** Producen las mismas intenciones que los botones.
+  - **Un comando es la frase entera**; una palabra común suelta ("siguiente", "tareas") no navega. Ningún comando se manda como mensaje.
+  - **Un solo micrófono para la ventana.** La conversación sigue al chat de frente (cubo), al enfocado (grilla) o a Q; navegar no la corta ni reabre el micrófono.
+  - **Fuera de un panel (arriba, abajo, la vista general o una cara sin panel), solo comandos**, con el indicador flotando a la vista. "detener" corta el turno del panel cuyos datos se ven.
+  - **Lo dicho solo se manda al chat en cuyo composer quedó.** Si la conversación cambia de chat durante la cuenta, el envío se frena.
+  - **Q recibe la voz solo con su globo abierto.** El globo abierto no le roba la conversación al taller. Cerrarlo con un click termina la conversación; "volvé al taller" la pasa.
+
+**Verificación:**
+- `tests/regression/voice-navigation.test.ts`: 7 pruebas y **9 mutaciones**, todas detectadas.
+- App real con 3 paneles en el cubo (almacenamiento aislado, sin acceso a cuentas, modelo y motor falsos, micrófono sintético): **18/18**.
+- La prueba de VZ2, ajustada a lo que cambia VZ3 (pasar a Q y girar ya no cortan la conversación): **36/36**. Con el mismo build: VZ1 34/34, Q1 31/31 y Q2 20/20; suite 371/371 en 3 de 3 corridas.
+- Detalle en [VZ3.md](../_experiments/cubic-interface/VZ3.md).
+
+**No verificado:**
+- El texto exacto de Whisper para cada comando.
+- Un micrófono físico.
+- Navegar por voz con una aprobación pendiente en otra cara.
+
+Archivos: `src/renderer/src/App.tsx`, `src/renderer/src/VoiceConversation.tsx`, `src/renderer/src/CubeLayout.tsx`, `src/shared/spatial-layout.ts`, `src/shared/voice-conversation.ts`, `src/renderer/src/assets/main.css`, `tests/regression/voice-navigation.test.ts` (nuevo).
 
 ## Fix — el resumen de pasos no cuenta como hecho lo que no se completó (rama experiment/amatista-cubic)
 

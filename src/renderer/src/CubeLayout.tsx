@@ -8,6 +8,8 @@
 // sigue enganchado a su sesion) -- criterio V11 del diseno.
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type DOMAttributes, type ReactNode, type RefObject } from 'react'
 import {
+  applyCubeIntent,
+  type CubeIntent,
   cubeTransform,
   dragOrientation,
   escapeAction,
@@ -59,6 +61,12 @@ export interface CubeView {
   isPanelInteractive(index: number): boolean
   /** K2: gira el cubo hasta dejar ese panel de frente (sale de la vista general). */
   bringPanelToFront(panelId: string): void
+  /** VZ3: el panel de frente si se puede usar (cara lateral con panel, fuera de la vista general); si no, null. */
+  frontPanelId: string | null
+  /** VZ3: el panel cuyos datos muestran arriba o abajo (null en el anillo o en la vista general). */
+  derivedPanelId: string | null
+  /** VZ3: aplica una intencion del cubo (la voz), con el mismo resultado que los botones. false si no cambia nada. */
+  applyIntent(intent: CubeIntent): boolean
   extraFaces: ReactNode
   controls: ReactNode
 }
@@ -190,6 +198,17 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
     move(orientationForFace(face, orientationRef.current), false)
     return true
   }, [panels, move])
+  // VZ3: una intencion del cubo (la voz) con las mismas reglas que los botones y las teclas (applyCubeIntent).
+  const applyIntent = useCallback((intent: CubeIntent): boolean => {
+    const current = { orientation: orientationRef.current, overview: overviewRef.current, expanded: expandedRef.current }
+    const next = applyCubeIntent(intent, current, panels.length)
+    if (!next) return false
+    if (next.orientation.yaw !== current.orientation.yaw || next.orientation.pitch !== current.orientation.pitch || next.overview !== current.overview) {
+      move(next.orientation, next.overview)
+    }
+    if (!next.overview && next.expanded !== current.expanded) toggleExpanded(next.expanded)
+    return true
+  }, [panels.length, move, toggleExpanded])
   const previousSync = useRef<{ enabled: boolean; focus: string | null }>({ enabled: false, focus: null })
   useEffect(() => {
     const previous = previousSync.current
@@ -262,6 +281,7 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
     return {
       stageRef, rotorRef, stageAria: {}, stageClassName: 'panels-grid', stageStyle: undefined, stageHandlers: {}, rotorStyle: undefined,
       slotProps: () => ({}), isPanelFlat: () => true, isPanelInteractive: () => true, bringPanelToFront: () => {},
+      frontPanelId: null, derivedPanelId: null, applyIntent: () => false,
       extraFaces: null, controls: null
     }
   }
@@ -522,6 +542,9 @@ export function useCubeView(enabled: boolean, panels: CubePanel[], options: Cube
     isPanelFlat: index => !animating && !dragging && isPanelInteractive(index),
     isPanelInteractive,
     bringPanelToFront: panelId => { bringPanelToFront(panelId) },
+    frontPanelId: overview ? null : frontPanelId,
+    derivedPanelId: !overview && (front === 'top' || front === 'bottom') && lateralUnder.kind === 'panel' ? panels[lateralUnder.slot]?.panelId ?? null : null,
+    applyIntent,
     extraFaces,
     controls
   }

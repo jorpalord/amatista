@@ -2285,6 +2285,11 @@ body,
 .conversation-hold { padding: 2px 10px; border-radius: 999px; border: 1px solid #b796ff; background: transparent; color: #e6dcff; font-size: 12px; cursor: pointer; }
 .conversation-hold:hover { background: #3a2a63; }
 .conversation-hold:focus-visible { outline: 2px solid #e6dcff; outline-offset: 2px; }
+/* VZ3: la conversacion le habla a otro chat (este boton se la pasa a este). */
+.mic-btn.conversation-btn-elsewhere { border-color: #6d3fd6; color: #c9b6f5; }
+/* VZ3: fuera de un panel (arriba, abajo, la vista general), el indicador flota sobre el cubo, justo encima de su barra
+   de controles (que queda a la vista: abajo, a 14 px, de unos 44 px de alto). */
+.dictation-status.conversation-floating { position: absolute; left: 50%; bottom: 68px; transform: translateX(-50%); z-index: 6; margin: 0; max-width: min(640px, 92%); box-shadow: 0 10px 30px rgba(0,0,0,.45); }
 @media (prefers-reduced-motion: reduce) {
   .mic-live-dot { animation: none; }
 }

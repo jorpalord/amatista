@@ -60,6 +60,8 @@ Con parlantes, el micrófono escucha la lectura. Para que Amatista no se interru
 
 ### Un solo micrófono a la vez
 
+> **Cambiado en [VZ3](VZ3.md):** la conversación pasó a ser de la ventana y sigue al chat de frente. Girar ya no la apaga, y el botón de Q le pasa la conversación (no apaga la del panel).
+
 Prender la conversación en un panel apaga la de otro, y un dictado de VZ1 también la apaga ("Conversación terminada: el micrófono pasó al dictado o a otro chat"). Así, lo que se dicta en un panel no lo escucha ni lo manda otro.
 
 La conversación también se apaga, y se cortan las pistas del micrófono:

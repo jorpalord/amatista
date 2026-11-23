@@ -147,6 +147,58 @@ export function escapeAction(orientation: CubeOrientation, overview: boolean, ex
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// VZ3 (§4.1, §4c): las intenciones del cubo como datos. Las produce la voz hoy (y despues mandos, manos o mirada); el
+// resultado es el mismo que el de los botones y las teclas.
+
+export type CubeIntent =
+  | { kind: 'ring'; steps: 1 | -1 }
+  | { kind: 'panel'; index: number }
+  | { kind: 'top' }
+  | { kind: 'bottom' }
+  | { kind: 'overview' }
+  | { kind: 'expand' }
+  | { kind: 'back' }
+
+export interface CubeViewState {
+  orientation: CubeOrientation
+  overview: boolean
+  expanded: boolean
+}
+
+/**
+ * El estado del cubo despues de una intencion, o null si no cambia nada (no hay ese panel, ya esta en la vista general,
+ * no hay de donde volver). Las mismas reglas que los botones: girar sale de la vista general; la vista general reduce;
+ * "volver" reduce primero y despues sale de la vista general o de arriba/abajo (escapeAction).
+ */
+export function applyCubeIntent(intent: CubeIntent, state: CubeViewState, panelCount: number): CubeViewState | null {
+  const { orientation, overview, expanded } = state
+  switch (intent.kind) {
+    case 'ring':
+      if (panelCount === 0) return null
+      return { orientation: rotateRing(orientation, intent.steps), overview: false, expanded }
+    case 'panel': {
+      const face = LATERAL_FACES[intent.index]
+      if (!Number.isInteger(intent.index) || intent.index < 0 || intent.index >= Math.min(panelCount, LATERAL_FACES.length) || !face) return null
+      return { orientation: orientationForFace(face, orientation), overview: false, expanded }
+    }
+    case 'top':
+    case 'bottom':
+      return { orientation: orientationForFace(intent.kind, orientation), overview: false, expanded }
+    case 'overview':
+      return overview ? null : { orientation, overview: true, expanded: false }
+    case 'expand':
+      if (overview) return { orientation: orientationForFace(frontFace(orientation), orientation), overview: false, expanded: true }
+      return expanded ? null : { orientation, overview: false, expanded: true }
+    case 'back': {
+      const action = escapeAction(orientation, overview, expanded)
+      if (!action) return null
+      if (action.kind === 'collapse') return { orientation, overview, expanded: false }
+      return { orientation: action.orientation, overview: false, expanded }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // M1 (§4b): inercia. Al soltar rapido, el giro sigue y frena solo; despues se alinea a la cara mas cercana (D6). Puro:
 // la misma regla sirve para el mouse hoy y para las manos en XR.
 

@@ -4,7 +4,7 @@
 
 ## ABIERTO — Espacio cúbico (rama experiment/amatista-cubic): lo no verificado y lo que sigue (2026-11-22)
 
-La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2 y VZ2 sobre `master`. **No está integrada en `master`.** Contrato: `CONTRACT.md` → "Espacio cúbico (rama experiment/amatista-cubic)". Diseño y plan: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` §5. Lo que sigue quedó sin verificar o abierto (fuente: la sección "No verificado" o "Sigue" del doc de cada etapa).
+La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2, VZ2 y VZ3 sobre `master`. **No está integrada en `master`.** Contrato: `CONTRACT.md` → "Espacio cúbico (rama experiment/amatista-cubic)". Diseño y plan: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` §5. Lo que sigue quedó sin verificar o abierto (fuente: la sección "No verificado" o "Sigue" del doc de cada etapa).
 
 **No verificado, por etapa:**
 - **K1:** el navegador integrado al girar (la prueba no lo activó); un turno real de un modelo mientras se gira (V4).
@@ -22,6 +22,7 @@ La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2 
   - ElevenLabs en la conversación.
   - Un modelo barato real haciendo el resumen.
   - Los comandos con el texto real de Whisper.
+- **VZ3:** el texto exacto que devuelve Whisper real para cada comando (las variantes se cubrieron con texto armado a mano); un micrófono físico; navegar por voz con una aprobación pendiente en otra cara.
 - **Encontrado en la prueba de VZ2, anterior a la rama, resuelto:** la etiqueta de pasos de una respuesta contaba cada `write_file` como "editó 1 archivo", aunque la escritura se hubiera rechazado y el archivo no existiera. Ahora lo que no se completó se dice aparte ("1 archivo no se editó"). Ver CONTRACT.md, "Fix — el resumen de pasos no cuenta como hecho lo que no se completó".
 - **Aceptación del experimento** (V1 a V11, ver el estado de implementación de `docs/_experiments/cubic-interface/CONTRACT.md`): siguen pendientes V1 (comparación con la referencia), V4 (turno real mientras se gira), V7 (vista nativa real) y V10 (ventanas chicas); V3 está a medias (falta con 1 panel y al volver de "Ampliar").
 
@@ -33,7 +34,7 @@ La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2 
 
 **Lo que sigue (DISENO_V2 §5):**
 - **K5:** desarrollo (editor, diff, terminal). Fuera del primer alcance (D7); prueba a definir.
-- **VZ3:** comandos de voz para el cubo, con las mismas intenciones (§4c); ningún comando de voz aprueba nada. Q1.md suma "oye Q".
+- **"Oye Q"** (decisión del usuario, 2026-11-22: más adelante): hablarle a Q sin prender nada. Exige un micrófono que escuche siempre y un detector de palabra clave local que hoy no está instalado; necesita su propia decisión de privacidad y una descarga autorizada.
 - **VZ4:** voz en visores y lentes por el puente remoto, después de X2, con las mismas reglas que E5.
 - **X1:** investigación XR (WebXR en Electron, navegadores de los visores, lentes como monitor): un informe con pruebas reales, sin promesas.
 - **X2:** cliente XR mínimo **de solo lectura** sobre el puente remoto; necesita E5.1 y E5.2.

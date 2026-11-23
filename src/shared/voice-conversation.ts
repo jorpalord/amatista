@@ -197,6 +197,85 @@ export function parseVoiceCommand(text: string): VoiceCommand | null {
   return null
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// VZ3 (docs/_experiments/cubic-interface/VZ3.md): comandos de navegacion. Las mismas intenciones del cubo (§4.1) y el
+// paso entre Q y el taller. Como los de VZ2, solo la frase entera; ninguno envia, aprueba ni cierra un panel.
+
+export type VoiceNavigation =
+  | { kind: 'ring'; steps: 1 | -1 }
+  | { kind: 'panel'; index: number }
+  | { kind: 'top' }
+  | { kind: 'bottom' }
+  | { kind: 'overview' }
+  | { kind: 'expand' }
+  | { kind: 'back'; toCube?: boolean }
+  | { kind: 'layout'; mode: 'grid' | 'cube' }
+  | { kind: 'q' }
+  | { kind: 'workshop' }
+
+const NAV_PHRASES: ReadonlyArray<[readonly string[], VoiceNavigation]> = [
+  [['siguiente panel', 'panel siguiente', 'el siguiente panel', 'el panel siguiente', 'proximo panel', 'el proximo panel', 'pasa al siguiente panel',
+    'pasa al panel siguiente', 'anda al siguiente panel', 'gira a la derecha', 'gira derecha', 'a la derecha', 'derecha'], { kind: 'ring', steps: 1 }],
+  [['panel anterior', 'el panel anterior', 'pasa al panel anterior', 'anda al panel anterior', 'volve al panel anterior', 'gira a la izquierda',
+    'gira izquierda', 'a la izquierda', 'izquierda'], { kind: 'ring', steps: -1 }],
+  [['arriba', 'mira arriba', 'anda arriba', 'gira arriba', 'gira hacia arriba', 'mostrame las tareas', 'mostrame tareas', 'ver las tareas',
+    'mostrame la evidencia', 'mostrame las tareas y la evidencia'], { kind: 'top' }],
+  [['abajo', 'mira abajo', 'anda abajo', 'gira abajo', 'gira hacia abajo', 'mostrame la memoria', 'mostrame el sistema',
+    'mostrame la memoria y el sistema', 'ver la memoria'], { kind: 'bottom' }],
+  [['vista general', 'la vista general', 'mostrame todo', 'mostrame todos los paneles'], { kind: 'overview' }],
+  [['enfoca', 'enfoca el panel', 'amplia', 'ampliar', 'amplia el panel', 'agranda', 'agranda el panel'], { kind: 'expand' }],
+  [['volve', 'volver', 'atras', 'reduci', 'reducir', 'achica', 'volve al panel'], { kind: 'back' }],
+  [['volve al cubo', 'volver al cubo'], { kind: 'back', toCube: true }],
+  [['vista de cubo', 'vista cubo', 'pasa al cubo', 'mostrame el cubo'], { kind: 'layout', mode: 'cube' }],
+  [['vista de grilla', 'vista grilla', 'pasa a la grilla', 'mostrame la grilla'], { kind: 'layout', mode: 'grid' }],
+  [['volve al taller', 'volver al taller', 'pasame al taller', 'anda al taller', 'pasa al taller', 'cerra q', 'cerra a q'], { kind: 'workshop' }]
+]
+
+const PANEL_NUMBER: Readonly<Record<string, number>> = {
+  '1': 1, uno: 1, primero: 1, primer: 1,
+  '2': 2, dos: 2, segundo: 2,
+  '3': 3, tres: 3, tercero: 3, tercer: 3,
+  '4': 4, cuatro: 4, cuarto: 4
+}
+const PANEL_PHRASE = /^(?:(?:trae|traeme|mostrame|anda al|anda a|pasa al|pasa a|ir al|ir a|abri)\s+)?(?:el\s+)?(?:panel\s+(\S+)|(primer|segundo|tercer|cuarto)\s+panel)$/
+/** Q por su nombre: Whisper lo escribe "Q", "Cu" o "Kiu". */
+const Q_NAME = '(?:q|cu|kiu)'
+const Q_PHRASE = new RegExp(`^(?:(?:pasame|pasa|cambia|quiero hablar|hablar|habla)\\s+(?:con|a)\\s+${Q_NAME}|(?:abri|abre|llama|llama a)\\s+(?:a\\s+)?${Q_NAME})$`)
+
+/** Un comando de navegacion si la frase ENTERA lo es ("panel 2" si; "el panel 2 tiene un error" no). */
+export function parseVoiceNavigation(text: string): VoiceNavigation | null {
+  // Aca el nombre adelante no se saca antes: "Q" puede ser el destino ("pasame con Q").
+  let spoken = normalizeSpoken(text).replace(/\s+por favor$/, '').replace(/^por favor\s+/, '').trim()
+  if (!spoken) return null
+  if (Q_PHRASE.test(spoken)) return { kind: 'q' }
+  spoken = spoken.replace(ADDRESS_PREFIX, '')
+  for (const [phrases, navigation] of NAV_PHRASES) {
+    if (phrases.includes(spoken)) return navigation
+  }
+  const panel = PANEL_PHRASE.exec(spoken)
+  if (panel) {
+    const number = PANEL_NUMBER[panel[1] ?? panel[2]]
+    if (number) return { kind: 'panel', index: number - 1 }
+  }
+  return null
+}
+
+/**
+ * A quien le habla la conversacion: Q si se la paso a Q y su globo esta abierto; si no, el panel de frente (cubo) o el
+ * enfocado (grilla). En el cubo, arriba, abajo, la vista general o una cara sin panel: nadie (solo comandos).
+ */
+export function voiceTargetPanel(state: {
+  mode: 'front' | 'q'
+  qOpen: boolean
+  qPanelId: string
+  layout: 'grid' | 'cube'
+  focusedPanelId: string | null
+  cubeFrontPanelId: string | null
+}): string | null {
+  if (state.mode === 'q' && state.qOpen) return state.qPanelId
+  return state.layout === 'cube' ? state.cubeFrontPanelId : state.focusedPanelId
+}
+
 /** Lo escuchado parece el eco de lo que Amatista estaba leyendo (la mayoria de sus palabras estan en lo leido). */
 export function isLikelyEcho(transcript: string, spoken: string): boolean {
   const heard = normalizeSpoken(transcript).split(' ').filter(word => word.length > 1)

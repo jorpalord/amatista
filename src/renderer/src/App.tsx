@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type Dispatch, type SetStateAction } from 'react'
 import { createPortal } from 'react-dom'
 import type {
   AppSettings,
@@ -28,7 +28,8 @@ import { TaskControl } from './TaskPanel'
 import { useCubeView } from './CubeLayout'
 import { MemoryFace, TasksFace } from './CubeFaces'
 import { DictationStatus, MicButton, readAloud, SpeakButton, useDictation, useReader, VoiceSettingsSection } from './Voice'
-import { ConversationButton, ConversationStatus, useConversation } from './VoiceConversation'
+import { ConversationButton, ConversationStatus, useConversation, type Conversation, type VoiceTarget } from './VoiceConversation'
+import { voiceTargetPanel, type VoiceNavigation } from '../../shared/voice-conversation'
 import { findQModel, QDrawer, QMemoryView, qModelLabel, QModelPicker } from './QAssistant'
 import { isQChat, Q_CHAT_ID, Q_CHAT_TITLE, Q_PANEL_ID } from '../../shared/q-assistant'
 import { insertDictation, isDictationShortcut } from '../../shared/voice'
@@ -1572,6 +1573,14 @@ interface ChatPanelProps {
   variant?: 'q'
   /** Q2: abre (o enfoca) el chat del taller de una tarjeta "Ver en el panel". */
   onOpenChat?: (chatId: string) => void
+  /** VZ3: la conversacion por voz es de la ventana (App) y le habla a un chat por vez. */
+  conversation: Conversation
+  /** VZ3: la conversacion le habla a este chat (su indicador, su lectura, su Escape). */
+  isVoiceTarget: boolean
+  /** VZ3: el boton de conversacion de este composer (prende, pasa la conversacion aca o la apaga). */
+  onConversationPress: () => void
+  /** VZ3: registra este chat como destino posible de la voz (null al desmontar). */
+  registerVoiceTarget: (panelId: string, handle: { current: VoiceTarget | null } | null) => void
 }
 
 /**
@@ -1628,7 +1637,11 @@ function ChatPanel(props: ChatPanelProps) {
     spatialTransformed = false,
     spatiallyHidden = false,
     variant,
-    onOpenChat
+    onOpenChat,
+    conversation,
+    isVoiceTarget,
+    onConversationPress,
+    registerVoiceTarget
   } = props
   const isQ = variant === 'q'
 
@@ -1833,20 +1846,26 @@ function ChatPanel(props: ChatPanelProps) {
   const catalogChangeSignalRef = useRef(catalogChangeSignal)
 
   const activeChat = chatSessions.find(chat => chat.id === chatId) ?? chatSessions[0] ?? generalChatSession()
-  // Voz, VZ2: modo conversacion (manos libres). Lo dicho entra al composer como el dictado y se manda con el MISMO
-  // envio que Enviar (encola si hay un turno); "detener" usa el MISMO Detener. Con una aprobacion pendiente nada se
-  // manda solo: la voz no aprueba. Si el panel deja de estar de frente, se apaga.
-  const conversation = useConversation({
+  // Voz, VZ2/VZ3: este chat como destino de la conversacion (que vive en App y le habla al chat de frente). Lo dicho
+  // entra al composer como el dictado y se manda con el MISMO envio que Enviar (encola si hay un turno); "detener" usa
+  // el MISMO Detener. Con una aprobacion pendiente nada se manda solo: la voz no aprueba. Las funciones se renuevan en
+  // cada render: la conversacion siempre usa las del momento.
+  const voiceTargetRef = useRef<VoiceTarget | null>(null)
+  voiceTargetRef.current = {
+    panelId,
     chatId: activeChat.id,
-    blocked: spatiallyHidden,
+    title: isQ ? 'Q' : activeChat.title,
     turnActive,
     approvalPending: Boolean(approval || toolApproval),
-    voice: settings.voice,
     readComposer: () => ({ text: textareaRef.current?.value ?? prompt, attachments: pendingAttachments.length }),
     insertText: insertSpokenText,
     submit: () => void sendPrompt(),
     cancelTurn: () => cancelAgent()
-  })
+  }
+  useEffect(() => {
+    registerVoiceTarget(panelId, voiceTargetRef)
+    return () => registerVoiceTarget(panelId, null)
+  }, [panelId, registerVoiceTarget])
   const activeProvider = useMemo(
     () => pickProvider(settings, activeChat.providerId),
     [settings, activeChat.providerId]
@@ -3236,12 +3255,12 @@ function ChatPanel(props: ChatPanelProps) {
     if (!was && turnActive) turnCancelledRef.current = false
     // Voz, VZ1: con "leer cada respuesta nueva" prendido, se lee la respuesta que acaba de terminar, solo si este
     // panel es el chat de frente (enfocado y, en el cubo, de frente). Mismo commit: currentMessages ya la tiene.
-    // VZ2: con el modo conversacion prendido en este panel, se lee siempre (resumida si es larga). Una respuesta
-    // cortada con Detener (o "detener") no se lee.
+    // VZ2/VZ3: si la conversacion le habla a este chat, se lee siempre (resumida si es larga). Una respuesta cortada
+    // con Detener (o "detener") no se lee.
     if (was && !turnActive && !spatiallyHidden && !turnCancelledRef.current) {
       const last = currentMessages[currentMessages.length - 1]
       if (last?.role === 'assistant' && last.text.trim()) {
-        if (conversation.active) conversation.speakAnswer(last.id, last.text)
+        if (conversation.active && isVoiceTarget) conversation.speakAnswer(last.id, last.text, activeChat.id)
         else if (settings.voice?.autoRead && isFocused) void readAloud(last.id, last.text, settings.voice)
       }
     }
@@ -3360,11 +3379,11 @@ function ChatPanel(props: ChatPanelProps) {
       modelId: activeModel?.id,
       turnActive,
       toolRunning: Boolean(toolStatus),
-      // VZ2: en conversacion, la mascota escucha solo mientras se habla o se transcribe (no todo el tiempo).
-      listening: dictation.view.phase !== 'idle' || conversation.view.phase === 'hearing' || conversation.view.phase === 'transcribing'
+      // VZ2: en conversacion (con este chat), la mascota escucha solo mientras se habla o se transcribe.
+      listening: dictation.view.phase !== 'idle' || (isVoiceTarget && (conversation.view.phase === 'hearing' || conversation.view.phase === 'transcribing'))
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [panelId, activeChat.id, activeChat.title, activeChat.workspacePath, activeChat.workspaceName, agentState, agentRuntime, activeProvider?.id, activeModel?.id, turnActive, toolStatus, dictation.view.phase, conversation.view.phase])
+  }, [panelId, activeChat.id, activeChat.title, activeChat.workspacePath, activeChat.workspaceName, agentState, agentRuntime, activeProvider?.id, activeModel?.id, turnActive, toolStatus, dictation.view.phase, conversation.view.phase, isVoiceTarget])
 
   // Reporte de aprobaciones pendientes hacia App() -- ver ApprovalHandle.
   useEffect(() => {
@@ -3433,7 +3452,7 @@ function ChatPanel(props: ChatPanelProps) {
         } else if (event.key === 'Escape' && dictation.view.phase !== 'idle') {
           event.preventDefault()
           dictation.cancel()
-        } else if (event.key === 'Escape' && conversation.active) {
+        } else if (event.key === 'Escape' && conversation.active && isVoiceTarget) {
           // VZ2: Escape frena el envio, si no corta la lectura, si no termina la conversacion (y no gira el cubo).
           if (conversation.escape()) event.preventDefault()
         }
@@ -4012,7 +4031,7 @@ function ChatPanel(props: ChatPanelProps) {
               </div>
             )}
             <DictationStatus view={dictation.view} />
-            <ConversationStatus conversation={conversation} />
+            {isVoiceTarget && <ConversationStatus conversation={conversation} />}
             <textarea
               ref={textareaRef}
               value={prompt}
@@ -4033,7 +4052,7 @@ function ChatPanel(props: ChatPanelProps) {
               onPaste={event => void handleComposerPaste(event)}
               onChange={event => {
                 setPrompt(event.target.value)
-                conversation.hold('Envío frenado: lo estás editando.') // VZ2: escribir frena el envío automático
+                if (isVoiceTarget) conversation.hold('Envío frenado: lo estás editando.') // VZ2: escribir frena el envío automático
               }}
               onKeyDown={event => {
                 if (event.key === 'Enter' && !event.shiftKey) {
@@ -4078,9 +4097,9 @@ function ChatPanel(props: ChatPanelProps) {
 
               <div className="grow" />
 
-              <MicButton dictation={dictation} disabled={conversation.active} />
+              <MicButton dictation={dictation} disabled={conversation.active && isVoiceTarget} />
               {/* Mismo requisito que Enviar: un modelo listo (el envio conecta solo si hace falta). */}
-              <ConversationButton conversation={conversation} disabled={Boolean(missing)} />
+              <ConversationButton conversation={conversation} isTarget={isVoiceTarget} disabled={Boolean(missing)} onPress={onConversationPress} />
 
               {agentState !== 'connected' && (
                 <button
@@ -4545,6 +4564,113 @@ export default function App() {
     // K3: arriba, tareas y evidencia; abajo, memoria y sistema. Siempre del chat del panel sobre el que se inclino.
     renderInfoFace: (face, context) => face === 'top' ? <TasksFace {...context} /> : <MemoryFace {...context} />
   })
+
+  // Voz, VZ3 (docs/_experiments/cubic-interface/VZ3.md): la conversacion es de la ventana (un solo microfono) y le
+  // habla al chat de frente: el panel de frente en el cubo, el enfocado en la grilla, o Q si se le paso ("pasame con
+  // Q"). Navegar no la corta. Arriba, abajo, la vista general o una cara sin panel: solo comandos.
+  const voiceTargetsRef = useRef(new Map<string, { current: VoiceTarget | null }>())
+  const registerVoiceTarget = useCallback((panelId: string, handle: { current: VoiceTarget | null } | null): void => {
+    if (handle) voiceTargetsRef.current.set(panelId, handle)
+    else voiceTargetsRef.current.delete(panelId)
+  }, [])
+  const [voiceMode, setVoiceMode] = useState<'front' | 'q'>('front')
+  const voiceTargetPanelId = voiceTargetPanel({
+    mode: voiceMode,
+    qOpen,
+    qPanelId: Q_PANEL_ID,
+    layout: cubeEnabled ? 'cube' : 'grid',
+    focusedPanelId: focusedPanelId ?? openPanels[0]?.panelId ?? null,
+    cubeFrontPanelId: cube.frontPanelId
+  })
+  const voiceTargetOf = (panelId: string | null): VoiceTarget | null => (panelId ? voiceTargetsRef.current.get(panelId)?.current ?? null : null)
+  const panelLabel = (panelId: string | null): string => {
+    const index = openPanels.findIndex(entry => entry.panelId === panelId)
+    if (index < 0) return 'el taller'
+    const title = chatSessions.find(chat => chat.id === openPanels[index].chatId)?.title ?? ''
+    return `Panel ${index + 1}${title ? ` · ${title}` : ''}`
+  }
+  /** VZ3: lo que piden los comandos de navegacion por voz. Devuelve el aviso. Nunca envia, aprueba ni cierra un panel. */
+  function voiceNavigate(navigation: VoiceNavigation): string {
+    if (navigation.kind === 'q') {
+      openQ('chat')
+      setVoiceMode('q')
+      return qModel ? 'Ahora le hablás a Q.' : 'Q todavía no tiene modelo: elegilo en su globo.'
+    }
+    // Todo lo demas es del taller: si se le hablaba a Q, el globo se cierra y la conversacion vuelve al taller.
+    if (voiceMode === 'q') {
+      setVoiceMode('front')
+      setQOpen(false)
+      if (navigation.kind === 'workshop' || navigation.kind === 'back') return `Ahora le hablás al taller (${panelLabel(cubeEnabled ? cube.frontPanelId : focusedPanelId)}).`
+    }
+    if (navigation.kind === 'workshop') return 'Ya le hablás al taller.'
+    if (navigation.kind === 'layout' || (navigation.kind === 'back' && navigation.toCube && !cubeEnabled)) {
+      const mode = navigation.kind === 'layout' ? navigation.mode : 'cube'
+      mutateSettings(current => ({ ...current, layoutMode: mode }), true)
+      return mode === 'cube' ? 'Vista de cubo.' : 'Vista de grilla.'
+    }
+    if (cubeEnabled) {
+      if (cube.applyIntent(navigation)) {
+        switch (navigation.kind) {
+          case 'ring': return navigation.steps > 0 ? 'Panel siguiente.' : 'Panel anterior.'
+          case 'panel': return `${panelLabel(openPanels[navigation.index]?.panelId ?? null)}.`
+          case 'top': return 'Arriba: tareas y evidencia (solo comandos).'
+          case 'bottom': return 'Abajo: memoria y sistema (solo comandos).'
+          case 'overview': return 'Vista general (solo comandos).'
+          case 'expand': return 'Ampliado.'
+          case 'back': return 'Listo.'
+        }
+      }
+      switch (navigation.kind) {
+        case 'panel': return `No hay panel ${navigation.index + 1}.`
+        case 'overview': return 'Ya estás en la vista general.'
+        case 'expand': return 'Ya está ampliado.'
+        case 'back': return 'Ya estás en el panel.'
+        default: return 'No hay paneles abiertos.'
+      }
+    }
+    // La grilla: siguiente, anterior y "panel N" mueven el foco (y la conversacion lo sigue).
+    if (navigation.kind === 'ring' || navigation.kind === 'panel') {
+      if (openPanels.length === 0) return 'No hay paneles abiertos.'
+      const current = Math.max(0, openPanels.findIndex(entry => entry.panelId === focusedPanelId))
+      const index = navigation.kind === 'ring' ? (current + navigation.steps + openPanels.length) % openPanels.length : navigation.index
+      const entry = openPanels[index]
+      if (!entry) return `No hay panel ${index + 1}.`
+      setFocusedPanelId(entry.panelId)
+      return `${panelLabel(entry.panelId)}.`
+    }
+    return 'Eso es del cubo: decí «vista de cubo».'
+  }
+  const conversation = useConversation({
+    targetPanelId: voiceTargetPanelId,
+    getTarget: () => voiceTargetOf(voiceTargetPanelId),
+    getCommandTarget: () => voiceTargetOf(cubeEnabled ? cube.derivedPanelId : null),
+    voice: settings.voice,
+    navigate: voiceNavigate
+  })
+  /** VZ3: el boton de conversacion de un composer: la prende con ese chat, se la pasa, o la apaga si ya le hablaba. */
+  function pressConversation(panelId: string): void {
+    if (conversation.active && voiceTargetPanelId === panelId) {
+      conversation.stop('Conversación terminada.')
+      return
+    }
+    const toQ = panelId === Q_PANEL_ID
+    setVoiceMode(toQ ? 'q' : 'front')
+    if (!toQ) {
+      if (cubeEnabled) cube.bringPanelToFront(panelId)
+      else setFocusedPanelId(panelId)
+    }
+    if (!conversation.active) conversation.toggle()
+  }
+  // VZ3: cerrar el globo de Q con el click mientras se le hablaba termina la conversacion (no la pasa sola al taller;
+  // por voz, "volvé al taller" si la pasa).
+  const conversationRef = useRef(conversation)
+  conversationRef.current = conversation
+  useEffect(() => {
+    if (qOpen || voiceMode !== 'q') return
+    setVoiceMode('front')
+    if (conversationRef.current.active) conversationRef.current.stop('Cerraste Q: conversación terminada.')
+  }, [qOpen, voiceMode])
+  const voiceTargetShown = Boolean(voiceTargetPanelId && voiceTargetsRef.current.has(voiceTargetPanelId))
 
   // Dialogo de aprobacion: en la grilla, el del panel enfocado o, si no tiene, el de cualquier panel (como siempre).
   // En el cubo (K2, D3), solo el del panel de frente: los de las otras caras van al aviso "Traer al frente" del cubo,
@@ -6195,6 +6321,10 @@ export default function App() {
                 openChatInPanel(chatId)
                 setQOpen(false)
               }}
+              conversation={conversation}
+              isVoiceTarget={voiceTargetPanelId === Q_PANEL_ID}
+              onConversationPress={() => pressConversation(Q_PANEL_ID)}
+              registerVoiceTarget={registerVoiceTarget}
             />
           )}
         </QDrawer>
@@ -6583,12 +6713,18 @@ export default function App() {
                 autoConnectRequestId={pendingAutoConnect[entry.panelId] ?? null}
                 onAutoConnectResult={(success, error) => handleAutoConnectResult(entry.panelId, success, error)}
                 onOpenSettings={() => setSettingsOpen(true)}
+                conversation={conversation}
+                isVoiceTarget={voiceTargetPanelId === entry.panelId}
+                onConversationPress={() => pressConversation(entry.panelId)}
+                registerVoiceTarget={registerVoiceTarget}
               />
               </div>
             ))}
             {cube.extraFaces}
             </div>
             {cube.controls}
+            {/* VZ3: fuera de un panel (arriba, abajo, la vista general) el indicador de la conversacion sigue visible. */}
+            {!voiceTargetShown && <ConversationStatus conversation={conversation} floating />}
           </div>
         )}
       </main>
