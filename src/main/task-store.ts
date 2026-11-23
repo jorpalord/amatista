@@ -3,6 +3,7 @@
 // que salen del registro de sus ejecuciones y el estado derivado guardado al terminar cada una. Las comprobaciones
 // las corre el CheckRunner en E2.6; la aceptacion la escribe la accion humana (E2.7).
 import { randomUUID } from 'node:crypto'
+import path from 'node:path'
 import { getChatDatabase } from './chat-store'
 import { WORKSPACE_CHANGE_TOOL_NAMES } from './composed-tools'
 import { listRunEvents, recordOnStoredRun } from './run-store'
@@ -388,14 +389,16 @@ export function listTaskChecks(taskId: string): StoredTaskCheck[] {
 /** Contrato E2 §5: el UNICO que escribe la aceptacion. La decide el humano (la PC hoy; el telefono en la etapa 5),
  *  sea cual sea el estado: si faltan comprobaciones, la interfaz lo avisa antes. Queda tambien en el registro de la
  *  ultima ejecucion de la tarea. Un cambio posterior la deja obsoleta (deriveEvidence). */
-export function acceptTask(taskId: string, source: 'pc' | 'phone'): TaskDetail {
+export function acceptTask(taskId: string, source: 'pc' | 'phone', deviceName?: string): TaskDetail {
   const task = getTask(taskId)
   if (!task || task.deletedAt) throw new Error(`La tarea "${taskId}" no existe.`)
   const acceptedAt = new Date().toISOString()
   getChatDatabase().prepare('UPDATE tasks SET accepted_at = ?, accepted_source = ?, updated_at = ? WHERE id = ?').run(acceptedAt, source, acceptedAt, taskId)
   const before = deriveEvidence(collectTaskFacts(taskId)!)
   const latest = getChatDatabase().prepare('SELECT id FROM task_runs WHERE task_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1').get(taskId) as { id?: string } | undefined
-  if (latest?.id) recordOnStoredRun(latest.id, 'human_note', { kind: 'tarea-aceptada', text: `Aceptada desde ${source === 'pc' ? 'la PC' : 'el telefono'}`, pendingGaps: before.gaps.length })
+  // E5.4: desde el telefono, cual (la ruta de evolucion pide registrar el dispositivo que autoriza cada accion).
+  const from = source === 'pc' ? 'la PC' : `el telefono${deviceName ? ` «${deviceName.slice(0, 80)}»` : ''}`
+  if (latest?.id) recordOnStoredRun(latest.id, 'human_note', { kind: 'tarea-aceptada', text: `Aceptada desde ${from}`, pendingGaps: before.gaps.length })
   refreshTaskEvidence(taskId)
   return getTaskDetail(taskId)!
 }
@@ -407,8 +410,20 @@ export function deleteTask(taskId: string): void {
 
 const asText = (value: unknown): string => (typeof value === 'string' ? value : '')
 
+/** E5.4: una ruta de herramienta dentro de un workspace de la tarea, relativa y con "/": asi se junta con la de la
+ *  medicion de Git (relativa a la raiz del repo) y el mismo archivo no aparece dos veces. Una de afuera queda igual. */
+function relativeToTask(file: string, roots: string[]): string {
+  if (!path.isAbsolute(file)) return file.replace(/\\/g, '/')
+  for (const root of [...roots].sort((a, b) => b.length - a.length)) {
+    if (typeof root !== 'string' || !root) continue
+    const inside = path.relative(root, file)
+    if (inside && !inside.startsWith('..') && !path.isAbsolute(inside)) return inside.split(path.sep).join('/')
+  }
+  return file
+}
+
 /** Una ejecucion resumida desde su registro (lo que la tarjeta de la tarea muestra). */
-function summarizeRun(row: { id: string; chat_id: string; lifecycle: string; started_at: string; ended_at: string | null; engine_json: string; usage_json: string | null; error_json: string | null }): TaskRunSummary {
+function summarizeRun(row: { id: string; chat_id: string; lifecycle: string; started_at: string; ended_at: string | null; engine_json: string; usage_json: string | null; error_json: string | null }, roots: string[] = []): TaskRunSummary {
   const events = listRunEvents(row.id)
   const engine = JSON.parse(row.engine_json) as EngineIdentity
   const changed = new Set<string>()
@@ -425,7 +440,7 @@ function summarizeRun(row: { id: string; chat_id: string; lifecycle: string; sta
       toolCalls++
       if (payload.ok === false) failedToolCalls++
     } else if (event.kind === 'file_change') {
-      for (const file of Array.isArray(payload.paths) ? payload.paths : []) if (typeof file === 'string') changed.add(file)
+      for (const file of Array.isArray(payload.paths) ? payload.paths : []) if (typeof file === 'string') changed.add(relativeToTask(file, roots))
     } else if (event.kind === 'workspace_change') {
       workspaceChange = payload as unknown as WorkspaceChange
       for (const file of workspaceChange.paths ?? []) changed.add(file)
@@ -473,5 +488,5 @@ export function getTaskDetail(taskId: string): TaskDetail | null {
   const checks = listTaskChecks(taskId)
   const lastChange = facts.lastChangeAt
   const obsoleteCheckIds = lastChange === null ? [] : checks.filter(check => !((check.endedAt ?? check.startedAt) > lastChange)).map(check => check.id)
-  return { task, evidence: deriveEvidence(facts), lastChangeAt: lastChange, runs: rows.map(summarizeRun), checks, obsoleteCheckIds }
+  return { task, evidence: deriveEvidence(facts), lastChangeAt: lastChange, runs: rows.map(row => summarizeRun(row, task.contract.authorizedResources.workspaces)), checks, obsoleteCheckIds }
 }

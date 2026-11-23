@@ -566,6 +566,14 @@ Contrato y verificación: `docs/_arch/CONTRACT.md` → "E5.3".
 - Lo nuevo: `POST /api/v1/chats/:chatId/messages`, con control y firma, solo a un chat conectado y libre; proveedor, modelo, sandbox, esfuerzo e historial salen de la sesión. Idempotente por `clientRequestId`: el teléfono guarda cada mensaje cifrado con su id antes de mandarlo y lo repite al reintentar.
 - La app de Android pasa a `0.3.0-e53`. La guía suma la Parte C.
 
+## 12. E5.4: revisar y aceptar tareas (2026-11-23)
+
+Contrato y verificación: `docs/_arch/CONTRACT.md` → "E5.4".
+- Lo de E5.2 que cambia: el detalle de una tarea (`GET /api/v1/tasks/:id`) agrega los archivos cambiados (relativos al workspace), el procedimiento y la salida de cada comprobación, los errores, el consumo y las notas, y el nombre del workspace. Todo sin rutas locales ni secretos (`remote-sanitize.ts`): lo de adentro del workspace relativo, cualquier otra ruta `[ruta local]/<archivo>`, los secretos reconocibles `[secreto omitido]`.
+- Lo nuevo: `POST /api/v1/tasks/:id/accept`, con control y firma, solo sobre la versión que el teléfono revisó; sin comprobar, solo confirmando.
+- El consentimiento de lectura ahora nombra las tareas (sus cambios, comprobaciones y errores): antes de E5.4 decía solo los chats.
+- La app de Android pasa a `0.4.0-e54`. La guía suma la Parte D.
+
 ## Fuentes
 
 - Código: `master` @ `4996703`, citado por archivo y línea.

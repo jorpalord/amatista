@@ -9,17 +9,23 @@
 // - Cancelar exige el runId de la ejecucion EN CURSO: una cancelacion tardia nunca corta un turno nuevo (R5).
 // - Tareas: proyeccion de solo lectura, sin rutas locales, comandos ni salidas de las comprobaciones.
 //
+// E5.4: revisar una tarea desde el telefono -- cambios (archivos relativos al workspace), comprobaciones (procedimiento
+// y salida) y resultados (errores, consumo, notas) -- sin rutas locales ni secretos (remote-sanitize.ts), y aceptarla
+// con control y firma, solo sobre la version del trabajo que el telefono reviso.
+//
 // E5.3: mandar un mensaje a un chat ya conectado y libre. Proveedor, modelo, sandbox, esfuerzo e historial salen de la
 // sesion y de lo guardado: el telefono solo manda el texto. Idempotente por `clientRequestId` (una reconexion que
 // repite el pedido devuelve la misma ejecucion y no manda nada de nuevo).
 import { createHash, createPublicKey, verify as verifySignature } from 'node:crypto'
+import path from 'node:path'
 import { getChatSessionMeta, getChatTitle, loadChatMessages } from './chat-store'
 import { startTurnFromMain } from './ipc-agent'
 import { findSentRequest, hasControl, recordSentRequest, type PublicRemoteDevice } from './remote-devices'
 import { cancelSessionTurn, sendSessionEvent, sessionRegistry } from './runtime-state'
-import { getTaskDetail, listTasks } from './task-store'
+import { scrubDeep, sanitizeRemotePath, sanitizeRemoteText } from './remote-sanitize'
+import { acceptTask, getTaskDetail, listTasks } from './task-store'
 import { persistSystemNotice } from './turn-output'
-import type { ConversationMessage, StoredTask, TaskDetail } from '../shared/types'
+import type { CheckProcedure, ConversationMessage, EvidenceState, StoredTask, TaskDetail, TaskRunSummary, UsageRecord } from '../shared/types'
 
 export const SIGNATURE_MAX_SKEW_MS = 120_000
 const NONCE_TTL_MS = 2 * SIGNATURE_MAX_SKEW_MS + 10_000
@@ -193,12 +199,79 @@ function reportRemoteTurnFailure(chatId: string, error: unknown): void {
   sendSessionEvent(chatId, { kind: 'notification', method: 'error', params: { error: detail, messageId } })
 }
 
-// ---- tareas: solo lectura, sin rutas locales ni contenidos ----
+// ---- tareas: E5.2 el estado; E5.4 tambien los cambios, las comprobaciones y los resultados ----
+// Sin rutas locales ni secretos (remote-sanitize.ts): lo de los workspaces de la tarea va relativo, cualquier otra ruta
+// queda marcada, y los secretos reconocibles se omiten. Nunca el contenido de un archivo: Amatista no guarda diffs (la
+// foto del workspace guarda huellas, E2.5). Cada campo se arma a mano y al final `scrubDeep` repasa todos los textos.
 const MAX_TEXT = 4000
-const clip = (value: string): string => (value.length > MAX_TEXT ? `${value.slice(0, MAX_TEXT)}… [recortado]` : value)
+const MAX_EXCERPT = 3000
+const MAX_PATHS = 200
+const MAX_ERRORS = 5
+const clip = (value: string, max = MAX_TEXT): string => (value.length > max ? `${value.slice(0, max)}… [recortado]` : value)
+
+/** Las raices contra las que se relativiza: los workspaces autorizados de la tarea. */
+const taskRoots = (task: StoredTask): string[] => task.contract.authorizedResources.workspaces.filter(ws => typeof ws === 'string')
+/** Del workspace solo el nombre de la carpeta, nunca la ruta. */
+const workspaceNames = (task: StoredTask): string[] =>
+  taskRoots(task).map(ws => path.win32.basename(ws.replace(/\//g, '\\').replace(/[\\]+$/, ''))).filter(Boolean)
+
+function projectProcedure(check: CheckProcedure | undefined, roots: string[]): Record<string, unknown> | null {
+  if (!check) return null
+  if (check.kind === 'command') {
+    return { kind: 'command', command: clip(sanitizeRemoteText(check.command, roots), 500), expectExitCode: check.expectExitCode, timeoutSeconds: Math.round(check.timeoutMs / 1000) }
+  }
+  if (check.kind === 'diagnostics') return { kind: 'diagnostics', paths: check.paths.slice(0, 50).map(p => sanitizeRemotePath(p, roots)), maxErrors: check.maxErrors }
+  return { kind: 'manual', instructions: clip(sanitizeRemoteText(check.instructions, roots), 1000) }
+}
+
+function projectUsage(usage: UsageRecord | undefined): Record<string, unknown> | null {
+  if (!usage) return null
+  const out: Record<string, unknown> = { tokenSource: usage.tokenSource, costSource: usage.costSource }
+  for (const key of ['inputTokens', 'outputTokens', 'cachedTokens', 'reasoningTokens', 'totalTokens', 'costUsd'] as const) {
+    if (typeof usage[key] === 'number') out[key] = usage[key]
+  }
+  return out
+}
+
+function projectRun(run: TaskRunSummary, roots: string[]): Record<string, unknown> {
+  const change = run.workspaceChange
+  const changedPaths = [...new Set(run.changedPaths.map(p => sanitizeRemotePath(p, roots)))]
+  return {
+    id: run.id,
+    chatId: run.chatId,
+    chatTitle: clip(chatTitleForRemote(run.chatId), 200),
+    lifecycle: run.lifecycle,
+    startedAt: run.startedAt,
+    ...(run.endedAt ? { endedAt: run.endedAt } : {}),
+    engine: { providerId: run.engine.providerId, modelId: run.engine.modelId, modelString: run.engine.modelString, runtime: run.engine.runtime, sandbox: run.engine.sandbox },
+    usage: projectUsage(run.usage),
+    toolCalls: run.toolCalls,
+    failedToolCalls: run.failedToolCalls,
+    changedFiles: changedPaths.length,
+    changedPaths: changedPaths.slice(0, MAX_PATHS),
+    workspaceChange: change
+      ? {
+          measured: change.measured, changed: change.changed, headMoved: change.headMoved, partial: change.partial, ambiguous: change.ambiguous,
+          pathsTruncated: change.pathsTruncated === true,
+          commitPaths: (change.commitPaths ?? []).slice(0, MAX_PATHS).map(p => sanitizeRemotePath(p, roots))
+        }
+      : null,
+    // `errors` sigue siendo la cantidad (lo que leia la app 0.2/0.3); los textos van en `errorMessages`.
+    errors: run.errors.length,
+    errorMessages: run.errors.slice(0, MAX_ERRORS).map(message => clip(sanitizeRemoteText(message, roots), 1000)),
+    ...(run.error
+      ? {
+          errorKind: run.error.kind,
+          error: { kind: run.error.kind, ...(run.error.httpStatus !== undefined ? { httpStatus: run.error.httpStatus } : {}), excerpt: clip(sanitizeRemoteText(run.error.excerpt, roots), 1000) }
+        }
+      : {}),
+    approvals: run.approvals,
+    notes: run.notes.map(note => ({ kind: clip(note.kind, 80), text: clip(sanitizeRemoteText(note.text, roots), 2000) }))
+  }
+}
 
 export function projectTaskSummary(task: StoredTask): Record<string, unknown> {
-  return {
+  return scrubDeep({
     id: task.id,
     title: clip(task.title),
     evidenceState: task.evidenceState,
@@ -207,20 +280,24 @@ export function projectTaskSummary(task: StoredTask): Record<string, unknown> {
     ...(task.acceptedAt ? { acceptedAt: task.acceptedAt, acceptedSource: task.acceptedSource ?? 'pc' } : {}),
     ...(task.activeChatId ? { activeChatId: task.activeChatId } : {}),
     ...(task.originChatId ? { originChatId: task.originChatId } : {})
-  }
+  }, taskRoots(task))
 }
 
-/** Detalle para consultar el estado. Quedan afuera (E5.4 decide que se muestra de los cambios): los workspaces
- *  autorizados, los comandos y rutas de las comprobaciones, las rutas cambiadas, las salidas y los textos de error. */
+/** E5.4: el detalle para revisar la tarea desde el telefono (lo mismo que la tarjeta de la PC, sin rutas locales ni
+ *  secretos). Del workspace solo el nombre de la carpeta. */
 export function projectTaskDetail(detail: TaskDetail): Record<string, unknown> {
+  const roots = taskRoots(detail.task)
   const obsolete = new Set(detail.obsoleteCheckIds)
-  return {
+  return scrubDeep({
     task: {
       ...projectTaskSummary(detail.task),
       objective: clip(detail.task.contract.objective),
-      constraints: detail.task.contract.constraints.map(clip),
-      acceptance: detail.task.contract.acceptance.map(c => ({ id: c.id, text: clip(c.text), required: c.required, check: c.check?.kind ?? null })),
-      evidenceRequired: detail.task.contract.evidenceRequired
+      constraints: detail.task.contract.constraints.map(c => clip(c)),
+      acceptance: detail.task.contract.acceptance.map(c => ({
+        id: c.id, text: clip(c.text), required: c.required, check: c.check?.kind ?? null, procedure: projectProcedure(c.check, roots)
+      })),
+      evidenceRequired: detail.task.contract.evidenceRequired,
+      workspaceNames: workspaceNames(detail.task)
     },
     evidence: {
       state: detail.evidence.state,
@@ -229,35 +306,57 @@ export function projectTaskDetail(detail: TaskDetail): Record<string, unknown> {
       acceptanceStale: detail.evidence.acceptanceStale
     },
     lastChangeAt: detail.lastChangeAt,
-    runs: detail.runs.map(r => ({
-      id: r.id,
-      chatId: r.chatId,
-      lifecycle: r.lifecycle,
-      startedAt: r.startedAt,
-      ...(r.endedAt ? { endedAt: r.endedAt } : {}),
-      engine: { providerId: r.engine.providerId, modelId: r.engine.modelId, runtime: r.engine.runtime },
-      toolCalls: r.toolCalls,
-      failedToolCalls: r.failedToolCalls,
-      changedFiles: r.changedPaths.length,
-      errors: r.errors.length,
-      ...(r.error ? { errorKind: r.error.kind } : {}),
-      approvals: r.approvals
-    })),
+    runs: detail.runs.map(run => projectRun(run, roots)),
     checks: detail.checks.map(c => ({
       id: c.id,
       criterionId: c.criterionId,
+      ...(c.runId ? { runId: c.runId } : {}),
       kind: c.procedure.kind,
       status: c.status,
       ...(c.exitCode !== undefined ? { exitCode: c.exitCode } : {}),
       startedAt: c.startedAt,
       ...(c.endedAt ? { endedAt: c.endedAt } : {}),
-      obsolete: obsolete.has(c.id)
+      obsolete: obsolete.has(c.id),
+      ...(c.outputExcerpt ? { output: clip(sanitizeRemoteText(c.outputExcerpt, roots), MAX_EXCERPT) } : {})
     }))
-  }
+  }, roots)
 }
 
 export const listTasksForRemote = (): Record<string, unknown> => ({ tasks: listTasks().map(projectTaskSummary) })
+export const taskTitleForRemote = (taskId: string): string => getTaskDetail(taskId)?.task.title ?? taskId
 export function taskDetailForRemote(taskId: string): Record<string, unknown> | null {
   const detail = getTaskDetail(taskId)
   return detail && !detail.task.deletedAt ? projectTaskDetail(detail) : null
+}
+
+// ---- E5.4: aceptar una tarea desde el telefono ----
+export type RemoteAcceptError = 'bad_request' | 'not_found' | 'task_changed' | 'confirmation_required'
+export type RemoteAcceptResult =
+  | { ok: true; duplicate: boolean; acceptedAt: string; acceptedSource: 'pc' | 'phone'; evidenceState: EvidenceState }
+  | { ok: false; status: 400 | 404 | 409; error: RemoteAcceptError; current?: { lastChangeAt: string | null; evidenceState: EvidenceState } }
+
+/** El telefono acepta LO QUE REVISO: manda el `lastChangeAt` y el estado que vio. Si el trabajo o el estado cambiaron
+ *  desde entonces, 409 `task_changed` y el telefono vuelve a cargar la tarea. Si no esta comprobada, hace falta
+ *  `confirmIncomplete: true` (la misma advertencia que la PC, aca tambien en el protocolo). Ya aceptada sobre la misma
+ *  version: devuelve la aceptacion que hay sin escribir otra (una reconexion que repite el pedido). Sin awaits. */
+export function acceptTaskFromRemote(
+  device: Pick<PublicRemoteDevice, 'deviceId' | 'name'>,
+  taskId: string,
+  body: { lastChangeAt?: unknown; evidenceState?: unknown; confirmIncomplete?: unknown }
+): RemoteAcceptResult {
+  const seenChange = body.lastChangeAt
+  if (!(seenChange === null || typeof seenChange === 'string') || typeof body.evidenceState !== 'string') {
+    return { ok: false, status: 400, error: 'bad_request' }
+  }
+  const detail = getTaskDetail(taskId)
+  if (!detail || detail.task.deletedAt) return { ok: false, status: 404, error: 'not_found' }
+  const current = { lastChangeAt: detail.lastChangeAt, evidenceState: detail.evidence.state }
+  if (seenChange !== detail.lastChangeAt) return { ok: false, status: 409, error: 'task_changed', current }
+  if (detail.evidence.state === 'aceptado' && detail.task.acceptedAt) {
+    return { ok: true, duplicate: true, acceptedAt: detail.task.acceptedAt, acceptedSource: detail.task.acceptedSource ?? 'pc', evidenceState: 'aceptado' }
+  }
+  if (body.evidenceState !== detail.evidence.state) return { ok: false, status: 409, error: 'task_changed', current }
+  if (detail.evidence.state !== 'comprobado' && body.confirmIncomplete !== true) return { ok: false, status: 409, error: 'confirmation_required', current }
+  const after = acceptTask(taskId, 'phone', device.name)
+  return { ok: true, duplicate: false, acceptedAt: after.task.acceptedAt ?? new Date().toISOString(), acceptedSource: 'phone', evidenceState: after.evidence.state }
 }

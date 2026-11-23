@@ -12,7 +12,7 @@ Lo que el emulador no puede probar (`CONTRACT.md` §9.6):
 3. **Firewall de Windows:** una conexión entrante desde otro dispositivo de la Wi-Fi. La primera vez que Amatista escucha en la red local, Windows puede pedir permiso para `Amatista.exe` en redes **privadas**; si no aparece o se rechazó, el teléfono no llega.
 4. **Corte real:** apagar la Wi-Fi del teléfono en medio de un turno real de un modelo y volver.
 
-> **E5.1 (2026-11-22):** la guía paso a paso es [PRUEBA_TELEFONO_FISICO.md](PRUEBA_TELEFONO_FISICO.md). Suma lo nuevo de E5.2 (pedir control, Detener y las tareas) y, desde el 2026-11-23, de E5.3 (mandar mensajes), con el APK `0.3.0-e53`.
+> **E5.1 (2026-11-22):** la guía paso a paso es [PRUEBA_TELEFONO_FISICO.md](PRUEBA_TELEFONO_FISICO.md). Suma lo nuevo de E5.2 (pedir control, Detener y las tareas) y, desde el 2026-11-23, de E5.3 (mandar mensajes) y E5.4 (revisar y aceptar tareas), con el APK `0.4.0-e54`.
 
 Cómo instalar el APK de depuración: `android/remote-viewer/app/build/outputs/apk/debug/app-debug.apk`, con `adb install` o copiándolo al teléfono (requiere permitir apps de origen desconocido).
 

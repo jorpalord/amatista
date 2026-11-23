@@ -6439,7 +6439,7 @@ export default function App() {
             {remoteStatus.pendingControlGrants.map(request => (
               <div key={request.grantId} className="remote-pairing-request remote-control-request">
                 <strong>¿Dar control a «{request.deviceName}»?</strong>
-                <span>Podrá mandar mensajes a un chat conectado y detener turnos desde el teléfono. Nunca aprueba acciones duras ni activa «confiar en la sesión».</span>
+                <span>Podrá mandar mensajes a un chat conectado, detener turnos y aceptar tareas desde el teléfono. Nunca aprueba acciones duras ni activa «confiar en la sesión».</span>
                 <span>Confirmá solo si el teléfono muestra este mismo código:</span>
                 <span className="remote-sas">{request.sas.slice(0, 3)} {request.sas.slice(3)}</span>
                 <span className="remote-control-key">Clave de firma: {request.keyProtection} (según el teléfono)</span>
@@ -7506,10 +7506,12 @@ export default function App() {
                         <strong>Acceso remoto — lea antes de activar</strong><br />
                         Al encenderlo, Amatista abre un puerto HTTPS en su red local (Wi-Fi o Ethernet) para que un
                         teléfono emparejado pueda <strong>ver</strong> sus chats: la lista de chats, los mensajes guardados,
-                        los turnos en curso y el título de las aprobaciones pendientes.<br /><br />
+                        los turnos en curso y el título de las aprobaciones pendientes. También las <strong>tareas</strong>: qué
+                        archivos cambió cada ejecución (relativos a la carpeta de la tarea), la salida de las comprobaciones y
+                        los errores, sin rutas locales ni secretos reconocibles.<br /><br />
                         Este permiso es de <strong>solo lectura</strong>: desde el teléfono no se puede enviar, cancelar,
-                        aprobar ni cambiar nada. Mandar mensajes y detener turnos desde el teléfono es un permiso aparte, que se pide después.
-                        Nunca se exponen su configuración, sus API keys, las rutas de sus archivos ni el contenido de los
+                        aprobar ni cambiar nada. Mandar mensajes, detener turnos y aceptar tareas desde el teléfono es un permiso aparte, que se pide después.
+                        Nunca se exponen su configuración, sus API keys, las rutas locales de sus archivos ni el contenido de los
                         adjuntos.<br /><br />
                         Cualquier equipo de la misma red puede intentar conectarse al puerto, pero solo los teléfonos que
                         usted empareje (QR de un solo uso + confirmar 6 dígitos en esta PC) obtienen acceso, y puede
@@ -7615,7 +7617,9 @@ export default function App() {
                             <p className="settings-hint computer-use-warning">
                               Con control, un teléfono emparejado puede <strong>mandar mensajes</strong> a un chat que ya esté
                               conectado acá (con su mismo modelo y su mismo historial; el teléfono no los elige) y
-                              <strong> detener un turno en curso</strong>, igual que el botón Detener. Más adelante podrá
+                              <strong> detener un turno en curso</strong>, igual que el botón Detener. También puede
+                              <strong> aceptar una tarea</strong> que revisó, solo sobre esa versión del trabajo (si cambió, se
+                              rechaza) y, si no está comprobada, después de confirmarlo, como acá. Más adelante podrá
                               responder aprobaciones blandas.<br /><br />
                               <strong>Nunca</strong> aprueba acciones duras (escritorio, navegador, apagar o bloquear la PC),
                               nunca activa «confiar en la sesión» y nunca arma el control de escritorio ni el navegador.<br /><br />

@@ -31,6 +31,9 @@ import java.net.HttpURLConnection
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.UUID
 
 /** E5.3: `connected` = el chat tiene un agente conectado en la PC (solo a esos se les puede escribir). */
@@ -55,8 +58,25 @@ data class MeInfo(val scopes: List<String>, val controlEnabled: Boolean, val con
     val hasControl: Boolean get() = "control" in scopes
 }
 data class TaskSummary(val id: String, val title: String, val evidenceState: String, val updatedAt: String)
-data class TaskView(val id: String, val title: String, val objective: String, val evidenceState: String, val constraints: List<String>,
-                    val criteria: List<String>, val runs: List<String>, val checks: List<String>, val gaps: Int)
+/** E5.4: un criterio con su procedimiento ya en texto (comando, diagnosticos o instrucciones, limpios en la PC). */
+data class CriterionView(val id: String, val text: String, val required: Boolean, val procedure: String)
+/** E5.4: una ejecucion de la tarea: cambios (archivos relativos al workspace) y resultados (consumo, errores, notas). */
+data class RunView(
+    val id: String, val lifecycle: String, val startedAt: String, val endedAt: String?, val engine: String, val usage: String, val tools: String,
+    val approvals: String, val changedFiles: Int, val changedPaths: List<String>, val workspace: String?, val errors: List<String>,
+    val error: String?, val notes: List<Pair<String, String>>
+)
+/** E5.4: una comprobacion con su salida (sin rutas locales ni secretos: los saca la PC). */
+data class CheckView(val id: String, val criterionId: String, val status: String, val exitCode: Int?, val at: String, val obsolete: Boolean, val output: String?)
+data class TaskView(
+    val id: String, val title: String, val objective: String, val evidenceState: String, val constraints: List<String>,
+    val criteria: List<CriterionView>, val runs: List<RunView>, val checks: List<CheckView>, val gaps: Int,
+    /** La version del trabajo que se reviso: Aceptar la manda y la PC rechaza si cambio. */
+    val lastChangeAt: String?, val workspaceNames: List<String>, val acceptedAt: String?, val acceptedSource: String?,
+    val acceptanceStale: Boolean,
+    /** La PC manda los detalles de E5.4; una PC anterior solo el estado. */
+    val detailed: Boolean
+)
 
 sealed interface ControlPhase {
     data object Idle : ControlPhase
@@ -118,6 +138,9 @@ object RemoteSession {
     val tasks: StateFlow<List<TaskSummary>?> = _tasks
     private val _task = MutableStateFlow<TaskView?>(null)
     val task: StateFlow<TaskView?> = _task
+    /** E5.4: lo que paso con el ultimo pedido sobre la tarea abierta (aceptar, actualizar). */
+    private val _taskNotice = MutableStateFlow<String?>(null)
+    val taskNotice: StateFlow<String?> = _taskNotice
     private val _notices = MutableStateFlow<Map<String, String>>(emptyMap())
     val notices: StateFlow<Map<String, String>> = _notices
     /** Hora de la PC menos la del telefono: la firma lleva la hora y la PC la acepta con ±2 min. */
@@ -451,7 +474,7 @@ object RemoteSession {
     }
 
     private fun clearControlState() {
-        _me.value = null; _control.value = ControlPhase.Idle; _tasks.value = null; _task.value = null; _notices.value = emptyMap()
+        _me.value = null; _control.value = ControlPhase.Idle; _tasks.value = null; _task.value = null; _taskNotice.value = null; _notices.value = emptyMap()
     }
 
     // ---------------------------------------------------------------- E5.2: permisos, control, Detener y tareas
@@ -764,48 +787,181 @@ object RemoteSession {
         }
     }
 
-    fun openTask(taskId: String) {
-        _task.value = null
+    /** GET /api/v1/tasks/:id. `keep`: actualizar la que esta abierta sin pasar por "Cargando…". */
+    fun openTask(taskId: String, keep: Boolean = false) {
+        if (!keep || _task.value?.id != taskId) { _task.value = null; _taskNotice.value = null }
         scope.launch {
             try {
                 val transport = transport() ?: return@launch
                 val token = store.token() ?: return@launch
                 val (code, text) = transport.request("GET", "/api/v1/tasks/" + URLEncoder.encode(taskId, "UTF-8"), auth(token))
                 if (code == 401) { onRevoked(); return@launch }
+                if (code == 404) { _taskNotice.value = "La tarea ya no existe en la PC."; return@launch }
                 if (code != 200) { Log.w(TAG, "TAREA: HTTP $code"); return@launch }
-                val json = JSONObject(text)
-                val task = json.getJSONObject("task")
-                val evidence = json.getJSONObject("evidence")
-                fun strings(name: String) = task.optJSONArray(name)?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
-                val criteria = task.optJSONArray("acceptance")?.let { a ->
-                    (0 until a.length()).map { i ->
-                        val c = a.getJSONObject(i)
-                        val check = if (c.isNull("check")) "revisión humana" else "comprobación: ${c.optString("check")}"
-                        "${c.optString("text")} (${if (c.optBoolean("required")) "obligatorio" else "opcional"}, $check)"
-                    }
-                } ?: emptyList()
-                val runs = json.optJSONArray("runs")?.let { a ->
-                    (0 until a.length()).map { i ->
-                        val r = a.getJSONObject(i)
-                        val engine = r.optJSONObject("engine")
-                        "${r.optString("lifecycle")} · ${engine?.optString("modelId").orEmpty()} · ${r.optString("startedAt").take(16).replace('T', ' ')} · ${r.optInt("changedFiles")} archivos"
-                    }
-                } ?: emptyList()
-                val checks = json.optJSONArray("checks")?.let { a ->
-                    (0 until a.length()).map { i ->
-                        val c = a.getJSONObject(i)
-                        "${c.optString("criterionId")}: ${c.optString("status")}${if (c.optBoolean("obsolete")) " (obsoleta)" else ""}"
-                    }
-                } ?: emptyList()
-                _task.value = TaskView(
-                    task.getString("id"), task.optString("title"), task.optString("objective"), evidence.optString("state"),
-                    strings("constraints"), criteria, runs, checks, evidence.optJSONArray("gaps")?.length() ?: 0
-                )
-                Log.i(TAG, "TAREA: ${task.optString("title")} -- ${evidence.optString("state")}, ${criteria.size} criterios")
+                val view = parseTask(JSONObject(text))
+                _task.value = view
+                Log.i(TAG, "TAREA: ${view.title} -- ${view.evidenceState}, ${view.criteria.size} criterios, ${view.runs.size} ejecuciones, ${view.checks.size} comprobaciones, ${view.runs.sumOf { it.changedPaths.size }} archivos")
             } catch (e: Exception) {
                 Log.w(TAG, "TAREA fallo: ${e.javaClass.simpleName}: ${e.message}")
             }
         }
+    }
+
+    private fun JSONObject.textOrNull(name: String): String? = if (!has(name) || isNull(name)) null else optString(name)
+    private fun JSONObject.stringList(name: String): List<String> = optJSONArray(name)?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList()
+    private fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
+
+    private fun parseTask(json: JSONObject): TaskView {
+        val task = json.getJSONObject("task")
+        val evidence = json.getJSONObject("evidence")
+        val criteria = task.optJSONArray("acceptance").objects().map { c ->
+            CriterionView(c.optString("id"), c.optString("text"), c.optBoolean("required"), procedureText(c))
+        }
+        val runs = json.optJSONArray("runs").objects().map { r ->
+            val engine = r.optJSONObject("engine")
+            val chat = r.textOrNull("chatTitle")
+            RunView(
+                id = r.optString("id"), lifecycle = r.optString("lifecycle"), startedAt = r.optString("startedAt"), endedAt = r.textOrNull("endedAt"),
+                engine = listOfNotNull(
+                    engine?.textOrNull("modelString")?.ifEmpty { null } ?: engine?.textOrNull("modelId"), engine?.textOrNull("runtime"),
+                    engine?.textOrNull("sandbox")?.let { "sandbox $it" }, chat?.let { "chat «$it»" }
+                ).joinToString(" · "),
+                usage = usageText(r.optJSONObject("usage")),
+                tools = "herramientas: ${r.optInt("toolCalls")}${r.optInt("failedToolCalls").let { if (it > 0) " ($it con error)" else "" }}",
+                approvals = approvalsText(r.optJSONObject("approvals")),
+                changedFiles = r.optInt("changedFiles"), changedPaths = r.stringList("changedPaths"),
+                workspace = workspaceText(r.optJSONObject("workspaceChange")),
+                errors = r.stringList("errorMessages"),
+                error = r.optJSONObject("error")?.let { e ->
+                    "Error clasificado: ${e.optString("kind")}${if (e.has("httpStatus")) " (HTTP ${e.optInt("httpStatus")})" else ""}${e.textOrNull("excerpt")?.let { ": $it" } ?: ""}"
+                } ?: r.textOrNull("errorKind")?.let { "Error clasificado: $it" },
+                notes = r.optJSONArray("notes").objects().map { it.optString("kind") to it.optString("text") }
+            )
+        }
+        val checks = json.optJSONArray("checks").objects().map { c ->
+            CheckView(c.optString("id"), c.optString("criterionId"), c.optString("status"), if (c.has("exitCode")) c.optInt("exitCode") else null,
+                c.textOrNull("endedAt") ?: c.optString("startedAt"), c.optBoolean("obsolete"), c.textOrNull("output"))
+        }
+        return TaskView(
+            id = task.getString("id"), title = task.optString("title"), objective = task.optString("objective"), evidenceState = evidence.optString("state"),
+            constraints = task.stringList("constraints"), criteria = criteria, runs = runs, checks = checks, gaps = evidence.optJSONArray("gaps")?.length() ?: 0,
+            lastChangeAt = json.textOrNull("lastChangeAt"), workspaceNames = task.stringList("workspaceNames"),
+            acceptedAt = task.textOrNull("acceptedAt"), acceptedSource = task.textOrNull("acceptedSource"),
+            acceptanceStale = evidence.optBoolean("acceptanceStale"),
+            detailed = task.has("workspaceNames")
+        )
+    }
+
+    private fun procedureText(c: JSONObject): String {
+        val p = c.optJSONObject("procedure")
+        if (p == null) return if (c.textOrNull("check") == null) "Sin comprobación: se acepta solo por revisión humana." else "Comprobación: ${c.optString("check")}"
+        return when (p.optString("kind")) {
+            "command" -> "Comando: ${p.optString("command")} (código esperado ${p.optInt("expectExitCode")}, máximo ${p.optInt("timeoutSeconds")} s)"
+            "diagnostics" -> "Diagnósticos de ${p.stringList("paths").joinToString(", ")} (máximo ${p.optInt("maxErrors")} error(es))"
+            else -> "Manual: ${p.optString("instructions")}"
+        }
+    }
+
+    /** Lo que se informo, y "desconocido" cuando no (nunca 0 inventado): lo mismo que la tarjeta de la PC. */
+    private fun usageText(u: JSONObject?): String {
+        if (u == null || u.optString("tokenSource") == "unknown") return "tokens: desconocido"
+        val parts = listOfNotNull(
+            if (u.has("inputTokens")) "entrada ${u.optLong("inputTokens")}" else null,
+            if (u.has("outputTokens")) "salida ${u.optLong("outputTokens")}" else null,
+            if (u.has("cachedTokens")) "caché ${u.optLong("cachedTokens")}" else null,
+            if (u.has("reasoningTokens")) "razonamiento ${u.optLong("reasoningTokens")}" else null
+        )
+        val cost = if (u.has("costUsd")) " · costo USD ${"%.4f".format(u.optDouble("costUsd"))} (${u.optString("costSource")})" else ""
+        val tokens = parts.joinToString(", ").ifEmpty { if (u.has("totalTokens")) "total ${u.optLong("totalTokens")}" else "desconocido" }
+        return "tokens: $tokens$cost"
+    }
+
+    private fun approvalsText(a: JSONObject?): String {
+        if (a == null) return "sin aprobaciones"
+        val yes = a.optInt("aprobadas"); val no = a.optInt("rechazadas"); val cancelled = a.optInt("canceladas"); val trust = a.optInt("porConfianza")
+        if (yes + no + cancelled == 0) return "sin aprobaciones"
+        return "aprobaciones: $yes aprobadas${if (trust > 0) " ($trust por confianza)" else ""}, $no rechazadas, $cancelled canceladas"
+    }
+
+    private fun workspaceText(w: JSONObject?): String? {
+        if (w == null) return null
+        if (!w.optBoolean("measured")) return "El workspace no se pudo medir (no es Git o falló la foto): la evidencia de cambios es parcial."
+        val commits = w.stringList("commitPaths")
+        return "Workspace medido: ${if (w.optBoolean("changed")) "con cambios" else "sin cambios"}" +
+            (if (w.optBoolean("headMoved")) ", hubo commits nuevos${if (commits.isNotEmpty()) " (${commits.joinToString(", ")})" else ""}" else "") +
+            (if (w.optBoolean("partial")) " (medición parcial)" else "") +
+            (if (w.optBoolean("ambiguous")) " (otra ejecución trabajó a la vez: atribución no segura)" else "")
+    }
+
+    /** E5.4: aceptar la tarea abierta. Va firmada, con la version que se reviso (lastChangeAt y estado): si el trabajo
+     *  cambio, la PC responde 409 y se vuelve a cargar. Sin comprobar, solo con `confirmIncomplete` (la pantalla lo
+     *  pregunta antes, como la PC). Si la respuesta se pierde, repetirlo no la acepta dos veces. */
+    fun acceptTask(confirmIncomplete: Boolean) {
+        val t = _task.value ?: return
+        _taskNotice.value = "Pidiendo a la PC que la acepte…"
+        scope.launch {
+            try {
+                val transport = transport() ?: return@launch
+                val path = "/api/v1/tasks/" + URLEncoder.encode(t.id, "UTF-8") + "/accept"
+                val body = JSONObject().put("lastChangeAt", t.lastChangeAt ?: JSONObject.NULL).put("evidenceState", t.evidenceState)
+                    .put("confirmIncomplete", confirmIncomplete).toString()
+                val (code, text) = transport.request("POST", path, signedHeaders("POST", path, body), body)
+                if (BuildConfig.DEBUG && loseNextSendResponse) {
+                    loseNextSendResponse = false
+                    Log.i(TAG, "DEPURACION: la PC respondio HTTP $code a Aceptar pero se descarta la respuesta (como un corte justo despues de enviar)")
+                    throw IOException("respuesta descartada (depuracion)")
+                }
+                val error = errorOf(text, code)
+                Log.i(TAG, "ACEPTAR: tarea=${t.id} estado=${t.evidenceState} confirmIncomplete=$confirmIncomplete -> HTTP $code${if (code == 200) " duplicado=${runCatching { JSONObject(text).optBoolean("duplicate") }.getOrDefault(false)}" else " ($error)"}")
+                val message = when (code) {
+                    200 -> {
+                        val json = JSONObject(text)
+                        if (json.optBoolean("duplicate")) "Ya estaba aceptada (desde ${if (json.optString("acceptedSource") == "phone") "el teléfono" else "la PC"}): no se registró otra vez."
+                        else "Aceptada. Queda registrada desde este teléfono."
+                    }
+                    401 -> when (error) {
+                        "unauthorized" -> { onRevoked(); return@launch }
+                        "stale" -> { refreshMe(); "La hora del teléfono no coincidía con la de la PC; ya se ajustó: probá de nuevo." }
+                        else -> "La PC rechazó la firma ($error)."
+                    }
+                    403 -> { refreshMe(); "Este teléfono ya no tiene control. Pedilo de nuevo." }
+                    404 -> "La tarea ya no existe en la PC."
+                    409 -> when (error) {
+                        "task_changed" -> "El trabajo o su estado cambiaron desde que la abriste: revisala de nuevo antes de aceptar. No se aceptó."
+                        "confirmation_required" -> "La tarea no está comprobada: hay que confirmar que la aceptás igual. No se aceptó."
+                        else -> "No se aceptó ($error)."
+                    }
+                    429 -> "Demasiados pedidos seguidos: esperá un minuto."
+                    else -> "La PC respondió HTTP $code. No se aceptó."
+                }
+                _taskNotice.value = message
+                openTask(t.id, keep = true)
+            } catch (e: Exception) {
+                Log.w(TAG, "ACEPTAR fallo: ${e.javaClass.simpleName}: ${e.message}")
+                if (PinnedTransport.isPinMismatch(e)) { _taskNotice.value = "El certificado de la PC no coincide: no se envió nada."; return@launch }
+                _taskNotice.value = "No se supo la respuesta de la PC. Si el pedido llegó, la tarea se ve aceptada al actualizar; repetirlo no la acepta dos veces."
+                openTask(t.id, keep = true)
+            }
+        }
+    }
+
+    private val LIFECYCLE_LABEL = mapOf(
+        "en_cola" to "en cola", "ejecutando" to "ejecutando", "esperando_aprobacion" to "esperando aprobación", "terminado" to "terminó",
+        "fallido" to "falló", "cancelado" to "cancelada", "interrumpido" to "interrumpida"
+    )
+    fun lifecycleLabel(value: String): String = LIFECYCLE_LABEL[value] ?: value
+    private val CHECK_LABEL = mapOf("passed" to "pasó", "failed" to "falló", "skipped" to "omitida", "inconclusive" to "no concluyó")
+    fun checkLabel(value: String): String = CHECK_LABEL[value] ?: value
+
+    /** Hora local del telefono (la PC manda ISO en UTC). */
+    fun localTime(iso: String?): String = if (iso.isNullOrEmpty()) "—" else runCatching {
+        Instant.parse(iso).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"))
+    }.getOrDefault(iso.take(16).replace('T', ' '))
+
+    fun durationText(startedAt: String, endedAt: String?): String {
+        if (endedAt == null) return "en curso"
+        val seconds = runCatching { ((Instant.parse(endedAt).toEpochMilli() - Instant.parse(startedAt).toEpochMilli()) / 1000).coerceAtLeast(0) }.getOrNull() ?: return "—"
+        return if (seconds < 60) "$seconds s" else "${seconds / 60} min ${seconds % 60} s"
     }
 
     // ---------------------------------------------------------------- notificaciones

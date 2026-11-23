@@ -7305,6 +7305,84 @@ Capturas: [el mensaje del teléfono en la PC](../_experiments/remote-control/ass
 
 Archivos: `src/main/remote-control.ts`, `src/main/remote-devices.ts`, `src/main/remote-server.ts`, `src/main/remote-observers.ts`, `src/main/ipc-agent.ts`, `src/main/runtime-state.ts`, `src/main/turn-output.ts`, `src/main/chat-store.ts`, `src/shared/types.ts`, `src/renderer/src/App.tsx`, `tests/regression/remote-messages.test.ts` (nuevo), ajustes en `remote-control.test.ts` y `remote-access.test.ts`; Android: `SecureStore.kt`, `RemoteSession.kt`, `MainActivity.kt`, `app/build.gradle.kts`.
 
+## E5.4 — Revisar cambios, comprobaciones y resultados desde el teléfono, y aceptar la tarea (rama experiment/amatista-cubic)
+
+Tercer incremento del bloque 5 (`docs/_arch/evolucion/PLAN.md`), en la rama `experiment/amatista-cubic`, como E5.2 y E5.3. Contrato: `evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md` §3.3 y §4. Prueba del contrato: **sin rutas locales ni contenido sensible en las respuestas**.
+
+**Qué incluye (decisión de esta etapa):** E5.2 dejó afuera, "hasta que E5.4 decida", los comandos y las rutas de las comprobaciones, las rutas cambiadas, las salidas y los textos de error. E5.4 los muestra, limpios. Y suma `POST /api/v1/tasks/:id/accept`: la ruta estaba en la tabla del contrato E5 (§3.3) sin un incremento asignado, y aceptar es el cierre de "revisar". Correr comprobaciones o marcar una manual desde el teléfono **no** entra: el contrato no lo pide y correr un comando en la PC se parece más a los procedimientos de E5.6.
+
+**Contrato:**
+- **Qué ve el teléfono de una tarea** (`GET /api/v1/tasks/:id`, scope `read`; lo mismo que la tarjeta de la PC):
+  - **cambios:** por ejecución, los archivos cambiados (relativos al workspace, sin repetir), si se pudo medir el workspace, si hubo commits nuevos y sus archivos, y si la medición fue parcial o ambigua. **Nunca el contenido** de un archivo: Amatista no guarda diffs (la foto del workspace guarda huellas, E2.5);
+  - **comprobaciones:** el procedimiento de cada criterio (el comando con su código esperado y su tiempo máximo, los archivos de los diagnósticos o las instrucciones de la manual) y, de cada comprobación, el resultado, el código de salida y **la salida**;
+  - **resultados:** por ejecución, el modelo, el runtime, el sandbox, el chat, el consumo (tokens y costo, o "desconocido"), las herramientas y las aprobaciones, los textos de los errores (hasta 5), el error clasificado (tipo, HTTP y extracto) y las notas (el plan aprobado, la aceptación);
+  - del workspace, **solo el nombre de la carpeta** (`workspaceNames`), nunca la ruta.
+- **Sin rutas locales ni secretos** (`remote-sanitize.ts`), en todo lo que sale:
+  - lo que está dentro de un workspace de la tarea va **relativo**: un stack `D:\…\repo\src\app.ts:12:3` llega como `src\app.ts:12:3`; el workspace solo, como `[nombre]`;
+  - cualquier otra ruta absoluta (unidad de Windows, UNC, `file://`, `/home`, `/Users`, `/tmp`…) queda `[ruta local]/<archivo>`; la carpeta de un usuario sola queda `[ruta local]`, sin el nombre del usuario;
+  - un archivo cambiado de afuera del workspace queda `[fuera del workspace] <archivo>`;
+  - secretos: los patrones de `redact-secrets.ts` y además asignaciones (`PASSWORD=`, `api_key:`, `token=`…; `max_tokens` no), credenciales dentro de una URL, JWT, claves privadas PEM, claves de AWS y `Authorization: Basic`;
+  - cada campo se arma a mano y al final una pasada sobre **todos** los textos de la respuesta (`scrubDeep`) aplica lo mismo, por si un campo nuevo se escapara. Limpiar dos veces no cambia nada;
+  - lo guardado en la PC no cambia: la PC sigue mostrando las rutas enteras.
+- **Aceptar** (`POST /api/v1/tasks/:id/accept {lastChangeAt, evidenceState, confirmIncomplete?}`): scope `control` y la firma del Keystore, como Detener y mandar (403 sin el scope, 401 sin firma); cuerpo de hasta 1 KB; comparte el límite de 20 pedidos de control por minuto.
+  - **Acepta lo que el teléfono revisó:** si el trabajo (`lastChangeAt`) o el estado cambiaron desde que la cargó, `409 task_changed` con lo que hay ahora, y el teléfono la vuelve a cargar.
+  - **Sin comprobar, solo confirmando:** si no está `comprobado`, hace falta `confirmIncomplete: true` (si no, `409 confirmation_required`). Es la misma advertencia de la PC, acá también en el protocolo.
+  - **Repetirlo no acepta dos veces:** ya aceptada sobre la misma versión, devuelve la aceptación que hay (`duplicate: true`, y desde dónde) sin escribir otra. Una respuesta perdida se puede reintentar.
+  - Escribe con el mismo `acceptTask` que la PC (`source: 'phone'`); la nota de la ejecución dice desde qué teléfono ("Aceptada desde el telefono «…»"). Tarea inexistente o borrada: 404.
+- **En la PC:** una línea por aceptación ("📱 «…» aceptó la tarea «…»"); el botón de la tarea en el encabezado del panel se pone al día solo (antes solo al terminar un turno o al abrir la ventana); la tarjeta dice "Aceptada … desde el teléfono". Los textos del consentimiento de lectura (ahora nombran las tareas, sus cambios y comprobaciones), del de control y del pedido de control dicen lo nuevo.
+- **Auditoría:** `remote-task-accept` con dispositivo, tarea, resultado (`accepted`, `duplicate` o el error), el estado y si se confirmó una tarea sin comprobar. Nunca el token ni la firma.
+- **App de Android** (`0.4.0-e54`):
+  - la tarea muestra el workspace (nombre), cada criterio con su procedimiento y su último resultado, cada ejecución (tocándola: modelo, consumo, archivos cambiados, errores y notas) y cada comprobación (tocándola: su salida);
+  - "Aceptar la tarea", solo con control: pide confirmar, y si no está comprobada lo dice ("¿Aceptarla igual?"). Si la PC responde que cambió, avisa y la vuelve a cargar. Si no supo la respuesta, la vuelve a cargar y avisa que repetirlo no la acepta dos veces;
+  - con una PC anterior, sin los detalles, sigue mostrando lo de E5.2 y no ofrece aceptar.
+- **Invariantes que no cambian** (E5 §3.6): el teléfono nunca aprueba nada, nunca activa la confianza de sesión, nunca arma el control de escritorio ni el navegador, y nunca cuenta como visible. Ninguna ruta llega a `ipcMain`. La auditoría solo crece.
+
+**Encontrado durante la prueba:**
+- **El mismo archivo aparecía dos veces en la tarjeta de la tarea, también en la PC** (desde E2.5, aunque el contrato decía "sin repetir"): la herramienta informa la ruta absoluta y la medición de Git, la relativa. `summarizeRun` (`task-store.ts`) ahora relativiza las rutas de las herramientas contra el workspace de la tarea; una de afuera queda entera en la PC. En el teléfono, además, las rutas se juntan después de limpiarlas.
+- **El limpiador podía tragarse una frase entera:** en `C:\Users\ana y /home/ana` tomaba todo como una sola ruta, porque un segmento intermedio podía empezar o terminar con un espacio. Ahora no puede (Windows tampoco lo admite).
+- **El nombre del usuario quedaba a la vista** cuando una ruta terminaba en su carpeta (`[ruta local]/<usuario>`). Ahora queda `[ruta local]` solo.
+- **En el teléfono, una ejecución o una comprobación abierta se cerraba al bajar la pantalla:** la fila que sale de la pantalla se descarta y con ella su estado. Ahora queda abierta (`rememberSaveable`).
+- **El botón de la tarea en el encabezado de la PC no se enteraba de una aceptación desde el teléfono** hasta el próximo turno. Ahora se pone al día con cada acción remota.
+- **El consentimiento de lectura no nombraba las tareas**, que el teléfono ve desde E5.2. Ahora sí, con lo que muestran desde E5.4.
+- **Del kit de prueba:**
+  - uiautomator escribe entre comillas simples un texto que tiene comillas dobles, y el lector del guion lo perdía;
+  - una de las 37 mutaciones era equivalente: un `\b` que no cambiaba nada. Se sacó del código y se cambió por otra;
+  - otra mutación mostró un hueco de la prueba (el archivo repetido en la PC); la prueba se reforzó.
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas | `tests/regression/remote-review.test.ts`, 6 pruebas, con el servidor real, ejecuciones reales de `run-store` y comprobaciones reales de `check-runner` (un comando de verdad que imprime un stack con rutas del workspace y de la carpeta del usuario, una clave y una contraseña): <br>• **prueba del contrato: ningún texto de la lista ni del detalle tiene una ruta de Windows, UNC o POSIX, el workspace, la carpeta del usuario, el usuario como carpeta, la ruta de node ni ninguno de los secretos sembrados** (comprobado con expresiones propias de la prueba, no las del módulo); <br>• lo útil llega: archivos relativos, commits, consumo, código de salida, el stack relativo, el error clasificado y las notas; <br>• aceptar: sin control 403, sin firma 401, otra versión u otro estado 409, la aceptación desde el teléfono con su nota, repetirla no escribe otra, un cambio posterior 409, cuerpo mal armado 400, de más 413, tarea inexistente o borrada 404, la lista blanca; <br>• sin comprobar: 409 hasta confirmar, y solo `true` confirma; <br>• el límite de frecuencia compartido; <br>• revocado 401 y la auditoría; <br>• la limpieza sola: 15 casos, idempotente, sin tocar URLs, fechas ni `max_tokens`. <br>**37 mutaciones de las reglas, todas detectadas.** <br>`remote-control.test.ts` de E5.2 (ajustada: ahora el detalle trae el comando limpio), `remote-messages.test.ts` de E5.3 y `remote-access.test.ts` de F0: 12/12, 10/10 y 10/10 |
+| 2 | App real y APK real | **27/27**: Amatista real (storage aislado, sin acceso a cuentas) y el APK real en un emulador sin ventana (Android 14), con el puente en 127.0.0.1 y `adb reverse` (nada se abrió en la red local). Detalle abajo |
+| 3 | No-regresión | E2E de E5.3 y de E5.2 con el APK nuevo: **25/25** y **21/21** (el de E5.2 ajustado: el criterio ahora trae su comando). Suite **399/399 en 3 de 3 corridas**. Typecheck y build limpios. Con el build final, en la app real: **VZ3 18/18, VZ2 36/36, VZ1 34/34, Q1 31/31 y Q2 20/20**. Ningún log con Codex ni Claude |
+
+**Prueba en la app real:**
+
+- Emparejar con el QR real y dar control: los mismos 6 dígitos. El segundo consentimiento y el pedido de control dicen que el teléfono puede aceptar tareas.
+- **Revisar "Arreglar el login"**, sembrada con ejecuciones y comprobaciones reales, con rutas del workspace y de la carpeta del usuario, una clave, una contraseña, un token y un Bearer:
+  - "Workspace: proyecto-remoto", solo el nombre; el comando `"[ruta local]/node.exe" falla.js --token=[secreto omitido]`; el objetivo con `src\app.ts` relativo;
+  - los archivos cambiados: `src/app.ts`, `README.md` y `[fuera del workspace] notas-privadas.txt` (3, sin repetir); el consumo, los commits nuevos, el error y la nota del plan, limpios; el error clasificado con el Bearer omitido;
+  - la salida de la comprobación con el stack relativo (`at login (src\app.ts:12:3)`), lo de afuera marcado y los secretos omitidos;
+  - **prueba del contrato:** se recorrió la pantalla entera (38 textos) y ninguno tiene una ruta local, el workspace, la carpeta del usuario, la ruta de node ni ninguno de los secretos sembrados.
+- **Aceptarla sin comprobar:**
+  - el teléfono pregunta "¿Aceptarla igual?" y dice qué falta; la PC responde 200 y el teléfono la muestra "Aceptada … desde el teléfono";
+  - en la PC, sin abrir nada, el botón de la tarea pasa a "Aceptada" y aparece "📱 «…» aceptó la tarea «Arreglar el login»";
+  - la nota de la ejecución dice "Aceptada desde el telefono «…»".
+- **El trabajo cambia mientras el teléfono mira:** en la PC, la comprobación de "Actualizar la documentación" vuelve a correr y falla. El teléfono la había visto comprobada y pide aceptar: 409 `task_changed`; avisa "No se aceptó" y la vuelve a cargar ("pendiente de comprobar").
+- **Respuesta perdida al aceptar** (modo de depuración): la PC la aceptó (200), el teléfono avisa que no supo la respuesta y al recargar la ve aceptada. Una sola nota de aceptación.
+- Auditoría: 2 aceptadas (una con la confirmación) y 1 `task_changed`, cada una con su tarea; sin firmas ni secretos.
+- "Revocar": el teléfono queda afuera.
+- Ningún log con Codex ni Claude. Al terminar, 0 procesos (app de prueba, emulador y adb).
+
+Capturas: [cambios y salida en el teléfono](../_experiments/remote-control/assets/e54-telefono-cambios-y-salida.png) · [confirmar la aceptación](../_experiments/remote-control/assets/e54-telefono-confirmar-aceptacion.png) · [la PC: aceptada desde el teléfono](../_experiments/remote-control/assets/e54-pc-tarea-aceptada-desde-el-telefono.png) · [el trabajo cambió: no se aceptó](../_experiments/remote-control/assets/e54-telefono-el-trabajo-cambio.png).
+
+**No verificado:**
+- **Un teléfono físico** (E5.1, con la guía; Parte D para esto): la cámara, el Keystore en hardware, el firewall y una conexión desde otro equipo de la Wi-Fi.
+- **Salidas reales largas o raras:** la limpieza se probó con stacks de Node y de Windows, rutas con espacios, UNC, POSIX y los secretos de la lista. Un secreto sin una forma reconocible (por ejemplo, una clave suelta sin nombre) no se puede detectar: llega como está, igual que lo ve la PC.
+- **Un workspace que es una subcarpeta del repo:** la medición de Git da rutas relativas a la raíz del repo y las herramientas, relativas al workspace; el mismo archivo podría verse dos veces. No se probó.
+
+Archivos: `src/main/remote-sanitize.ts` (nuevo), `src/main/remote-control.ts`, `src/main/remote-server.ts`, `src/main/task-store.ts`, `src/renderer/src/TaskPanel.tsx`, `src/renderer/src/App.tsx`, `tests/regression/remote-review.test.ts` (nuevo), ajuste en `remote-control.test.ts`; Android: `RemoteSession.kt`, `MainActivity.kt`, `app/build.gradle.kts`.
+
 ## Espacio cúbico (rama experiment/amatista-cubic)
 
 Rama experimental `experiment/amatista-cubic`, creada desde `master` en `d3b49c7` (con `dc6f369`, 0.17.0, integrado en `4ed62d5`). Diseño vigente: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` (decisiones D1–D7 en §1, incrementos en §5, aceptación en §6); el contrato del experimento es `docs/_experiments/cubic-interface/CONTRACT.md`. Cada subsección fija las interfaces y las invariantes de una etapa; **el detalle de cada verificación está en el doc de su etapa** (`docs/_experiments/cubic-interface/<ETAPA>.md`). Lo abierto de la rama está en PENDING.md ("Espacio cúbico").

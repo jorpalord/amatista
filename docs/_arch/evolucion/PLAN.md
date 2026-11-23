@@ -57,7 +57,7 @@ Disciplina de cada incremento (de la ruta): **hallazgo o necesidad → contrato 
 
 ### Bloque 5 — control remoto y procedimientos
 
-Después de los bloques 1 y 2 y de `E5.1`: `E5.2` → `E5.3` → `E5.4` → `E5.5` → `E5.6`. **`E5.2` hecho en la rama `experiment/amatista-cubic`** (2026-11-22; lo necesitan X2 y VZ4 del espacio cúbico, por decisión del usuario), antes de `E5.1`: la prueba con el teléfono físico la hace el usuario con la guía nueva, que ya incluye lo de `E5.2`. **`E5.3` también hecho en esa rama** (2026-11-23): mandar mensajes desde el teléfono, idempotente por `clientRequestId`; la guía suma su Parte C. Sigue `E5.4`.
+Después de los bloques 1 y 2 y de `E5.1`: `E5.2` → `E5.3` → `E5.4` → `E5.5` → `E5.6`. **`E5.2` hecho en la rama `experiment/amatista-cubic`** (2026-11-22; lo necesitan X2 y VZ4 del espacio cúbico, por decisión del usuario), antes de `E5.1`: la prueba con el teléfono físico la hace el usuario con la guía nueva, que ya incluye lo de `E5.2`. **`E5.3` también hecho en esa rama** (2026-11-23): mandar mensajes desde el teléfono, idempotente por `clientRequestId`; la guía suma su Parte C. **`E5.4` también** (2026-11-23): revisar desde el teléfono los cambios, las comprobaciones y los resultados de una tarea, sin rutas locales ni secretos, y aceptarla sobre la versión revisada; la guía suma su Parte D. Sigue `E5.5`, que necesita las decisiones 10 y 11 de §4.
 
 ## 4. Decisiones abiertas del usuario (consolidadas)
 

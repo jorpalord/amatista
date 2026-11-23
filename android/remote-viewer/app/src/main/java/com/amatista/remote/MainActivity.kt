@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -125,7 +126,7 @@ private fun PairScreen(phase: Phase, onQrText: (String) -> Unit) {
     }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("Amatista", style = MaterialTheme.typography.headlineMedium)
-        Text("Ver los chats de tu PC desde el teléfono. Al emparejar es solo lectura; mandar mensajes y detener un turno es un permiso aparte, que se pide después y se confirma en la PC.", color = Color(0xFFB0B0B0))
+        Text("Ver los chats de tu PC desde el teléfono. Al emparejar es solo lectura (también las tareas, con sus cambios y comprobaciones); mandar mensajes, detener un turno y aceptar tareas es un permiso aparte, que se pide después y se confirma en la PC.", color = Color(0xFFB0B0B0))
         when (phase) {
             is Phase.Verifying -> Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.padding(end = 12.dp)); Text(phase.detail)
@@ -188,7 +189,7 @@ private fun ControlCard() {
     Column(Modifier.fillMaxWidth().padding(top = 8.dp).background(Color(0xFF2B2420), RoundedCornerShape(10.dp)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         when {
             info.hasControl -> {
-                Text("Control activo: podés mandar mensajes a un chat conectado y detener turnos desde acá.", color = Color(0xFFE8B9A4))
+                Text("Control activo: podés mandar mensajes a un chat conectado, detener turnos y aceptar tareas desde acá.", color = Color(0xFFE8B9A4))
                 Text("Vence el ${info.controlExpiresAt?.take(10) ?: "?"} si no se usa · firma: ${info.keyProtection ?: "?"}", color = Color(0xFF9E9E9E), fontSize = 12.sp)
             }
             !info.controlEnabled -> Text(
@@ -209,7 +210,7 @@ private fun ControlCard() {
                     TextButton(onClick = { RemoteSession.resetControlError() }) { Text("Volver a intentar") }
                 }
                 ControlPhase.Idle -> {
-                    Text("Con control podés mandar mensajes a un chat conectado en la PC y detener un turno en curso. Se confirma en la PC con 6 dígitos y cada pedido va firmado con una clave que no sale del teléfono.", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+                    Text("Con control podés mandar mensajes a un chat conectado en la PC, detener un turno en curso y aceptar una tarea que revisaste. Se confirma en la PC con 6 dígitos y cada pedido va firmado con una clave que no sale del teléfono.", color = Color(0xFF9E9E9E), fontSize = 12.sp)
                     OutlinedButton(onClick = { RemoteSession.requestControl() }, modifier = Modifier.fillMaxWidth()) { Text("Pedir control") }
                 }
             }
@@ -252,29 +253,125 @@ private fun TasksScreen(onOpen: (String) -> Unit, onBack: () -> Unit) {
 private fun TaskScreen(taskId: String, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
     val task by RemoteSession.task.collectAsState()
+    val me by RemoteSession.me.collectAsState()
+    val notice by RemoteSession.taskNotice.collectAsState()
+    var confirm by remember { mutableStateOf(false) }
     LaunchedEffect(taskId) { RemoteSession.openTask(taskId) }
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("← Tareas") }
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = { RemoteSession.openTask(taskId, keep = true) }) { Text("Actualizar") }
         }
         val t = task?.takeIf { it.id == taskId }
         if (t == null) {
-            Text("Cargando…", color = Color(0xFF9E9E9E))
+            Text(notice ?: "Cargando…", color = Color(0xFF9E9E9E))
             return@Column
         }
+        val stateLabel = RemoteSession.evidenceLabel(t.evidenceState)
         LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             item { Text(t.title, style = MaterialTheme.typography.titleMedium) }
-            item { Text("Estado: ${RemoteSession.evidenceLabel(t.evidenceState)}${if (t.gaps > 0) " · faltan ${t.gaps} comprobaciones" else ""}", color = Color(0xFFC5935F)) }
+            item { Text("Estado: $stateLabel${if (t.gaps > 0) " · faltan ${t.gaps} comprobaciones" else ""}", color = Color(0xFFC5935F)) }
+            t.acceptedAt?.let { at ->
+                item {
+                    Text("Aceptada el ${RemoteSession.localTime(at)} desde ${if (t.acceptedSource == "phone") "el teléfono" else "la PC"}." +
+                        if (t.acceptanceStale) " El trabajo cambió después: esa aceptación ya no vale." else "",
+                        color = if (t.acceptanceStale) Color(0xFFFF8A80) else Color(0xFF9E9E9E), fontSize = 12.sp)
+                }
+            }
+            if (t.workspaceNames.isNotEmpty()) item { Text("Workspace: ${t.workspaceNames.joinToString(", ")}", color = Color(0xFF9E9E9E), fontSize = 12.sp) }
             item { Text("Objetivo: ${t.objective}") }
             if (t.constraints.isNotEmpty()) item { Text("Restricciones: ${t.constraints.joinToString("; ")}", color = Color(0xFF9E9E9E), fontSize = 13.sp) }
             item { Text("Criterios", fontWeight = FontWeight.SemiBold) }
-            items(t.criteria) { Text("• $it", fontSize = 13.sp) }
+            if (t.criteria.isEmpty()) item { Text("Sin criterios: se acepta solo por revisión humana.", color = Color(0xFF9E9E9E), fontSize = 13.sp) }
+            items(t.criteria, key = { "c-" + it.id }) { c ->
+                val latest = t.checks.lastOrNull { it.criterionId == c.id }
+                Column {
+                    Text("• ${c.text} (${if (c.required) "obligatorio" else "opcional"})" +
+                        (latest?.let { " — ${RemoteSession.checkLabel(it.status)}${if (it.obsolete) " (obsoleta)" else ""}" } ?: ""), fontSize = 13.sp)
+                    Text(c.procedure, color = Color(0xFF9E9E9E), fontSize = 12.sp)
+                }
+            }
             item { Text("Ejecuciones (${t.runs.size})", fontWeight = FontWeight.SemiBold) }
-            items(t.runs) { Text("• $it", fontSize = 13.sp, color = Color(0xFFB0B0B0)) }
+            if (t.runs.isEmpty()) item { Text("Ninguna todavía.", color = Color(0xFF9E9E9E), fontSize = 13.sp) }
+            items(t.runs.withIndex().reversed().toList(), key = { "r-" + it.value.id }) { (index, run) -> RunCard(run, index + 1) }
             item { Text("Comprobaciones (${t.checks.size})", fontWeight = FontWeight.SemiBold) }
-            items(t.checks) { Text("• $it", fontSize = 13.sp, color = Color(0xFFB0B0B0)) }
-            item { Text("Aceptar la tarea se hace en la PC.", color = Color(0xFF9E9E9E), fontSize = 12.sp) }
+            if (t.checks.isEmpty()) item { Text("Ninguna todavía.", color = Color(0xFF9E9E9E), fontSize = 13.sp) }
+            items(t.checks.reversed(), key = { "k-" + it.id }) { check ->
+                CheckCard(check, t.criteria.firstOrNull { it.id == check.criterionId }?.text ?: check.criterionId)
+            }
+            if (!t.detailed) item { Text("Esta PC no manda los archivos cambiados ni las salidas: hace falta actualizar Amatista.", color = Color(0xFF9E9E9E), fontSize = 12.sp) }
+            item {
+                Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    notice?.let { Text(it, color = Color(0xFFC5935F), fontSize = 13.sp) }
+                    when {
+                        t.evidenceState == "aceptado" -> Text("Aceptada.", color = Color(0xFF81C784))
+                        me?.hasControl == true && t.detailed -> Button(onClick = { confirm = true }) { Text("Aceptar la tarea") }
+                        me?.hasControl == true -> Text("Esta PC todavía no acepta tareas desde el teléfono.", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+                        else -> Text("Para aceptarla desde el teléfono hace falta el control (Pedir control, en la lista de chats).", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+                    }
+                }
+            }
         }
+        if (confirm) {
+            val incomplete = t.evidenceState != "comprobado"
+            AlertDialog(
+                onDismissRequest = { confirm = false },
+                title = { Text("¿Aceptar la tarea?") },
+                text = {
+                    Text(if (incomplete) "La tarea está en «$stateLabel»${if (t.gaps > 0) " y faltan ${t.gaps} comprobación(es) obligatoria(s)" else ""}. ¿Aceptarla igual? La aceptación queda registrada con ese estado."
+                        else "Todas las comprobaciones obligatorias pasaron. La aceptación queda registrada desde este teléfono.")
+                },
+                confirmButton = { TextButton(onClick = { confirm = false; RemoteSession.acceptTask(incomplete) }) { Text(if (incomplete) "Aceptar igual" else "Aceptar") } },
+                dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancelar") } }
+            )
+        }
+    }
+}
+
+/** E5.4: una ejecucion; tocarla muestra el detalle (modelo, consumo, archivos cambiados, errores y notas). */
+@Composable
+private fun RunCard(run: RunView, number: Int) {
+    // rememberSaveable: una fila que sale de la pantalla se descarta; con remember se volvia a cerrar al bajar.
+    var open by rememberSaveable(run.id) { mutableStateOf(false) }
+    val hasErrors = run.errors.isNotEmpty() || run.error != null
+    Column(Modifier.fillMaxWidth().background(Color(0xFF1E1E1E), RoundedCornerShape(8.dp)).clickable { open = !open }.padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text("Ejecución $number · ${RemoteSession.lifecycleLabel(run.lifecycle)} ${if (open) "▾" else "▸"}", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+        Text("${RemoteSession.localTime(run.startedAt)} · ${RemoteSession.durationText(run.startedAt, run.endedAt)} · ${run.changedFiles} archivo(s)${if (hasErrors) " · con errores" else ""}",
+            color = Color(0xFF9E9E9E), fontSize = 12.sp)
+        if (open) {
+            if (run.engine.isNotEmpty()) Text(run.engine, color = Color(0xFFB0B0B0), fontSize = 12.sp)
+            Text("${run.usage} · ${run.tools} · ${run.approvals}", color = Color(0xFFB0B0B0), fontSize = 12.sp)
+            run.workspace?.let { Text(it, color = Color(0xFFB0B0B0), fontSize = 12.sp) }
+            if (run.changedPaths.isNotEmpty()) {
+                Text("Archivos cambiados (${run.changedFiles})", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                run.changedPaths.forEach { Text(it, fontFamily = FontFamily.Monospace, fontSize = 12.sp) }
+            }
+            run.error?.let { Text(it, color = Color(0xFFFF8A80), fontSize = 12.sp) }
+            run.errors.forEach { Text("Error: $it", color = Color(0xFFFF8A80), fontSize = 12.sp) }
+            run.notes.forEach { (kind, text) ->
+                Text(kind, color = Color(0xFF9E9E9E), fontSize = 11.sp)
+                Text(text, fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+/** E5.4: una comprobacion; tocarla muestra su salida. */
+@Composable
+private fun CheckCard(check: CheckView, criterion: String) {
+    var open by rememberSaveable(check.id) { mutableStateOf(false) }
+    val color = when (check.status) { "passed" -> Color(0xFF81C784); "failed" -> Color(0xFFFF8A80); else -> Color(0xFFFFD54F) }
+    Column(Modifier.fillMaxWidth().background(Color(0xFF1E1E1E), RoundedCornerShape(8.dp)).clickable(enabled = check.output != null) { open = !open }.padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row {
+            Text(RemoteSession.checkLabel(check.status), color = color, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            Text("  $criterion", fontSize = 13.sp)
+        }
+        Text("${RemoteSession.localTime(check.at)}${check.exitCode?.let { " · código $it" } ?: ""}${if (check.obsolete) " · obsoleta: el trabajo cambió después" else ""}" +
+            if (check.output != null) (if (open) " ▾" else " · salida ▸") else "", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+        if (open && check.output != null) Text(check.output, fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = Color(0xFFD0D0D0))
     }
 }
 

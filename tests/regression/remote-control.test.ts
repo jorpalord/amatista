@@ -296,7 +296,9 @@ test('vencimientos: el control sin usar 30 dias vuelve a solo lectura; el dispos
   phoneC = await pair('Telefono C2')
 })
 
-test('tareas: lista y detalle sin rutas locales, comandos ni salidas; id desconocido o borrado 404', async () => {
+// E5.4 suma al detalle los comandos, las instrucciones y las salidas, limpios (remote-review.test.ts): aca sigue lo de
+// E5.2, que no se ven las rutas locales ni los recursos autorizados.
+test('tareas: lista y detalle sin rutas locales ni recursos autorizados; id desconocido o borrado 404', async () => {
   const task = createTask({
     title: 'Arreglar el build',
     contract: {
@@ -305,7 +307,7 @@ test('tareas: lista y detalle sin rutas locales, comandos ni salidas; id descono
       authorizedResources: { workspaces: ['C:\\RUTA\\PRIVADA\\ws'] },
       acceptance: [
         { id: 'c1', text: 'El build compila', required: true, check: { kind: 'command', command: 'npm run build --prefix C:\\RUTA\\PRIVADA\\ws', cwd: 'workspace', timeoutMs: 60_000, expectExitCode: 0 } },
-        { id: 'c2', text: 'Se ve bien', required: false, check: { kind: 'manual', instructions: 'INSTRUCCION-PRIVADA' } }
+        { id: 'c2', text: 'Se ve bien', required: false, check: { kind: 'manual', instructions: 'Mirar C:\\RUTA\\PRIVADA\\ws\\captura.png' } }
       ],
       evidenceRequired: ['checks']
     }
@@ -319,7 +321,7 @@ test('tareas: lista y detalle sin rutas locales, comandos ni salidas; id descono
   assert.equal(body.task.objective, 'Que el build pase')
   assert.deepEqual(body.task.acceptance.map(c => [c.id, c.check]), [['c1', 'command'], ['c2', 'manual']])
   assert.equal(body.evidence.state, 'propuesto')
-  for (const secret of ['PRIVADA', 'npm run build', 'workspaces', 'authorizedResources']) {
+  for (const secret of ['PRIVADA', 'RUTA', 'C:\\\\', 'workspaces', 'authorizedResources']) {
     assert.ok(!list.body.includes(secret) && !detail.body.includes(secret), `no expone ${secret}`)
   }
   assert.equal((await request('GET', '/api/v1/tasks/task_no-existe', bearer(phoneC))).status, 404)

@@ -1,16 +1,17 @@
-# Prueba con un teléfono físico (E5.1, y lo nuevo de E5.2 y E5.3)
+# Prueba con un teléfono físico (E5.1, y lo nuevo de E5.2, E5.3 y E5.4)
 
-Fecha: 2026-11-22 (Parte C: 2026-11-23). Es la prueba que el emulador no puede hacer. La hacés vos, con tu teléfono Android (8.0 o más nuevo) y tu PC en la **misma red Wi-Fi**.
+Fecha: 2026-11-22 (Partes C y D: 2026-11-23). Es la prueba que el emulador no puede hacer. La hacés vos, con tu teléfono Android (8.0 o más nuevo) y tu PC en la **misma red Wi-Fi**.
 
 - **Parte A (E5.1):** valida el acceso remoto de solo lectura. Sirve tu Amatista instalada de siempre.
 - **Parte B (E5.2):** el control desde el teléfono. Necesita la versión de la rama `experiment/amatista-cubic`, porque todavía no está en `master`.
 - **Parte C (E5.3):** mandar mensajes desde el teléfono. La misma versión de la rama.
+- **Parte D (E5.4):** revisar una tarea desde el teléfono y aceptarla. La misma versión de la rama.
 
 Anotá para cada punto "OK" o lo que viste. Si algo falla, una captura del teléfono ayuda.
 
 ## Antes de empezar: instalar la app en el teléfono
 
-El APK de depuración (versión `0.3.0-e53`) está en:
+El APK de depuración (versión `0.4.0-e54`) está en:
 
 `D:\APLICACIONES\universal-agent-studio-v0.4.4\amatista-cubic\android\remote-viewer\app\build\outputs\apk\debug\app-debug.apk`
 
@@ -22,7 +23,7 @@ Dos formas de instalarlo:
 & "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r "D:\APLICACIONES\universal-agent-studio-v0.4.4\amatista-cubic\android\remote-viewer\app\build\outputs\apk\debug\app-debug.apk"
 ```
 
-Si ya tenías una versión anterior (`0.1.0-f0` o `0.2.0-e52`), se actualiza y conserva el emparejamiento.
+Si ya tenías una versión anterior (`0.1.0-f0`, `0.2.0-e52` o `0.3.0-e53`), se actualiza y conserva el emparejamiento.
 
 ## Parte A — E5.1: el acceso remoto de solo lectura en un teléfono real
 
@@ -52,7 +53,7 @@ En ese perfil vas a tener que agregar una conexión a un modelo para poder corre
 | B2 | **Segundo consentimiento.** En la PC: Configuración → Acceso remoto → "Control desde el teléfono" → **Entiendo los riesgos del control remoto**. En el teléfono, tocá **Actualizar**. | Aparece **Pedir control**. |
 | B3 | **Pedir control.** Tocá "Pedir control". | El teléfono muestra 6 dígitos. La PC muestra "¿Dar control a «…»?" con **los mismos 6 dígitos** y "Clave de firma: StrongBox o TEE (según el teléfono)". Tocá **Dar control** en la PC. El teléfono pasa a "Amatista · con control" y "Control activo". |
 | B4 | **Detener un turno real.** Mandá en la PC un pedido que tarde. En el teléfono, abrí ese chat. | Aparece **Detener en la PC**. Al tocarlo, el turno se corta en la PC igual que con el botón Detener. El teléfono dice "Detenido en la PC" y la PC muestra "📱 «…» detuvo el turno de «…»". Con Codex, el teléfono avisa que hay que reconectarlo en la PC. |
-| B5 | **Tareas.** Si tenés una tarea creada, tocá **Tareas →** en el teléfono y abrila. | Se ven el objetivo, el estado y los criterios. No aparecen rutas de tu PC ni comandos. Aceptar se sigue haciendo en la PC. |
+| B5 | **Tareas.** Si tenés una tarea creada, tocá **Tareas →** en el teléfono y abrila. | Se ven el objetivo, el estado y los criterios. No aparecen rutas de tu PC. (Lo que suma E5.4 está en la Parte D.) |
 | B6 | **Quitar control.** En la PC, en la lista de dispositivos: **Quitar control**. En el teléfono: **Actualizar**. | El teléfono vuelve a "solo lectura" y "Detener en la PC" desaparece. |
 | B7 | **Revocar.** En la PC: **Revocar**. | El teléfono dice que la PC revocó el acceso y borra sus credenciales. |
 
@@ -69,6 +70,19 @@ Con el mismo perfil de prueba y el teléfono **con control** (B3). Hacela antes 
 | C5 | **Sin red.** Apagá el Wi-Fi del teléfono, escribí un mensaje y tocá **Enviar**. | Queda "Pendiente: se manda solo al volver la conexión". Prendé el Wi-Fi: se manda **una sola vez** (miralo en la PC). |
 | C6 | **Corte justo después de enviar.** Tocá **Enviar** y apagá el Wi-Fi enseguida; prendelo a los 10 s. | El mensaje aparece **una sola vez** en la PC. Si la PC ya lo tenía, el teléfono dice "La PC ya lo había recibido: no se mandó dos veces". |
 
+## Parte D — E5.4: revisar una tarea desde el teléfono y aceptarla
+
+Con el mismo perfil de prueba y el teléfono **con control** (B3). Antes, en la PC, creá una tarea en un chat (botón **Tarea** del panel → **Nueva tarea**) con un criterio obligatorio de tipo **Comando** que falle, por ejemplo `npm test` en una carpeta sin pruebas, y otro **Manual**. Mandá un turno en ese chat que cambie algún archivo y tocá **Correr comprobaciones**.
+
+| # | Qué hacer | Qué tiene que pasar |
+|---|---|---|
+| D1 | **Abrir la tarea.** En el teléfono: **Tareas →** y la tarea. | Se ven el estado, "Workspace: <solo el nombre de la carpeta>", cada criterio con su comprobación ("Comando: …") y las ejecuciones y comprobaciones. |
+| D2 | **Cambios.** Tocá una ejecución. | Se ven el modelo, los tokens, "Archivos cambiados" con rutas **relativas** a la carpeta de la tarea (por ejemplo `src/app.ts`), los errores y las notas. Ningún `C:\…` ni `D:\…`. |
+| D3 | **Salida de una comprobación.** Tocá la que falló. | Se ve su salida. Las rutas de la carpeta de la tarea aparecen relativas; cualquier otra ruta de tu PC aparece como `[ruta local]/<archivo>`, y una clave o una contraseña como `[secreto omitido]`. Compará con la misma salida en la PC: ahí se ve entera. |
+| D4 | **Aceptar sin comprobar.** Tocá **Aceptar la tarea**. | Pregunta "¿Aceptarla igual?" y dice qué falta. Al aceptar: "Aceptada. Queda registrada desde este teléfono.". En la PC, el botón de la tarea pasa a "Aceptada" sin abrir nada, aparece "📱 «…» aceptó la tarea «…»" y la tarjeta dice "Aceptada el … desde el teléfono". |
+| D5 | **El trabajo cambia mientras mirás.** En otra tarea, abrila en el teléfono; en la PC, cambiá algo (otro turno que toque un archivo, o corré de nuevo sus comprobaciones). Recién ahí tocá **Aceptar** en el teléfono. | Dice que el trabajo o su estado cambiaron, **no la acepta** y la vuelve a cargar. |
+| D6 | **Corte justo al aceptar.** Tocá **Aceptar** y apagá el Wi-Fi enseguida; prendelo a los 10 s y tocá **Actualizar**. | Si llegó, se ve aceptada **una sola vez** (en la PC, una sola nota "Aceptada desde el telefono «…»"). Si no llegó, sigue sin aceptar y se puede volver a intentar. |
+
 Al terminar, podés borrar la carpeta del perfil de prueba (`D:\AMATISTA-prueba-telefono`).
 
 ## Qué se prueba acá y no en el emulador
@@ -79,3 +93,5 @@ Al terminar, podés borrar la carpeta del perfil de prueba (`D:\AMATISTA-prueba-
 - Un **corte de Wi-Fi real** durante un turno real (A5).
 - **Detener un turno de un modelo real** (B4). En el emulador se cortó un turno contra un modelo falso.
 - **Mandar con un modelo real y un corte de Wi-Fi real** (C3, C5 y C6). En el emulador el corte se simuló sacando el túnel de `adb`, y "la respuesta se perdió" con un modo de depuración.
+- **Revisar las salidas de tus propias comprobaciones** (D3): en el emulador se revisaron salidas preparadas, con rutas y secretos sembrados. Si en tu salida ves una ruta de tu PC o algo que parece una clave, anotalo con una captura.
+- **Aceptar con un corte de Wi-Fi real** (D6). En el emulador, "la respuesta se perdió" con un modo de depuración.

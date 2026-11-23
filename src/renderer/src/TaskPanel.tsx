@@ -443,6 +443,9 @@ export function TaskControl({ chatId, workspacePath, turnActive }: { chatId: str
 
   // La tarea activa del chat: al cambiar de chat, al terminar cada turno y al cerrar la ventana.
   useEffect(() => { void refreshActive() }, [refreshActive, turnActive, open])
+  // E5.4: el telefono puede aceptar una tarea; cada accion remota cambia el estado del acceso remoto y el boton se
+  // pone al dia (la ventana abierta ya se refresca sola cada 3 s).
+  useEffect(() => api.onRemoteAccessStatus(() => { void refreshActive() }), [api, refreshActive])
 
   const loadView = useCallback(async (next: View): Promise<void> => {
     setView(next)
