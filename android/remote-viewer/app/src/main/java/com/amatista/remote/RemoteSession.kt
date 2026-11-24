@@ -76,6 +76,8 @@ data class ProceduresState(val connected: Boolean, val runningRunId: String?, va
  *  corre el procedimiento dos veces. */
 data class ProcedureRequest(val chatId: String, val name: String, val inputs: Map<String, String>, val clientRequestId: String,
                             val sending: Boolean = true, val unknown: Boolean = false)
+/** Decision 12: un pedido de panico. El id se crea UNA vez; reintentar lo reusa y la PC no detiene nada dos veces. */
+data class PanicRequest(val clientRequestId: String, val sending: Boolean = true, val unknown: Boolean = false)
 /** E5.4: una ejecucion de la tarea: cambios (archivos relativos al workspace) y resultados (consumo, errores, notas). */
 data class RunView(
     val id: String, val lifecycle: String, val startedAt: String, val endedAt: String?, val engine: String, val usage: String, val tools: String,
@@ -151,6 +153,11 @@ object RemoteSession {
     val procedures: StateFlow<Map<String, ProceduresState>> = _procedures
     private val _procedureRequests = MutableStateFlow<Map<String, ProcedureRequest>>(emptyMap())
     val procedureRequests: StateFlow<Map<String, ProcedureRequest>> = _procedureRequests
+    /** Decision 12: el ultimo pedido de panico (en vuelo o sin respuesta, para reintentarlo con el MISMO id) y su aviso. */
+    private val _panicRequest = MutableStateFlow<PanicRequest?>(null)
+    val panicRequest: StateFlow<PanicRequest?> = _panicRequest
+    private val _panicNotice = MutableStateFlow<String?>(null)
+    val panicNotice: StateFlow<String?> = _panicNotice
     private val _flags = MutableStateFlow<Map<String, String>>(emptyMap())
     val flags: StateFlow<Map<String, String>> = _flags
     private val _keyProtection = MutableStateFlow<String?>(null)
@@ -521,7 +528,7 @@ object RemoteSession {
 
     private fun clearControlState() {
         _me.value = null; _control.value = ControlPhase.Idle; _tasks.value = null; _task.value = null; _taskNotice.value = null; _notices.value = emptyMap()
-        _procedures.value = emptyMap(); _procedureRequests.value = emptyMap()
+        _procedures.value = emptyMap(); _procedureRequests.value = emptyMap(); _panicRequest.value = null; _panicNotice.value = null
     }
 
     // ---------------------------------------------------------------- E5.2: permisos, control, Detener y tareas
@@ -1194,6 +1201,69 @@ object RemoteSession {
                     else "No se supo si la PC lo recibió. Reintentar usa el mismo pedido: no lo inicia dos veces.")
             } finally {
                 refreshProceduresAsync(chatId)
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- decision 12: panico remoto
+    /** Detener todo en la PC y desarmar el control de escritorio y el navegador. Con control y firma. */
+    fun panic() {
+        if (_panicRequest.value?.sending == true) return
+        val request = PanicRequest(UUID.randomUUID().toString())
+        Log.i(TAG, "PANICO: pedido (clientRequestId=${request.clientRequestId})")
+        sendPanic(request)
+    }
+
+    fun retryPanic() {
+        val request = _panicRequest.value ?: return
+        if (request.sending) return
+        Log.i(TAG, "PANICO: reintento con el mismo id (clientRequestId=${request.clientRequestId})")
+        sendPanic(request)
+    }
+
+    private fun sendPanic(request: PanicRequest) {
+        _panicRequest.value = request.copy(sending = true, unknown = false)
+        _panicNotice.value = "Deteniendo todo en la PC…"
+        scope.launch {
+            try {
+                val transport = transport() ?: return@launch
+                val path = "/api/v1/panic"
+                val body = JSONObject().put("clientRequestId", request.clientRequestId).toString()
+                val (code, text) = transport.request("POST", path, signedHeaders("POST", path, body), body)
+                if (BuildConfig.DEBUG && loseNextSendResponse) {
+                    loseNextSendResponse = false
+                    Log.i(TAG, "DEPURACION: la PC respondio HTTP $code al panico pero se descarta la respuesta; se puede reintentar con el mismo clientRequestId=${request.clientRequestId}")
+                    throw IOException("respuesta descartada (depuracion)")
+                }
+                val error = errorOf(text, code)
+                val json = runCatching { JSONObject(text) }.getOrNull()
+                Log.i(TAG, "PANICO: clientRequestId=${request.clientRequestId} -> HTTP $code${if (code == 200) " detenidos=${json?.optInt("cancelled")} codex=${json?.optInt("destructive")} escritorio=${json?.optInt("disarmedDesktop")} navegador=${json?.optInt("disarmedBrowser")} duplicado=${json?.optBoolean("duplicate")}" else " ($error)"}")
+                _panicNotice.value = when (code) {
+                    200 -> {
+                        val cancelled = json?.optInt("cancelled") ?: 0
+                        val codex = json?.optInt("destructive") ?: 0
+                        val desktop = json?.optInt("disarmedDesktop") ?: 0
+                        val browser = json?.optInt("disarmedBrowser") ?: 0
+                        val head = if (json?.optBoolean("duplicate") == true) "La PC ya lo había hecho (no se repitió): " else "Hecho: "
+                        head + "se detuvieron $cancelled turno(s)" +
+                            (if (codex > 0) " ($codex de Codex: hay que reconectarlos en la PC)" else "") +
+                            "; control de escritorio desarmado en $desktop chat(s) y navegador en $browser. Volver a armarlos es en la PC."
+                    }
+                    401 -> when (error) {
+                        "unauthorized" -> { onRevoked(); return@launch }
+                        "stale" -> { refreshMe(); "La hora del teléfono no coincidía con la de la PC; ya se ajustó: probá de nuevo." }
+                        else -> "La PC rechazó la firma ($error)."
+                    }
+                    403 -> { refreshMe(); "Este teléfono ya no tiene control. Pedilo de nuevo." }
+                    429 -> "Demasiados pedidos seguidos: esperá un minuto."
+                    else -> "La PC respondió HTTP $code ($error)."
+                }
+                _panicRequest.value = null
+            } catch (e: Exception) {
+                Log.w(TAG, "PANICO fallo: ${e.javaClass.simpleName}: ${e.message}")
+                _panicRequest.value = request.copy(sending = false, unknown = true)
+                _panicNotice.value = if (PinnedTransport.isPinMismatch(e)) "El certificado de la PC no coincide: no se envió nada."
+                    else "No se supo si la PC lo recibió. Reintentar usa el mismo pedido: no detiene nada dos veces."
             }
         }
     }

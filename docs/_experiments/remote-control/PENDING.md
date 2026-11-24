@@ -12,7 +12,7 @@ Lo que el emulador no puede probar (`CONTRACT.md` §9.6):
 3. **Firewall de Windows:** una conexión entrante desde otro dispositivo de la Wi-Fi. La primera vez que Amatista escucha en la red local, Windows puede pedir permiso para `Amatista.exe` en redes **privadas**; si no aparece o se rechazó, el teléfono no llega.
 4. **Corte real:** apagar la Wi-Fi del teléfono en medio de un turno real de un modelo y volver.
 
-> **E5.1 (2026-11-22):** la guía paso a paso es [PRUEBA_TELEFONO_FISICO.md](PRUEBA_TELEFONO_FISICO.md). Suma lo nuevo de E5.2 (pedir control, Detener y las tareas) y, desde el 2026-11-23, de E5.3 (mandar mensajes), E5.4 (revisar y aceptar tareas), E5.5 (responder aprobaciones) y E5.6 (iniciar procedimientos), con el APK `0.6.0-e56`.
+> **E5.1 (2026-11-22):** la guía paso a paso es [PRUEBA_TELEFONO_FISICO.md](PRUEBA_TELEFONO_FISICO.md). Suma lo nuevo de E5.2 (pedir control, Detener y las tareas) y, desde el 2026-11-23, de E5.3 (mandar mensajes), E5.4 (revisar y aceptar tareas), E5.5 (responder aprobaciones), E5.6 (iniciar procedimientos) y E5.7 (pánico remoto), con el APK `0.7.0-panico`.
 
 Cómo instalar el APK de depuración: `android/remote-viewer/app/build/outputs/apk/debug/app-debug.apk`, con `adb install` o copiándolo al teléfono (requiere permitir apps de origen desconocido).
 
@@ -45,7 +45,7 @@ Encontrado al diseñar F0 (`CONTRACT.md` §2.4). La Parte 1 lo cubre con la copi
 
 ## Fases posteriores (fuera de F0)
 
-- **F1 — control:** mandar, cancelar y responder; aprobaciones blandas desde el teléfono; subir adjuntos (`attachments:fromDataUrl`); clave no extraíble obligatoria. **Cancelar y la clave no extraíble: hechos en E5.2** (ruta de evolución, 2026-11-22). **Mandar y responder: hechos en E5.3** (2026-11-23; responder = mandar un mensaje al mismo chat). **Aprobaciones blandas: hechas en E5.5** (2026-11-23). **Iniciar procedimientos: hecho en E5.6** (2026-11-23). Subir adjuntos sigue pendiente. El "pánico remoto" (cancelar todo y desarmar la Familia A desde el teléfono) espera la decisión 12 del plan.
+- **F1 — control:** mandar, cancelar y responder; aprobaciones blandas desde el teléfono; subir adjuntos (`attachments:fromDataUrl`); clave no extraíble obligatoria. **Cancelar y la clave no extraíble: hechos en E5.2** (ruta de evolución, 2026-11-22). **Mandar y responder: hechos en E5.3** (2026-11-23; responder = mandar un mensaje al mismo chat). **Aprobaciones blandas: hechas en E5.5** (2026-11-23). **Iniciar procedimientos: hecho en E5.6** (2026-11-23). **Pánico remoto: hecho en E5.7** (2026-11-23, decisión 12): detener todo y desarmar el control de escritorio y el navegador. Subir adjuntos sigue pendiente.
 - **Mejoras:**
   - ~~vencimiento automático de dispositivos por inactividad (30 días, §4.3)~~ hecho en E5.2;
   - redescubrir la IP de la PC cuando cambia (hoy hay que volver a escanear el QR);

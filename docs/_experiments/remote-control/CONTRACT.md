@@ -594,6 +594,21 @@ Contrato y verificación: `docs/_arch/CONTRACT.md` → "E5.6".
   - aparece la línea "📱 «…» inició el procedimiento «…» en «…»".
 - **Android:** la app pasa a `0.6.0-e56`. La guía suma la Parte F.
 
+## 15. E5.7: pánico remoto (2026-11-23)
+
+Contrato y verificación: `docs/_arch/CONTRACT.md` → "E5.7".
+- **Ruta nueva:** `POST /api/v1/panic {clientRequestId}`, con control y firma; comparte el límite de 20 pedidos de control por minuto.
+- **Qué hace:**
+  - detiene **todo** turno en curso, de cualquier chat (también un procedimiento que inició un teléfono), con el mismo mecanismo que Detener; sus aprobaciones pendientes quedan rechazadas;
+  - desarma el control de escritorio y el navegador en todos los chats.
+  - Va en la dirección segura: nunca arma, aprueba ni inicia nada.
+- **Repetidos:** idempotente por `clientRequestId`. Repetirlo (una respuesta perdida) devuelve lo que pasó y no corta un turno que la PC empezó después.
+- **En la PC:**
+  - un aviso en cada chat detenido;
+  - la línea "📱 «…» activó el pánico remoto: …";
+  - un aviso de Windows.
+- **Android:** la app pasa a `0.7.0-panico`, con el botón **Pánico: detener todo en la PC**, con confirmación, en la lista de chats. La guía suma la Parte G.
+
 ## Fuentes
 
 - Código: `master` @ `4996703`, citado por archivo y línea.

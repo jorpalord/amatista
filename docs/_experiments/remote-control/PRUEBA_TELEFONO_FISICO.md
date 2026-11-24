@@ -1,6 +1,6 @@
-# Prueba con un teléfono físico (E5.1, y lo nuevo de E5.2 a E5.6)
+# Prueba con un teléfono físico (E5.1, y lo nuevo de E5.2 a E5.7)
 
-Fecha: 2026-11-22 (Partes C a F: 2026-11-23). Es la prueba que el emulador no puede hacer. La hacés vos, con tu teléfono Android (8.0 o más nuevo) y tu PC en la **misma red Wi-Fi**.
+Fecha: 2026-11-22 (Partes C a G: 2026-11-23). Es la prueba que el emulador no puede hacer. La hacés vos, con tu teléfono Android (8.0 o más nuevo) y tu PC en la **misma red Wi-Fi**.
 
 - **Parte A (E5.1):** valida el acceso remoto de solo lectura. Sirve tu Amatista instalada de siempre.
 - **Parte B (E5.2):** el control desde el teléfono. Necesita la versión de la rama `experiment/amatista-cubic`, porque todavía no está en `master`.
@@ -8,12 +8,13 @@ Fecha: 2026-11-22 (Partes C a F: 2026-11-23). Es la prueba que el emulador no pu
 - **Parte D (E5.4):** revisar una tarea desde el teléfono y aceptarla. La misma versión de la rama.
 - **Parte E (E5.5):** responder aprobaciones desde el teléfono. La misma versión de la rama.
 - **Parte F (E5.6):** iniciar procedimientos desde el teléfono. La misma versión de la rama.
+- **Parte G (E5.7):** el pánico remoto. La misma versión de la rama.
 
 Anotá para cada punto "OK" o lo que viste. Si algo falla, una captura del teléfono ayuda.
 
 ## Antes de empezar: instalar la app en el teléfono
 
-El APK de depuración (versión `0.6.0-e56`) está en:
+El APK de depuración (versión `0.7.0-panico`) está en:
 
 `D:\APLICACIONES\universal-agent-studio-v0.4.4\amatista-cubic\android\remote-viewer\app\build\outputs\apk\debug\app-debug.apk`
 
@@ -25,7 +26,7 @@ Dos formas de instalarlo:
 & "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r "D:\APLICACIONES\universal-agent-studio-v0.4.4\amatista-cubic\android\remote-viewer\app\build\outputs\apk\debug\app-debug.apk"
 ```
 
-Si ya tenías una versión anterior (`0.1.0-f0`, `0.2.0-e52`, `0.3.0-e53`, `0.4.0-e54` o `0.5.0-e55`), se actualiza y conserva el emparejamiento.
+Si ya tenías una versión anterior (`0.1.0-f0`, `0.2.0-e52`, `0.3.0-e53`, `0.4.0-e54`, `0.5.0-e55` o `0.6.0-e56`), se actualiza y conserva el emparejamiento.
 
 ## Parte A — E5.1: el acceso remoto de solo lectura en un teléfono real
 
@@ -111,6 +112,18 @@ Con el mismo perfil de prueba y el teléfono **con control** (B3). Un procedimie
 | F5 | **Corte justo al iniciar.** Tocá **Iniciar en la PC** y apagá el Wi-Fi enseguida; prendelo a los 10 s. | Aparece **Reintentar «…»**. Al tocarlo, si ya había llegado, dice "La PC ya lo tenía: no se inició dos veces" y en la PC hay **un solo** aviso de inicio. |
 | F6 | **Detener.** Iniciá uno que tarde en comprobar y tocá **Detener en la PC**. | Si las acciones ya se hicieron, queda **Pendiente de comprobar**, nunca "Completado". |
 
+## Parte G — E5.7: el pánico remoto
+
+Con el mismo perfil de prueba y el teléfono **con control** (B3). En la PC, en un chat, tildá **Control de escritorio** en la fila del compositor (si no aparece: Configuración → Control de escritorio → aceptar el aviso). Pedí algo largo ("contame una historia larga").
+
+| # | Qué hacer | Qué tiene que pasar |
+|---|---|---|
+| G1 | **El botón.** En el teléfono, en la lista de chats. | Debajo de "Control activo…" está el botón rojo **Pánico: detener todo en la PC**. |
+| G2 | **Confirmar.** Tocalo. | Pregunta "¿Detener todo en la PC?" y explica que detiene todos los turnos y desarma el control de escritorio y el navegador. **Cancelar** no hace nada. |
+| G3 | **Detener todo.** Tocalo otra vez y confirmá con **Detener todo**. | En la PC, el turno se detiene y **Control de escritorio** queda destildado. El chat muestra "📱 «…» activó el pánico remoto: este turno se detuvo", aparece la línea "📱 … activó el pánico remoto: …" y un aviso de Windows "AMATISTA — pánico remoto". El teléfono dice "Hecho: se detuvieron 1 turno(s)…". |
+| G4 | **Volver a armar.** | Solo desde la PC: tildalo de nuevo. El teléfono no tiene forma de armarlo. |
+| G5 | **Corte justo al apretarlo.** Confirmá el pánico y apagá el Wi-Fi enseguida; prendelo a los 10 s. Mientras tanto, empezá otro turno en la PC. Tocá **Reintentar el pánico**. | Si el primero había llegado, dice "La PC ya lo había hecho (no se repitió)" y el turno nuevo **sigue**. |
+
 Al terminar, podés borrar la carpeta del perfil de prueba (`D:\AMATISTA-prueba-telefono`).
 
 ## Qué se prueba acá y no en el emulador
@@ -125,3 +138,4 @@ Al terminar, podés borrar la carpeta del perfil de prueba (`D:\AMATISTA-prueba-
 - **Aceptar con un corte de Wi-Fi real** (D6). En el emulador, "la respuesta se perdió" con un modo de depuración.
 - **Responder aprobaciones de un modelo real** (E1 a E6): en el emulador las pidió un modelo falso con herramientas reales. Una aprobación de **Codex** no se probó con Codex de verdad.
 - **Un procedimiento que creó un modelo real** (F1 a F6): en el emulador los procedimientos los sembró la prueba, firmados como los firma la app.
+- **El aviso de Windows del pánico** (G3): el emulador no ve el escritorio de la PC.

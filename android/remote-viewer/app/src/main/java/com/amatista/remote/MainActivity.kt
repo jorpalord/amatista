@@ -197,6 +197,7 @@ private fun ControlCard() {
         when {
             info.hasControl -> {
                 Text("Control activo: podés mandar mensajes a un chat conectado, detener turnos, aceptar tareas, responder aprobaciones e iniciar procedimientos desde acá.", color = Color(0xFFE8B9A4))
+                PanicButton()
                 Text("Vence el ${info.controlExpiresAt?.take(10) ?: "?"} si no se usa · firma: ${info.keyProtection ?: "?"}", color = Color(0xFF9E9E9E), fontSize = 12.sp)
             }
             !info.controlEnabled -> Text(
@@ -226,6 +227,30 @@ private fun ControlCard() {
             TextButton(onClick = { RemoteSession.refreshMeAsync() }) { Text("Actualizar") }
         }
     }
+}
+
+// ------------------------------------------------------------------------------------------------ decision 12: panico
+/** Detener todo en la PC, con confirmacion: todos los turnos en curso y el control de escritorio y el navegador. */
+@Composable
+private fun PanicButton() {
+    val request by RemoteSession.panicRequest.collectAsState()
+    val notice by RemoteSession.panicNotice.collectAsState()
+    var confirm by remember { mutableStateOf(false) }
+    Button(
+        onClick = { confirm = true },
+        enabled = request?.sending != true,
+        colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = Color(0xFFB3261E), contentColor = Color.White),
+        modifier = Modifier.fillMaxWidth()
+    ) { Text("Pánico: detener todo en la PC") }
+    notice?.let { Text(it, color = Color(0xFFE8B9A4), fontSize = 12.sp) }
+    if (request?.unknown == true) TextButton(onClick = { RemoteSession.retryPanic() }) { Text("Reintentar el pánico") }
+    if (confirm) AlertDialog(
+        onDismissRequest = { confirm = false },
+        title = { Text("¿Detener todo en la PC?") },
+        text = { Text("Detiene todos los turnos que estén trabajando en la PC, en cualquier chat, y desarma el control de escritorio y el navegador. Volver a armarlos es solo en la PC.") },
+        confirmButton = { Button(onClick = { confirm = false; RemoteSession.panic() }) { Text("Detener todo") } },
+        dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancelar") } }
+    )
 }
 
 // ------------------------------------------------------------------------------------------------ E5.2: tareas

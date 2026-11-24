@@ -7587,6 +7587,61 @@ Capturas: [aprobar la corrida desde el teléfono](../_experiments/remote-control
 
 Archivos: `resources/flaui-helper/Program.cs`, `src/main/flaui-client.ts`, `src/main/computer-use-actions.ts`, `src/main/composed-tools.ts`, `src/main/procedure-checks.ts` (nuevo), `src/main/tool-registry.ts`, `src/main/mcp-approval-pipe.ts`, `src/main/mcp-lsp-server.ts`, `src/main/runtime-state.ts`, `src/main/ipc-agent.ts`, `src/main/remote-control.ts`, `src/main/remote-server.ts`, `src/renderer/src/App.tsx`, `tests/regression/windows-procedures.test.ts`, `tests/regression/remote-procedures.test.ts`, `tests/regression/_support/fake-flaui-helper.cjs` (nuevos), `tests/regression/remote-approvals.test.ts`; Android: `RemoteSession.kt`, `MainActivity.kt`, `app/build.gradle.kts`.
 
+## E5.7 — Pánico remoto (decisión 12; rama experiment/amatista-cubic)
+
+Decisión 12 del plan (`docs/_arch/evolucion/PLAN.md` §4), contrato E5 §5.4, en la rama `experiment/amatista-cubic`. Pedido del usuario: "seguí con la decisión 12, pánico remoto" (la recomendación era sí).
+
+**Contrato:**
+- **Ruta:** `POST /api/v1/panic {clientRequestId}`. Pide control y la firma del Keystore, como Detener, con un cuerpo de hasta 512 B. Comparte el límite de 20 pedidos de control por minuto.
+- **Qué hace** (`runtime-state.ts`, `remotePanic`). Lo de la tecla de pánico y más, porque el teléfono no ve la pantalla:
+  - detiene **todo** turno en curso, de **cualquier** chat, armado o no, con el mismo mecanismo que Detener (`cancelSessionTurn`). Incluye un procedimiento que inició un teléfono, y sus aprobaciones pendientes quedan rechazadas;
+  - desarma el control de escritorio **y el navegador** en todos los chats, oculta el overlay y suelta la tecla de pánico si no queda nada armado.
+- **Dirección segura:** nunca arma, aprueba ni inicia nada. Volver a armar sigue siendo solo en la PC.
+- **Codex:** detenerlo corta su proceso (R6), y el teléfono avisa que hay que reconectar.
+- **Repetidos** (`panicFromRemote`): idempotente por `clientRequestId`, recordado como un mensaje (E5.3). Repetirlo (una respuesta perdida) devuelve lo que pasó y **no** corta un turno que la PC haya empezado después. El mismo id usado para otra cosa da 409.
+- **En la PC:**
+  - un aviso en cada chat detenido ("📱 «…» activó el pánico remoto: este turno se detuvo");
+  - la línea "📱 «…» activó el pánico remoto: detuvo N turno(s)…";
+  - un aviso de Windows "AMATISTA — pánico remoto".
+  - El consentimiento de control y el pedido de control lo nombran.
+- **Auditoría:** `remote-panic` con el dispositivo, el `clientRequestId`, el resultado y cuántos turnos detuvo (y de Codex), y cuántos escritorios y navegadores desarmó. Nunca el token ni la firma.
+- **App de Android** (`0.7.0-panico`): en la lista de chats, con control, el botón rojo **Pánico: detener todo en la PC**.
+  - Pide confirmación ("¿Detener todo en la PC?", con lo que hace).
+  - Dice lo que pasó.
+  - Si no se supo la respuesta, **Reintentar el pánico** usa el mismo id.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas | `tests/regression/remote-panic.test.ts` (7), con el servidor real: <br>• permisos (solo lectura 403, sin firma 401; nada se detiene); <br>• **la prueba principal:** 2 turnos (API y Codex), escritorio y navegador armados en chats distintos, una aprobación pendiente: detiene los dos (Codex como destructivo), rechaza la aprobación, desarma todo y suelta la tecla de pánico. Un chat quieto no recibe nada, y quedan los avisos y la línea de la PC; <br>• idempotencia (el repetido no corta un turno nuevo; un pánico nuevo sí; un id de otra cosa, 409; cuerpo inválido 400, de más 413); <br>• sin nada en curso, 200 con todo en cero; <br>• un procedimiento del teléfono esperando su aprobación queda NO INICIADO, sin escribir nada; <br>• la frecuencia; revocado y la auditoría. <br>**11 mutaciones de las reglas, todas detectadas** |
+| 2 | App real y APK real | **18/18**: Amatista real (storage aislado, sin acceso a cuentas, modelo falso que tarda 90 s) y el APK real en un emulador sin ventana. Detalle abajo |
+| 3 | No-regresión | E2E de E5.6, E5.5, E5.4, E5.3 y E5.2 con el APK nuevo: **23/23**, **19/19**, **27/27**, **25/25** y **21/21**. Suite 436/436 en 3 de 3 corridas. Typecheck y build limpios. Con el build final, en la app real: VZ3 18/18, VZ2 36/36, VZ1 34/34, Q1 31/31 y Q2 20/20. Ningún log con Codex ni Claude |
+
+**Prueba en la app real:**
+- **Emparejar y dar control:** el consentimiento y el pedido de control nombran el pánico remoto.
+- **Antes:** la PC armó el control de escritorio en el chat (el interruptor del compositor) y el teléfono mandó un pedido largo.
+- **Pánico desde el teléfono:**
+  - El teléfono pide confirmar y dice qué hace.
+  - Detener todo: HTTP 200, 1 turno detenido y el escritorio desarmado en 1 chat.
+  - En la PC: el turno se detuvo (el pedido al modelo se cortó, como con Detener), "Control de escritorio" quedó destildado, el chat guarda el aviso con el nombre del teléfono y aparece la línea del teléfono.
+  - El teléfono dice lo que pasó y que volver a armar es en la PC.
+- **Respuesta perdida:** la PC sí lo hizo (el segundo turno se detuvo). Después la PC empezó un tercer turno, y el reintento con el mismo id dio duplicado y **no** lo cortó. Un pánico nuevo sí.
+- **Auditoría:** 3 pánicos hechos y 1 repetido, con lo que detuvo cada uno; sin token ni firmas.
+- **Revocar:** el teléfono queda afuera.
+- Ningún log con Codex ni Claude. Al terminar, 0 procesos.
+- **Del kit de prueba:** la primera corrida falló porque el guion evaluaba en la página un `join('\n')` dentro de un template, y el salto de línea rompía el código.
+
+Capturas: [confirmar en el teléfono](../_experiments/remote-control/assets/e57-telefono-confirmar-panico.png) · [lo que pasó, en el teléfono](../_experiments/remote-control/assets/e57-telefono-panico-hecho.png) · [la PC después del pánico](../_experiments/remote-control/assets/e57-pc-despues-del-panico.png).
+
+**No verificado:**
+- **Un teléfono físico** (Parte G de la guía).
+- **Detener un turno de Codex de verdad:** se probó con un cliente falso, por el mismo camino de Detener.
+- **El aviso de Windows:** se dispara, pero la prueba no ve el escritorio de la PC.
+- **Desarmar el navegador con una vista abierta:** se probó el estado, no la vista real.
+
+Archivos: `src/main/runtime-state.ts`, `src/main/remote-control.ts`, `src/main/remote-server.ts`, `src/renderer/src/App.tsx`, `tests/regression/remote-panic.test.ts` (nuevo); Android: `RemoteSession.kt`, `MainActivity.kt`, `app/build.gradle.kts`.
+
 ## Espacio cúbico (rama experiment/amatista-cubic)
 
 Rama experimental `experiment/amatista-cubic`, creada desde `master` en `d3b49c7` (con `dc6f369`, 0.17.0, integrado en `4ed62d5`). Diseño vigente: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` (decisiones D1–D7 en §1, incrementos en §5, aceptación en §6); el contrato del experimento es `docs/_experiments/cubic-interface/CONTRACT.md`. Cada subsección fija las interfaces y las invariantes de una etapa; **el detalle de cada verificación está en el doc de su etapa** (`docs/_experiments/cubic-interface/<ETAPA>.md`). Lo abierto de la rama está en PENDING.md ("Espacio cúbico").

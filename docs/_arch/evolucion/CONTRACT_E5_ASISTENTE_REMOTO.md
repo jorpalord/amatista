@@ -1,7 +1,7 @@
 # CONTRACT — Etapa 5: asistente operativo de Windows y control remoto
 
 > **Estado:** diseño, sin implementar. Base: Amatista 0.16.0, `master` @ `6a06a35`.
-> **Actualizado (2026-11-23):** `E5.0` hecho (2026-11-11). `E5.2` (2026-11-22), `E5.3`, `E5.4`, `E5.5` y `E5.6` (2026-11-23) hechos en la rama `experiment/amatista-cubic` (detalle en `docs/_arch/CONTRACT.md` → "E5.2" a "E5.6"). `E5.1` la hace el usuario con `docs/_experiments/remote-control/PRUEBA_TELEFONO_FISICO.md`. Decisiones 1, 2, 3 y 5 de §5: tomadas (2026-11-23); la 4 (pánico remoto) sigue abierta.
+> **Actualizado (2026-11-23):** `E5.0` hecho (2026-11-11). `E5.2` (2026-11-22), `E5.3`, `E5.4`, `E5.5` y `E5.6` (2026-11-23) hechos en la rama `experiment/amatista-cubic` (detalle en `docs/_arch/CONTRACT.md` → "E5.2" a "E5.6"). `E5.1` la hace el usuario con `docs/_experiments/remote-control/PRUEBA_TELEFONO_FISICO.md`. Decisiones de §5: todas tomadas (2026-11-23). La 4 (pánico remoto) quedó hecha como `E5.7`.
 > **Ruta:** [`RUTA_EVOLUCION_AMATISTA.md`](../RUTA_EVOLUCION_AMATISTA.md), etapa 5. **Plan:** [`PLAN.md`](PLAN.md).
 > **Depende de:** etapas 1 y 2, y la validación física del acceso remoto. Amplía el experimento F0 ([`docs/_experiments/remote-control/CONTRACT.md`](../../_experiments/remote-control/CONTRACT.md)), que sigue vigente para todo lo que no se cambie acá.
 
@@ -138,13 +138,14 @@ type ProcedureCheck =
 | E5.4 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-23) Revisar cambios, comprobaciones y resultados desde el teléfono. Incluye aceptar la tarea: la ruta de §3.3 no tenía un incremento asignado y aceptar cierra la revisión. Correr comprobaciones desde el teléfono no entra | Sin rutas locales ni contenido sensible en las respuestas |
 | E5.5 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-23) Aprobaciones blandas remotas. Lista blanca marcada donde se pide la aprobación; todo lo demás, solo rechazar. Codex: cambiar archivos se aprueba con `accept`, nunca `acceptForSession`; comandos, solo rechazar | Una aprobación dura devuelve 403; nunca se activa la confianza |
 | E5.6 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-23) Procedimientos de Windows verificables y su inicio remoto. Con las decisiones 3 y 5: la corrida de un procedimiento remoto que solo edita archivos se aprueba desde el teléfono, y la clave de las recetas va con `safeStorage` | Procedimiento cuyo `verify` falla queda sin completar; cambio de ventana provoca una nueva resolución |
+| E5.7 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-23) Pánico remoto (decisión 12 del plan, §5.4 de este contrato): `POST /api/v1/panic` detiene todo turno en curso y desarma el control de escritorio y el navegador en todos los chats | Detiene los turnos de cualquier chat y desarma; un pedido repetido (respuesta perdida) no corta un turno nuevo |
 
 ## 5. Decisiones abiertas
 
 1. **`run_command` desde el teléfono:** el código lo trata como aprobación blanda (`tool-registry.ts:424-440`), el diseño del acceso Android lo agrupa con las duras (`docs/_arch/verify_android_access_design.md:137`). ¿Blanda o dura para el teléfono? Recomendación: dura (no se aprueba remotamente). **Decidido (2026-11-23): dura para el teléfono**; también `terminal_exec`, la Familia B entera y los comandos de Codex.
 2. **Rechazar una aprobación dura desde el teléfono:** ¿permitido (dirección segura) o solo en la PC? Recomendación: permitido. **Decidido (2026-11-23): permitido**; lo mismo para las recetas, que solo se rechazan desde el teléfono (recomendación del punto 3).
 3. **Aprobaciones de recetas (`recipe-run`) desde el teléfono:** ¿sí o no? Recomendación: no en el primer paso. **Decidido (2026-11-23, para E5.6): sí, solo la corrida de un procedimiento remoto cuyo plan edita archivos del workspace** (lo mismo que el teléfono ya aprueba de a una). El resto de las corridas, solo rechazar.
-4. **"Pánico remoto"** (cancelar todo y desarmar Familia A desde el teléfono): ¿se agrega? Va en la dirección segura. Recomendación: sí.
+4. **"Pánico remoto"** (cancelar todo y desarmar Familia A desde el teléfono): ¿se agrega? Va en la dirección segura. Recomendación: sí. **Decidido (2026-11-23): sí** (hecho como `E5.7`). Detiene todo turno en curso y desarma el control de escritorio **y el navegador** en todos los chats. Pide control y firma, y es idempotente por `clientRequestId`. Volver a armar sigue siendo solo en la PC.
 5. **Clave de las recetas:** ¿protegerla con `safeStorage` antes de permitir iniciar procedimientos desde el teléfono? Recomendación: sí. **Decidido (2026-11-23): sí** (hecho en E5.6; la de texto plano se migra sin invalidar las recetas).
 
 ## 6. Fuera de alcance

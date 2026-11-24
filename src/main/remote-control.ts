@@ -29,7 +29,10 @@ import path from 'node:path'
 import { getChatSessionMeta, getChatTitle, loadChatMessages } from './chat-store'
 import { startProcedureFromMain, startTurnFromMain } from './ipc-agent'
 import { findSentRequest, hasControl, recordSentRequest, type PublicRemoteDevice } from './remote-devices'
-import { answerServerRequest, cancelSessionTurn, findResolvedApproval, resolveToolApproval, sendSessionEvent, sessionRegistry, toolRegistry } from './runtime-state'
+import {
+  answerServerRequest, cancelSessionTurn, findResolvedApproval, remotePanic, resolveToolApproval, sendSessionEvent, sendToChatWindow, sessionRegistry,
+  toolRegistry
+} from './runtime-state'
 import { COMPOSED_TOOL_PREFIX, describeCall, describeCheck, listStoredRecipes, loadStoredRecipe, type ComposedRecipe, type RecipeStep } from './composed-tools'
 import type { ProcedureRunRecord } from './procedure-checks'
 import { listRunEvents, listRunsForChat } from './run-store'
@@ -652,4 +655,51 @@ export function startProcedureFromRemote(
   recordSentRequest({ deviceId: device.deviceId, clientRequestId, chatId, runId: started.runId, fingerprint }, now)
   started.settled.catch(error => console.error('[amatista] procedimiento desde el telefono', error))
   return { ok: true, runId: started.runId, duplicate: false }
+}
+
+// ---- Decision 12: panico remoto ----
+// Detener todo y desarmar la Familia A y el navegador desde el telefono (runtime-state.ts, remotePanic). Con control y
+// firma, como Detener. Idempotente por `clientRequestId`: una respuesta perdida que el telefono repite devuelve lo que
+// paso y NO vuelve a detener nada (un turno que se haya empezado en la PC despues no se corta por la repeticion).
+export interface RemotePanicSummary { cancelled: number; destructive: number; disarmedDesktop: number; disarmedBrowser: number }
+export type RemotePanicOutcome =
+  | ({ ok: true; duplicate: boolean } & RemotePanicSummary)
+  | { ok: false; status: 400 | 409; error: 'bad_request_id' | 'request_id_conflict' }
+
+const PANIC_FINGERPRINT = sha256Hex('panic')
+const PANIC_PREFIX = 'panic:'
+
+function decodePanicSummary(runId: string): RemotePanicSummary {
+  try {
+    const parsed = JSON.parse(runId.slice(PANIC_PREFIX.length)) as Partial<RemotePanicSummary>
+    return { cancelled: Number(parsed.cancelled ?? 0), destructive: Number(parsed.destructive ?? 0), disarmedDesktop: Number(parsed.disarmedDesktop ?? 0), disarmedBrowser: Number(parsed.disarmedBrowser ?? 0) }
+  } catch {
+    return { cancelled: 0, destructive: 0, disarmedDesktop: 0, disarmedBrowser: 0 }
+  }
+}
+
+/** Panico desde el telefono. Primero el id (un repetido devuelve lo que ya paso), despues detener y desarmar, todo en el
+ *  mismo tick. Cada chat detenido guarda un aviso con el nombre del telefono. */
+export function panicFromRemote(device: Pick<PublicRemoteDevice, 'deviceId' | 'name'>, body: { clientRequestId?: unknown }, now = Date.now()): RemotePanicOutcome {
+  const clientRequestId = body.clientRequestId
+  if (typeof clientRequestId !== 'string' || !CLIENT_REQUEST_ID.test(clientRequestId)) return { ok: false, status: 400, error: 'bad_request_id' }
+  const previous = findSentRequest(device.deviceId, clientRequestId, now)
+  if (previous) {
+    if (previous.fingerprint !== PANIC_FINGERPRINT || !previous.runId.startsWith(PANIC_PREFIX)) return { ok: false, status: 409, error: 'request_id_conflict' }
+    return { ok: true, duplicate: true, ...decodePanicSummary(previous.runId) }
+  }
+  const result = remotePanic()
+  const summary: RemotePanicSummary = {
+    cancelled: result.cancelled.length,
+    destructive: result.destructive.length,
+    disarmedDesktop: result.disarmedDesktop.length,
+    disarmedBrowser: result.disarmedBrowser.length
+  }
+  recordSentRequest({ deviceId: device.deviceId, clientRequestId, chatId: '', runId: PANIC_PREFIX + JSON.stringify(summary), fingerprint: PANIC_FINGERPRINT }, now)
+  for (const chatId of result.cancelled) {
+    const text = `📱 «${device.name}» activó el pánico remoto: este turno se detuvo${result.destructive.includes(chatId) ? ' (Codex: hay que reconectar)' : ''}.`
+    const id = persistSystemNotice(chatId, text)
+    sendToChatWindow(chatId, 'chat:incomingMessage', { id, chatId, role: 'system', text })
+  }
+  return { ok: true, duplicate: false, ...summary }
 }

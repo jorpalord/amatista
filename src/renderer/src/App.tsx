@@ -6448,7 +6448,7 @@ export default function App() {
             {remoteStatus.pendingControlGrants.map(request => (
               <div key={request.grantId} className="remote-pairing-request remote-control-request">
                 <strong>¿Dar control a «{request.deviceName}»?</strong>
-                <span>Podrá mandar mensajes a un chat conectado, detener turnos, aceptar tareas, responder aprobaciones blandas e iniciar los procedimientos marcados como remotos desde el teléfono. Nunca aprueba acciones duras, comandos ni herramientas del sistema, y nunca activa «confiar en la sesión».</span>
+                <span>Podrá mandar mensajes a un chat conectado, detener turnos, aceptar tareas, responder aprobaciones blandas, iniciar los procedimientos marcados como remotos y activar el pánico remoto (detener todo y desarmar el control de escritorio) desde el teléfono. Nunca aprueba acciones duras, comandos ni herramientas del sistema, y nunca activa «confiar en la sesión».</span>
                 <span>Confirmá solo si el teléfono muestra este mismo código:</span>
                 <span className="remote-sas">{request.sas.slice(0, 3)} {request.sas.slice(3)}</span>
                 <span className="remote-control-key">Clave de firma: {request.keyProtection} (según el teléfono)</span>
@@ -7633,7 +7633,9 @@ export default function App() {
                               buscar o leer en la web, generar una imagen, aprobar un plan, repartir trabajo entre chats) y
                               rechazar cualquiera. Y puede <strong>iniciar procedimientos</strong> que aprobaste acá como
                               remotos: solo editan archivos del proyecto y comprueban el estado de Windows; su corrida se
-                              puede aprobar desde el teléfono.<br /><br />
+                              puede aprobar desde el teléfono. Y tiene un <strong>pánico remoto</strong>: detiene todos los
+                              turnos en curso y desarma el control de escritorio y el navegador, como la tecla de pánico
+                              (volver a armarlos es solo acá).<br /><br />
                               <strong>Nunca</strong> aprueba acciones duras (escritorio, navegador, apagar o bloquear la PC),
                               comandos, herramientas del sistema ni de servidores MCP, nunca activa «confiar en la sesión» y
                               nunca arma el control de escritorio ni el navegador.<br /><br />

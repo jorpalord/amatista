@@ -16,6 +16,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isIP, type AddressInfo } from 'node:net'
 import os from 'node:os'
 import { renderSVG } from 'uqr'
+import { Notification } from 'electron'
 import { getChatTitle, loadChatSnapshot } from './chat-store'
 import { scanProjectRoot } from './project-registry'
 import {
@@ -26,7 +27,7 @@ import {
 } from './remote-devices'
 import {
   acceptTaskFromRemote, answerApprovalFromRemote, cancelRunFromRemote, chatTitleForRemote, clearRecentRemoteActions, listApprovalsForRemote, listProceduresForRemote,
-  listRecentRemoteActions, listTasksForRemote, recordRemoteAction, sendMessageFromRemote, startProcedureFromRemote, takeRate, taskDetailForRemote, taskTitleForRemote,
+  listRecentRemoteActions, listTasksForRemote, panicFromRemote, recordRemoteAction, sendMessageFromRemote, startProcedureFromRemote, takeRate, taskDetailForRemote, taskTitleForRemote,
   verifyControlRequest, type RateClass
 } from './remote-control'
 import {
@@ -48,6 +49,8 @@ const MAX_CANCEL_BODY = 512
 const MAX_MESSAGE_BODY = 32_768
 /** E5.4: aceptar lleva la version que el telefono reviso (lastChangeAt y estado). */
 const MAX_ACCEPT_BODY = 1024
+/** Decision 12: el panico lleva solo su clientRequestId. */
+const MAX_PANIC_BODY = 512
 /** E5.6: iniciar un procedimiento lleva sus inputs (hasta 10, de hasta 1000 caracteres cada uno). */
 const MAX_PROCEDURE_BODY = 16_384
 const HEARTBEAT_MS = 25_000
@@ -274,7 +277,9 @@ export const REMOTE_ROUTES = [
   // E5.5
   'GET /api/v1/chats/:chatId/approvals', 'POST /api/v1/chats/:chatId/approvals/:approvalId',
   // E5.6
-  'GET /api/v1/chats/:chatId/procedures', 'POST /api/v1/chats/:chatId/procedures/:name/run'
+  'GET /api/v1/chats/:chatId/procedures', 'POST /api/v1/chats/:chatId/procedures/:name/run',
+  // Decision 12
+  'POST /api/v1/panic'
 ] as const
 
 async function handleRequest(state: Running, req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -328,7 +333,7 @@ const CHAT_APPROVAL_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/approvals\/([A-Za
 const CHAT_PROCEDURES_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/procedures$/
 const CHAT_PROCEDURE_RUN_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/procedures\/([a-z][a-z0-9_]{1,40})\/run$/
 const GRANT_ID = /^[0-9a-f-]{36}$/
-type V1Route = 'me' | 'tasks' | 'task' | 'control-request' | 'control-status' | 'cancel' | 'message' | 'accept' | 'approvals' | 'approval' | 'procedures' | 'procedure-run'
+type V1Route = 'me' | 'tasks' | 'task' | 'control-request' | 'control-status' | 'cancel' | 'message' | 'accept' | 'approvals' | 'approval' | 'procedures' | 'procedure-run' | 'panic'
 
 const decodeChatId = (raw: string): string | null => {
   try { const value = decodeURIComponent(raw); return CHAT_ID.test(value) ? value : null } catch { return null }
@@ -347,6 +352,7 @@ function matchV1(method: string, pathname: string): { route: V1Route; param: str
     if (proceduresChat) return { route: 'procedures', param: proceduresChat }
   }
   if (method === 'POST' && pathname === '/api/v1/control/request') return { route: 'control-request', param: '' }
+  if (method === 'POST' && pathname === '/api/v1/panic') return { route: 'panic', param: '' }
   if (method === 'GET' && pathname === '/api/v1/control/status') return { route: 'control-status', param: '' }
   if (method === 'POST') {
     const accept = TASK_ACCEPT_ROUTE.exec(pathname)
@@ -366,7 +372,7 @@ function matchV1(method: string, pathname: string): { route: V1Route; param: str
   }
   return null
 }
-const RATE_CLASS: Record<V1Route, RateClass> = { me: 'read', tasks: 'read', task: 'read', 'control-status': 'read', 'control-request': 'control-request', cancel: 'control', message: 'control', accept: 'control', approvals: 'read', approval: 'control', procedures: 'read', 'procedure-run': 'control' }
+const RATE_CLASS: Record<V1Route, RateClass> = { me: 'read', tasks: 'read', task: 'read', 'control-status': 'read', 'control-request': 'control-request', cancel: 'control', message: 'control', accept: 'control', approvals: 'read', approval: 'control', procedures: 'read', 'procedure-run': 'control', panic: 'control' }
 const header = (req: IncomingMessage, name: string): string | undefined => {
   const value = req.headers[name]
   return typeof value === 'string' ? value : undefined
@@ -439,8 +445,11 @@ async function handleV1(req: IncomingMessage, res: ServerResponse, url: URL, rem
     case 'message':
     case 'accept':
     case 'approval':
-    case 'procedure-run': {
-      const maxBody = match.route === 'cancel' || match.route === 'approval'
+    case 'procedure-run':
+    case 'panic': {
+      const maxBody = match.route === 'panic'
+        ? MAX_PANIC_BODY
+        : match.route === 'cancel' || match.route === 'approval'
         ? MAX_CANCEL_BODY
         : match.route === 'accept' ? MAX_ACCEPT_BODY : match.route === 'procedure-run' ? MAX_PROCEDURE_BODY : MAX_MESSAGE_BODY
       const raw = await readBody(req, maxBody)
@@ -459,6 +468,7 @@ async function handleV1(req: IncomingMessage, res: ServerResponse, url: URL, rem
       if (match.route === 'accept') return handleRemoteAccept(res, device, match.param, raw)
       if (match.route === 'approval') return handleRemoteApproval(res, device, match.param, match.param2 ?? '', raw)
       if (match.route === 'procedure-run') return handleRemoteProcedureRun(res, device, match.param, match.param2 ?? '', raw)
+      if (match.route === 'panic') return handleRemotePanic(res, device, raw)
       let body: { runId?: unknown } = {}
       try { body = JSON.parse(raw) as typeof body } catch { return sendJson(res, 400, { error: 'bad_json' }) }
       const chatId = match.param
@@ -537,6 +547,30 @@ function handleRemoteProcedureRun(res: ServerResponse, device: PublicRemoteDevic
     emitStatus()
   }
   return sendJson(res, 200, { runId: result.runId, duplicate: result.duplicate })
+}
+
+/** Decision 12: panico remoto (la firma ya se comprobo). La PC lo ve en la linea de acciones remotas, en un aviso del
+ *  sistema y en cada chat detenido. */
+function handleRemotePanic(res: ServerResponse, device: PublicRemoteDevice, raw: string): void {
+  let body: { clientRequestId?: unknown } = {}
+  try { body = JSON.parse(raw) as typeof body } catch { return sendJson(res, 400, { error: 'bad_json' }) }
+  if (typeof body !== 'object' || body === null) return sendJson(res, 400, { error: 'bad_json' })
+  const result = panicFromRemote(device, body)
+  audit('remote-panic', {
+    deviceId: device.deviceId,
+    clientRequestId: typeof body.clientRequestId === 'string' ? body.clientRequestId.slice(0, 80) : undefined,
+    result: result.ok ? (result.duplicate ? 'duplicate' : 'done') : result.error,
+    ...(result.ok ? { cancelled: result.cancelled, destructive: result.destructive, disarmedDesktop: result.disarmedDesktop, disarmedBrowser: result.disarmedBrowser } : {})
+  })
+  if (!result.ok) return sendJson(res, result.status, { error: result.error })
+  if (!result.duplicate) {
+    const text = `activó el pánico remoto: detuvo ${result.cancelled} turno(s) y desarmó el control de escritorio y el navegador`
+    recordRemoteAction(device.name, text)
+    emitStatus()
+    if (Notification.isSupported()) new Notification({ title: 'AMATISTA — pánico remoto', body: `«${device.name}» ${text}.` }).show()
+  }
+  const { ok: _ok, ...payload } = result
+  return sendJson(res, 200, payload)
 }
 
 /** E5.4: aceptar una tarea (la firma ya se comprobo). */

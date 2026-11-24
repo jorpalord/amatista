@@ -1059,6 +1059,46 @@ export function panicStop(): void {
   hideOverlay()
 }
 
+/** Decision 12: lo que hizo un panico remoto (ids de chat). */
+export interface RemotePanicResult {
+  /** Turnos (y procedimientos) que se detuvieron. */
+  cancelled: string[]
+  /** De esos, los de Codex: detenerlos corta su proceso y hay que reconectar en la PC (R6). */
+  destructive: string[]
+  disarmedDesktop: string[]
+  disarmedBrowser: string[]
+}
+
+/**
+ * Decision 12 del plan (contrato E5 §5.4, 2026-11-23): "panico remoto", desde un telefono con control. Hace lo de la
+ * tecla de panico y mas, porque el telefono no ve que esta pasando en la pantalla:
+ *  - detiene TODO turno en curso, de cualquier chat, armado o no (tambien un procedimiento que inicio un telefono),
+ *    con el mismo mecanismo que Detener; sus aprobaciones pendientes quedan rechazadas;
+ *  - desarma el control de escritorio y el navegador en todos los chats, y oculta el overlay.
+ * Va en la direccion segura: nunca arma, aprueba ni inicia nada. Volver a armar es local, como siempre.
+ */
+export function remotePanic(): RemotePanicResult {
+  const cancelled: string[] = []
+  const destructive: string[] = []
+  // Copias antes de iterar: cancelSessionTurn()/setComputerUseActive() mutan el registro y los Sets por dentro.
+  for (const [chatId, session] of [...sessionRegistry.entries()]) {
+    if (!session.turnInFlight) continue
+    const codex = session.activeRuntime === 'codex'
+    if (cancelSessionTurn(chatId)) {
+      cancelled.push(chatId)
+      if (codex) destructive.push(chatId)
+    }
+  }
+  const desktop = new Set([...armedChats, ...inFlightChats])
+  for (const [chatId, session] of sessionRegistry.entries()) if (session.computerUseActive) desktop.add(chatId)
+  for (const chatId of desktop) setComputerUseActive(chatId, false)
+  const browser = [...sessionRegistry.entries()].filter(([, session]) => session.browserControlActive).map(([chatId]) => chatId)
+  for (const chatId of browser) setBrowserControlActive(chatId, false)
+  inFlightChats.clear()
+  hideOverlay()
+  return { cancelled, destructive, disarmedDesktop: [...desktop], disarmedBrowser: browser }
+}
+
 /**
  * Navegador embebido, Tarea 3/4 -- gate de sesion + ciclo de vida real de
  * la `WebContentsView`. MUCHO mas simple que setComputerUseActive() de
