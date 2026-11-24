@@ -314,6 +314,9 @@ interface UniversalAgentApi {
     callback: (payload: { chats: Record<string, { chatTitle: string; startedAt: number }> }) => void
   ): () => void
 
+  /** E3.1: main creo (o termino) el chat hijo de una sub-tarea en segundo plano (ver preload/index.ts). */
+  onChatsChanged(callback: (payload: { chatId: string; parentChatId: string }) => void): () => void
+
   /** Acceso remoto F0: administracion LOCAL del puente de red (ver preload/index.ts). */
   getRemoteAccessStatus(): Promise<RemoteAccessStatus>
   acknowledgeRemoteAccess(): Promise<RemoteAccessStatus>

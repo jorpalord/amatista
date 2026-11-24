@@ -585,6 +585,8 @@ export interface ToolApprovalRequest {
    * comportamiento previo.
    */
   allowTrust: boolean
+  /** E3.1: presente = es de una sub-tarea de parallel_ask en segundo plano, mostrada en el panel de ORIGEN. */
+  subtask?: { chatId: string; index: number; label: string }
 }
 
 export interface CliStatus {

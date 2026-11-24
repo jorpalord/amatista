@@ -419,6 +419,14 @@ const api = {
     return () => ipcRenderer.removeListener('background:activity', listener)
   },
 
+  /** E3.1: main creo (o termino) el chat hijo de una sub-tarea en segundo plano (parallel_ask). Evento de SHELL, como
+   *  onBackgroundActivityChanged: la lista de chats se relee de la base. */
+  onChatsChanged: (callback: (payload: { chatId: string; parentChatId: string }) => void) => {
+    const listener = (_event: IpcRendererEvent, data: { chatId: string; parentChatId: string }) => callback(data)
+    ipcRenderer.on('chats:changed', listener)
+    return () => ipcRenderer.removeListener('chats:changed', listener)
+  },
+
   // Acceso remoto F0 (docs/_experiments/remote-control/CONTRACT.md): administracion LOCAL del puente de red.
   getRemoteAccessStatus: (): Promise<RemoteAccessStatus> => ipcRenderer.invoke('remote:getStatus'),
   acknowledgeRemoteAccess: (): Promise<RemoteAccessStatus> => ipcRenderer.invoke('remote:acknowledge'),

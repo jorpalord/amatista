@@ -1,9 +1,13 @@
-// E3.0 (docs/_arch/evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md, hallazgo H8): faltaba probar parallel_ask por el
-// pipe de los CLI (el camino de Claude CLI y Antigravity): que main vuelve a comprobar que el origen es el chat
-// principal (el proceso MCP solo decide si DECLARA la herramienta), que las sub-tareas corren y vuelven, y que
-// cancelar el turno de origen las cancela tambien por este camino. Pipe real (startMcpApprovalPipeServer, un socket
-// de verdad), orquestador real y turnos reales; solo es falsa la pagina de DeepSeek de los destinos.
-import { test, after } from 'node:test'
+// E3.0 (docs/_arch/evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md, hallazgo H8), en la forma de E3.1: parallel_ask por
+// el pipe de los CLI (el camino de Claude CLI y Antigravity). Main vuelve a comprobar que el origen es el chat
+// principal (el proceso MCP solo decide si DECLARA la herramienta); del pedido toma solo los textos, rearma el resto
+// y lo compara con lo aprobado; las sub-tareas corren en sus chats hijos y vuelven con el texto armado por main; y
+// cancelar el turno de origen las cancela tambien por este camino.
+//
+// Pipe real (startMcpApprovalPipeServer, un socket de verdad), orquestador real, sesiones y turnos reales; solo es
+// falso el modelo (_support/fake-subtask-model.ts). El origen se arma a mano con un runtime por API: con un CLI de
+// verdad la sub-tarea abriria ese CLI (y en una prueba llegaria a las cuentas reales del usuario).
+import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { connect } from 'node:net'
 import fs from 'node:fs'
@@ -11,19 +15,18 @@ import os from 'node:os'
 import path from 'node:path'
 import { startMcpApprovalPipeServer, stopMcpApprovalPipeServer } from '../../src/main/mcp-approval-pipe'
 import { MCP_APPROVAL_PIPE_PATH } from '../../src/main/mcp-pipe-name'
-import { getSession, sessionRegistry } from '../../src/main/runtime-state'
+import { getSession, sessionRegistry, setSettings } from '../../src/main/runtime-state'
 import { ensureChatSession } from '../../src/main/chat-store'
-import type { ParallelAskOutcome, ParallelSubtaskAssignment } from '../../src/main/parallel-orchestrator'
-import type { DeepSeekTurnOutcome } from '../../src/main/deepseek-pwa-stream'
+import { PLAN_IDENTITY_CHANGED, type ParallelAskOutcome, type ParallelSubtaskAssignment } from '../../src/main/parallel-orchestrator'
 import type { ModelProfile, ProviderProfile } from '../../src/shared/types'
+import { startFakeSubtaskModel, until, type FakeSubtaskModel } from './_support/fake-subtask-model'
 
-const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'amatista-parallel-pipe-'))
-process.env.AMATISTA_DEEPSEEK_PWA_THERMOMETER_FILE = path.join(workspace, 'termometro.json')
-startMcpApprovalPipeServer()
-after(() => {
-  stopMcpApprovalPipeServer()
-  fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
-})
+const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'amatista-parallel-pipe-')))
+const ORIGIN = 'chat-e31-pipe-origen'
+const SECONDARY = 'chat-e31-pipe-secundario'
+let fake: FakeSubtaskModel
+let provider: ProviderProfile
+let model: ModelProfile
 
 function pipe<T>(request: Record<string, unknown>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -41,118 +44,93 @@ function pipe<T>(request: Record<string, unknown>): Promise<T> {
   })
 }
 
-function outcome(partial: Partial<DeepSeekTurnOutcome>): DeepSeekTurnOutcome {
-  return { httpStatus: 200, status: 'FINISHED', responseText: '', thinkText: '', recognized: true, errors: [], networkError: null, cancelledByUser: false, inactivityTimeout: false, unrecognizedSamples: [], ...partial }
-}
+type PlanResponse = { ok: boolean; assignments?: ParallelSubtaskAssignment[]; approvalTitle?: string; approvalDetail?: string; error?: string }
+type RunResponse = { ok: boolean; outcomes?: ParallelAskOutcome[]; output?: string; error?: string }
 
-/** Pagina de DeepSeek: responde `reply`, o se queda pensando hasta que la detienen (reply = null). */
-function fakePwa(reply: string | null) {
-  const state = { sent: 0 }
-  let release: ((value: unknown) => void) | null = null
-  const runtime = {
-    hasRemoteConversation: () => true,
-    send(_text: string, options: { onResponse: (t: string) => void }) {
-      state.sent++
-      if (reply !== null) {
-        options.onResponse(reply)
-        return Promise.resolve({ outcome: outcome({ responseText: reply }), remoteSessionId: 'dddddddd-0000-0000-0000-000000000030', title: null, thinkingEnabledConfirmed: null })
-      }
-      return new Promise(resolve => { release = resolve })
-    },
-    async cancelTurn() {
-      release?.({ outcome: outcome({ status: 'INCOMPLETE', cancelledByUser: true }), remoteSessionId: 'dddddddd-0000-0000-0000-000000000030', title: null, thinkingEnabledConfirmed: null })
-    },
-    stop() {},
-    setPlacement() {}
-  }
-  return { state, runtime }
-}
-
-const provider: ProviderProfile = { id: 'pwa', name: 'DeepSeek PWA (prueba)', type: 'deepseek-pwa', authMode: 'subscription', enabled: true, models: [] }
-const model: ModelProfile = { id: 'pwa-m', providerId: 'pwa', displayName: 'DeepSeek', model: 'deepseek-web', runtime: 'deepseek-pwa', enabled: true, capabilities: { tools: true, reasoning: false, vision: false, web: false } }
-
-const ORIGIN = 'chat-e30-pipe-origen'
-const SECONDARY = 'chat-e30-pipe-secundario'
-ensureChatSession({ id: ORIGIN, title: 'Pipe E3.0', workspacePath: workspace, workspaceName: 'ws' })
-ensureChatSession({ id: SECONDARY, title: 'Pipe E3.0 — Panel 2', workspacePath: workspace, workspaceName: 'ws' })
-
-/** Origen: una sesion CLI (Claude) con un turno en curso. */
-function cliOrigin(chatId: string): AbortController {
+/** Origen con un turno en curso (su turnAbortSignal es lo que cascadea la cancelacion). */
+function pipeOrigin(chatId: string): AbortController {
   const controller = new AbortController()
   const session = getSession(chatId)
-  session.activeRuntime = 'claude'
-  session.activeChatId = chatId
-  session.activeWorkspace = workspace
-  session.turnAbortSignal = controller
-  return controller
-}
-
-function destination(chatId: string, reply: string | null) {
-  ensureChatSession({ id: chatId, title: chatId, workspacePath: workspace, workspaceName: 'ws', providerId: 'pwa', modelId: 'pwa-m', runtime: 'deepseek-pwa' })
-  const pwa = fakePwa(reply)
-  const session = getSession(chatId)
-  session.activeRuntime = 'deepseek-pwa'
+  session.activeRuntime = 'openai-chat'
   session.activeChatId = chatId
   session.activeWorkspace = workspace
   session.sandbox = 'workspace-write'
   session.provider = provider
   session.model = model
-  session.eventLog = []
-  session.pwaRuntime = pwa.runtime as unknown as typeof session.pwaRuntime
-  session.visiblePanelId = `panel-${chatId}`
-  return { session, pwa }
+  session.turnAbortSignal = controller
+  return controller
 }
 
-const assignment = (chatId: string, subtask: string): ParallelSubtaskAssignment => ({
-  subtask, panelId: chatId, panelLabel: chatId, providerId: 'pwa', modelId: 'pwa-m', modelLabel: 'DeepSeek', approvedChatId: chatId, approvedWorkspace: workspace
+async function planViaPipe(subtasks: string[]): Promise<ParallelSubtaskAssignment[]> {
+  const plan = await pipe<PlanResponse>({ panelId: ORIGIN, action: 'planParallelAsk', subtasks })
+  assert.equal(plan.ok, true, plan.error)
+  return plan.assignments!
+}
+
+before(async () => {
+  fake = await startFakeSubtaskModel()
+  model = { id: 'm-pipe', providerId: 'p-pipe', displayName: 'Modelo pipe', model: 'gpt-pipe', runtime: 'openai-chat', enabled: true, capabilities: { tools: true, reasoning: false, vision: false, web: false } }
+  provider = { id: 'p-pipe', name: 'API de prueba', type: 'openrouter', authMode: 'api-key', apiKey: 'clave-de-prueba', endpoint: fake.endpoint, enabled: true, models: [model] } as unknown as ProviderProfile
+  setSettings({ providers: [provider], projectRoots: [] })
+  ensureChatSession({ id: ORIGIN, title: 'Pipe E3.1', workspacePath: workspace, workspaceName: 'ws' })
+  ensureChatSession({ id: SECONDARY, title: 'Pipe E3.1 — Panel 2', workspacePath: workspace, workspaceName: 'ws' })
+  startMcpApprovalPipeServer()
 })
-type RunResponse = { ok: boolean; outcomes?: ParallelAskOutcome[]; error?: string }
 
-async function until(condition: () => boolean, timeoutMs = 3000): Promise<void> {
-  const started = Date.now()
-  while (!condition()) {
-    if (Date.now() - started > timeoutMs) throw new Error('la condicion no se cumplio a tiempo')
-    await new Promise(resolve => setTimeout(resolve, 5))
-  }
-}
-after(() => { for (const id of [ORIGIN, SECONDARY]) sessionRegistry.delete(id) })
+after(async () => {
+  stopMcpApprovalPipeServer()
+  for (const id of [ORIGIN, SECONDARY]) sessionRegistry.delete(id)
+  await fake.close()
+  fs.rmSync(workspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+})
 
-test('por el pipe: un origen que no es el chat principal no reparte nada (lo comprueba main)', async (t) => {
-  t.after(() => sessionRegistry.delete('chat-e30-pipe-d0'))
-  cliOrigin(SECONDARY)
-  const { pwa } = destination('chat-e30-pipe-d0', 'no deberia correr')
+test('por el pipe: un origen que no es el chat principal no reparte nada (lo comprueba main)', async () => {
+  pipeOrigin(SECONDARY)
+  const requestsBefore = fake.requests.length
   for (const action of ['planParallelAsk', 'runParallelAsk']) {
-    const response = await pipe<RunResponse>({ panelId: SECONDARY, action, subtasks: ['a'], assignments: [assignment('chat-e30-pipe-d0', 'a')] })
+    const response = await pipe<RunResponse>({ panelId: SECONDARY, action, subtasks: ['a'], assignments: [{ subtask: 'a' }] })
     assert.equal(response.ok, false, action)
     assert.match(response.error ?? '', /no es el chat principal/)
   }
-  assert.equal(pwa.state.sent, 0)
+  assert.equal(fake.requests.length, requestsBefore, 'ningun pedido al modelo')
 })
 
-test('por el pipe: las sub-tareas corren en sus paneles y vuelven etiquetadas', async (t) => {
-  t.after(() => { sessionRegistry.delete('chat-e30-pipe-d1'); sessionRegistry.delete('chat-e30-pipe-d2') })
-  cliOrigin(ORIGIN)
-  destination('chat-e30-pipe-d1', 'Resultado uno.')
-  destination('chat-e30-pipe-d2', 'Resultado dos.')
-  const response = await pipe<RunResponse>({ panelId: ORIGIN, action: 'runParallelAsk', assignments: [assignment('chat-e30-pipe-d1', 'uno'), assignment('chat-e30-pipe-d2', 'dos')] })
+test('por el pipe: el plan trae el dialogo armado por main; las sub-tareas corren en chats hijos y vuelven con el texto de main', async () => {
+  pipeOrigin(ORIGIN)
+  const plan = await pipe<PlanResponse>({ panelId: ORIGIN, action: 'planParallelAsk', subtasks: ['uno', 'dos'] })
+  assert.equal(plan.ok, true, plan.error)
+  assert.match(plan.approvalTitle ?? '', /2 sub-tarea\(s\)/)
+  assert.match(plan.approvalDetail ?? '', /1\. uno\n2\. dos$/)
+  const response = await pipe<RunResponse>({ panelId: ORIGIN, action: 'runParallelAsk', assignments: plan.assignments })
   assert.equal(response.ok, true, response.error)
-  assert.deepEqual(response.outcomes!.map(item => [item.subtask, item.ok, item.text]), [['uno', true, 'Resultado uno.'], ['dos', true, 'Resultado dos.']])
+  assert.deepEqual(response.outcomes!.map(o => [o.label, o.ok, o.text]), [['Sub-tarea 1', true, 'RESPUESTA: uno'], ['Sub-tarea 2', true, 'RESPUESTA: dos']])
+  assert.match(response.output ?? '', /## Sub-tarea 1 -- resuelta \(Modelo pipe\) · chat «Sub-tarea 1 · uno»\nRESPUESTA: uno/)
 })
 
-test('por el pipe: cancelar el turno CLI de origen cancela la sub-tarea en curso', async (t) => {
-  t.after(() => sessionRegistry.delete('chat-e30-pipe-d3'))
-  const origin = cliOrigin(ORIGIN)
-  const { session, pwa } = destination('chat-e30-pipe-d3', null)
-  const running = pipe<RunResponse>({ panelId: ORIGIN, action: 'runParallelAsk', assignments: [assignment('chat-e30-pipe-d3', 'larga'), assignment('chat-e30-pipe-d3', 'en cola')] })
+test('por el pipe: lo aprobado que vuelve con otros permisos no corre (main rearma y compara)', async () => {
+  pipeOrigin(ORIGIN)
+  const [assignment] = await planViaPipe(['no deberia correr'])
+  const requestsBefore = fake.requests.length
+  const response = await pipe<RunResponse>({ panelId: ORIGIN, action: 'runParallelAsk', assignments: [{ ...assignment, sandbox: 'danger-full-access' }] })
+  assert.equal(response.ok, false)
+  assert.equal(response.error, PLAN_IDENTITY_CHANGED)
+  assert.equal(fake.requests.length, requestsBefore, 'ningun pedido al modelo')
+})
+
+test('por el pipe: cancelar el turno de origen cancela las sub-tareas en curso y la de la cola no arranca', async () => {
+  const origin = pipeOrigin(ORIGIN)
+  const assignments = await planViaPipe(Array.from({ length: 5 }, (_, i) => `COLGAR pipe-${i + 1}`))
+  fake.setHolding(true)
+  const running = pipe<RunResponse>({ panelId: ORIGIN, action: 'runParallelAsk', assignments })
   try {
-    await until(() => pwa.state.sent === 1)
+    await until(() => fake.held() === 4)
   } finally {
-    origin.abort() // siempre: si no, la sub-tarea colgada mantendria vivo el proceso de la prueba
+    origin.abort() // siempre: si no, las sub-tareas colgadas mantendrian vivo el proceso de la prueba
+    fake.setHolding(false)
   }
   const response = await running
   assert.equal(response.ok, true, response.error)
-  assert.match(response.outcomes![0].error ?? '', /^Cancelado/, 'la sub-tarea en curso se cancelo')
-  assert.match(response.outcomes![1].error ?? '', /antes de que esta sub-tarea arrancara/, 'la de la cola no se ejecuto')
-  assert.equal(pwa.state.sent, 1)
-  assert.equal(session.turnInFlight, false, 'el destino quedo libre')
+  assert.deepEqual(response.outcomes!.slice(0, 4).map(o => /^Cancelado/.test(o.error ?? '')), [true, true, true, true])
+  assert.match(response.outcomes![4].error ?? '', /antes de que esta sub-tarea arrancara/)
+  await until(() => fake.held() === 0)
 })

@@ -1,310 +1,306 @@
-// Orquestador fan-out/fan-in real para la tool parallel_ask
-// (docs/_arch/verify_parallel_orchestrator_design.md). Reusa SOLO la capa 1
-// de send_to_window -- runTurnForWindow() (ipc-agent.ts), el motor real que
-// corre un turno en CUALQUIER panel desde main -- nunca las capas 2/3 de
-// entrega asincrona cross-chat (deliverResultToOriginWindow()/
-// INCOMING_MESSAGE_CHANNEL, cross-window-messaging.ts): el resultado de
-// parallel_ask vuelve SINCRONICO como el output de la tool al turno que la
-// llamo, nunca como un mensaje separado en otro chat.
+// Orquestador fan-out/fan-in de la tool parallel_ask (docs/_arch/verify_parallel_orchestrator_design.md).
 //
-// Nunca ejecuta codigo escrito por el modelo -- el modelo solo entrega N
-// strings (subtasks) via la tool; el fan-out entero corre en este archivo
-// contra runTurnForWindow(), ya auditado, con args que son texto plano.
+// E3.1 (docs/_arch/evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md §3.2, decision 5 del plan "F2", tomada por el usuario
+// el 2026-11-23): cada sub-tarea corre en un CHAT HIJO propio del chat de origen, en una sesion en SEGUNDO PLANO que
+// main conecta sin ningun panel. Antes, las sub-tareas se "prestaban" a otros chats conectados, libres y visibles del
+// usuario (como mucho 3, y corrian con el historial y los permisos de esos chats). Ahora:
+//  - El chat hijo nace con el pedido guardado por main (E1.4) y su respuesta tambien; queda en el historial, anidado
+//    bajo el origen en la barra lateral, y se puede abrir para mirarlo (aun mientras corre).
+//  - Corre con el proveedor y el modelo del chat de origen, en su workspace, con su sandbox pero nunca "Acceso completo"
+//    (decision 7: cada escritura pide su aprobacion). Elegir otro modelo por sub-tarea llega con el plan (E3.2).
+//  - Sus aprobaciones se ven y se contestan en el panel de ORIGEN, con el numero de la sub-tarea (runtime-state.ts,
+//    SubtaskLink).
+//  - Tope propio: MAX_CONCURRENT_SUBTASKS (4) sub-tareas a la vez en toda la app, separado de las 8 sesiones del
+//    usuario; las demas esperan su lugar (sin sondeo: cada una que termina despierta a la siguiente).
+//  - Al terminar, la sesion de la sub-tarea se desconecta (libera el runtime); el chat queda.
+//  - Cancelar el turno de origen cancela las que estan corriendo (el mismo mecanismo que Detener) y las que esperan
+//    lugar quedan canceladas sin arrancar.
+// El resultado vuelve SINCRONICO, como el output de la tool al turno que la llamo (entrega por lo guardado: la respuesta
+// de cada hija ya esta en su chat), nunca como un mensaje aparte.
 //
-// Importa runTurnForWindow ESTATICO desde ipc-agent.ts (mismo patron que
-// cross-window-messaging.ts, Fase Mensajeria Paso 2) -- el import inverso
-// (ipc-agent.ts -> este modulo) tiene que ser DINAMICO dentro del closure
-// que arma el toolExecutor, mismo motivo exacto ya documentado para
-// sendToWindowByTitle (ipc-agent.ts): evita un ciclo de evaluacion real, ya
-// que runtime-state.ts importa tool-registry.ts (para el singleton
-// `toolRegistry`) e ipc-agent.ts importa runtime-state.ts -- si este modulo
-// fuera importado ESTATICO desde tool-registry.ts, el ciclo se cerraria
-// (runtime-state -> tool-registry -> parallel-orchestrator -> ipc-agent ->
-// runtime-state). Por eso tool-registry.ts importa de este archivo SOLO
-// tipos (`import type`, erasado por completo, nunca genera un require en
-// tiempo de ejecucion) -- confirmado como el mismo criterio que ya evito
-// este ciclo para sendToWindowByTitle (ver el comentario real en
-// tool-registry.ts, ExecuteContext.sendToWindowByTitle).
-import { getChatTitle, panelAliasForTitle } from './chat-store'
+// Nunca ejecuta codigo escrito por el modelo: el modelo solo entrega N textos (subtasks).
+//
+// Importa de ipc-agent.ts ESTATICO; el import inverso (ipc-agent.ts -> este modulo) es DINAMICO dentro de los closures
+// que arman el contexto de las herramientas, para no cerrar el ciclo runtime-state -> tool-registry -> este modulo ->
+// ipc-agent -> runtime-state. tool-registry.ts importa de aca SOLO tipos.
+import { randomUUID } from 'node:crypto'
+import path from 'node:path'
+import { ensureChatSession, getChatTitle } from './chat-store'
 import type { RunTurnPayload } from './ipc-agent'
-import { runTurnForWindow } from './ipc-agent'
-import { cancelSessionTurn, sessionRegistry, type SessionRuntimeState } from './runtime-state'
+import { connectSessionForWindow, runTurnForWindow } from './ipc-agent'
+import { cancelSessionTurn, disconnectSession, MAX_CONCURRENT_SUBTASKS, sendToShell, sessionRegistry } from './runtime-state'
+import type { SandboxMode } from '../shared/types'
 import { isQChat } from '../shared/q-assistant'
 
+/** Sub-tareas por llamada (contrato E3 §3.1: tope de nodos de un plan). */
+export const MAX_SUBTASKS_PER_CALL = 12
+
 export interface ParallelSubtaskAssignment {
+  /** 1..N, en el orden del pedido. */
+  index: number
   subtask: string
-  panelId: string
-  panelLabel: string
+  /** "Sub-tarea N". */
+  label: string
+  originChatId: string
+  /** Titulo del chat de origen: con eso se marca el pedido en el chat hijo. */
+  originLabel: string
   providerId: string
   modelId: string
   modelLabel: string
-  /** Hallazgo 2 de la 4ta revision externa (docs/_arch/
-   *  verify_parallel_ask_identity_guard_design.md): chatId/workspace reales
-   *  del panel destino en el momento en que planParallelAsk() armo esta
-   *  asignacion -- junto con providerId/modelId de arriba (que ya
-   *  capturaban esto, solo que hasta ahora se usaban unicamente para
-   *  mostrar en el dialogo de aprobacion), forman la identidad COMPLETA
-   *  aprobada por el usuario. Re-comparados campo por campo justo antes de
-   *  despachar (runParallelAsk()) contra la sesion VIVA -- si algo cambio,
-   *  la sub-tarea se rechaza puntual, nunca se ejecuta contra una
-   *  identidad distinta de la aprobada. */
-  approvedChatId: string
-  approvedWorkspace: string | null
-  /** E1.4: titulo del chat que reparte las sub-tareas; main guarda cada pedido en el chat destino con esta marca.
-   *  Opcional: un plan reenviado por el pipe CLI sin este campo usa 'parallel_ask'. */
-  originLabel?: string
+  workspace: string
+  sandbox: SandboxMode
 }
 
 export type ParallelPlanResult =
-  | { ok: true; assignments: ParallelSubtaskAssignment[] }
+  | { ok: true; assignments: ParallelSubtaskAssignment[]; approvalTitle: string; approvalDetail: string }
   | { ok: false; error: string }
 
-/**
- * Tarea 2 (verify_parallel_orchestrator_design.md): generalizacion real de
- * findConnectedVisibleChat() (cross-window-messaging.ts) -- un panel
- * "disponible para repartir" cumple LAS 4 condiciones:
- *  1. activeRuntime seteado (conectado de verdad, no una entrada vacia que
- *     getSession() crea perezosamente para cualquier panelId consultado).
- *  2. activeChatId real (necesario ademas para poder etiquetarlo con su
- *     titulo real, ver labelForPanel() mas abajo).
- *  3. NUNCA el panel de origen -- Tarea 1: jamas 2 turnos concurrentes en
- *     el mismo panel (los campos de instancia de ApiAgentRuntime que se
- *     resetean en cada send() se pisarian entre el turno de origen y una
- *     sub-tarea repartida al mismo panel).
- *  4. IDLE -- turnInFlight false, sin turno propio en vuelo. PIEZA 2 del fix
- *     del Hallazgo 1 (docs/_arch/verify_parallel_idle_detection_design.md):
- *     antes se chequeaba currentTurnAbort, que SOLO se setea en turnos API --
- *     un panel CLI/Codex ocupado pasaba como idle y recibia una 2da sub-tarea
- *     concurrente (viola "nunca 2 turnos en el mismo panel"). turnInFlight es
- *     la señal unificada fiable para los 3 runtimes.
- */
-function idlePanels(originPanelId: string): Array<{ panelId: string; session: SessionRuntimeState }> {
-  const result: Array<{ panelId: string; session: SessionRuntimeState }> = []
-  for (const [panelId, session] of sessionRegistry) {
-    if (panelId === originPanelId) continue
-    if (isQChat(panelId) || isQChat(session.activeChatId)) continue // Q1: Q no es un trabajador del taller
-    if (!session.activeRuntime) continue
-    if (!session.activeChatId) continue
-    if (session.turnInFlight) continue
-    if (!session.provider || !session.model) continue
-    // F0 del rediseño de sesiones en segundo plano: exige un panel VISIBLE
-    // como destino -- sin esto, parallel_ask repartiria sub-tareas a
-    // sesiones corriendo en segundo plano sin ningun panel mostrandolas,
-    // adelantando sin querer la orquestacion cross-chat hacia background
-    // (F2, fuera de alcance de F0). Mismo criterio real que ya exigia
-    // "conectado en un panel abierto" antes de este rediseño.
-    if (!session.visiblePanelId) continue
-    result.push({ panelId, session })
-  }
-  return result
-}
-
-function labelForPanel(session: SessionRuntimeState, panelId: string): string {
-  const title = session.activeChatId ? getChatTitle(session.activeChatId) : null
-  if (!title) return panelId
-  return panelAliasForTitle(title) ?? title
-}
-
-function labelForModel(session: SessionRuntimeState): string {
-  return session.model?.displayName || session.model?.model || 'modelo desconocido'
-}
-
-/**
- * Decision final confirmada por el usuario: SOLO paneles YA conectados,
- * sin auto-abrir ninguno (fuera de alcance). Round-robin real -- si hay mas
- * sub-tareas que paneles idle, un panel recibe mas de una (se ejecutan en
- * SECUENCIA dentro de ese panel, ver runParallelAsk() mas abajo, nunca
- * concurrentes entre si). Planificacion 100% sincrona -- no dispara ningun
- * turno todavia, tool-registry.ts la usa para armar el detalle completo del
- * dialogo de aprobacion ANTES de pedir confirmacion (Tarea 5).
- */
-export function planParallelAsk(originPanelId: string, subtasks: string[]): ParallelPlanResult {
-  const panels = idlePanels(originPanelId)
-  if (panels.length === 0) {
-    return {
-      ok: false,
-      error:
-        'No hay ningun otro panel conectado e inactivo ahora mismo para repartir sub-tareas -- conecta al menos ' +
-        'un panel adicional (o esperá a que el que ya tenés termine su turno actual) antes de usar parallel_ask.'
-    }
-  }
-  const assignments = subtasks.map((subtask, index) => {
-    const { panelId, session } = panels[index % panels.length]
-    return {
-      subtask,
-      panelId,
-      panelLabel: labelForPanel(session, panelId),
-      providerId: session.provider!.id,
-      modelId: session.model!.id,
-      modelLabel: labelForModel(session),
-      // Hallazgo 2: activeChatId ya viene garantizado no-nulo por
-      // idlePanels() (linea 70, arriba) -- mismo criterio que
-      // session.provider!.id/session.model!.id de arriba, no-null real,
-      // no una suposicion nueva.
-      approvedChatId: session.activeChatId!,
-      approvedWorkspace: session.activeWorkspace,
-      originLabel: getChatTitle(originPanelId) ?? 'parallel_ask'
-    }
-  })
-  return { ok: true, assignments }
-}
-
 export interface ParallelAskOutcome {
+  index: number
   subtask: string
-  panelLabel: string
+  label: string
   modelLabel: string
   ok: boolean
   text?: string
   error?: string
+  /** El chat hijo donde corrio (si llego a crearse). */
+  chatId?: string
+  chatTitle?: string
+}
+
+/** Runtimes que todavia no corren sin panel: DeepSeek PWA necesita su vista en la ventana; Codex no tiene
+ *  parallel_ask conectado como origen. */
+const BACKGROUND_UNSUPPORTED: ReadonlySet<string> = new Set(['codex', 'deepseek-pwa'])
+
+/** Sandbox de una sub-tarea: el del origen, pero nunca "Acceso completo" (decision 7 del plan). */
+export function subtaskSandbox(origin: SandboxMode): SandboxMode {
+  return origin === 'danger-full-access' ? 'workspace-write' : origin
+}
+
+const SANDBOX_TEXT: Record<SandboxMode, string> = {
+  'read-only': 'solo lectura',
+  'workspace-write': 'escribir en el workspace pidiendo cada aprobación',
+  'danger-full-access': 'acceso completo'
+}
+
+function describePlan(assignments: readonly ParallelSubtaskAssignment[], originSandbox: SandboxMode): string {
+  const first = assignments[0]
+  const capped = originSandbox !== first.sandbox ? ' (este chat está en Acceso completo; las sub-tareas no)' : ''
+  return [
+    `Cada sub-tarea corre en un chat nuevo, hijo de este, en segundo plano (no ocupa paneles): ${first.modelLabel}, en la carpeta ${path.basename(first.workspace)}.`,
+    `Permisos: ${SANDBOX_TEXT[first.sandbox]}${capped}. Sus aprobaciones te las pido en este panel, con el número de la sub-tarea.`,
+    `Corren hasta ${MAX_CONCURRENT_SUBTASKS} a la vez; las demás esperan su lugar. Al terminar, cada chat queda con el pedido y la respuesta.`,
+    '',
+    ...assignments.map(assignment => `${assignment.index}. ${assignment.subtask}`)
+  ].join('\n')
 }
 
 /**
- * Tarea 4: Promise.allSettled real -- una sub-tarea que falla/cancela NUNCA
- * aborta a las demas, cada resultado (exito o error) vuelve etiquetado.
- * Ejecucion agrupada por panel: dentro de UN panel, las sub-tareas
- * asignadas corren en SECUENCIA (regla no negociable de Tarea 1 -- nunca 2
- * turnos concurrentes en el mismo panel); entre paneles DISTINTOS, corren
- * en paralelo real (cada grupo es una promesa independiente, arrancan
- * todas de una via Promise.allSettled sobre el array de grupos).
- *
- * `originSignal` -- AbortSignal del turno de ORIGEN (el que llamo a
- * parallel_ask), decision del usuario: abortar TODO solo si se cancela ese
- * turno, con cascada real a los sub-turnos hijos. Mecanismo: cada panel con
- * un sub-turno ACTIVO en este instante (activePanels) recibe
- * cancelSessionTurn() -- mismo mecanismo real que ya usa el boton Detener
- * para cualquier turno (runtime-state.ts) -- en vez de dejarlos corriendo
- * huerfanos. Sub-tareas todavia no arrancadas (en cola detras de otra en el
- * mismo panel) se marcan canceladas sin siquiera intentarse.
+ * Planificacion sincrona, sin disparar nada: con quien, donde y con que permisos va a correr cada sub-tarea. Lo usa
+ * la herramienta para armar la aprobacion ANTES de pedirla (camino API y pipe de los CLI, con el MISMO texto).
+ */
+export function planParallelAsk(originChatId: string, subtasks: string[]): ParallelPlanResult {
+  const origin = sessionRegistry.get(originChatId)
+  if (isQChat(originChatId)) return { ok: false, error: 'Q no reparte sub-tareas del taller.' }
+  if (!origin?.activeRuntime || !origin.provider || !origin.model || !origin.activeWorkspace) {
+    return { ok: false, error: 'Este chat no está conectado: parallel_ask necesita su proveedor, su modelo y su carpeta.' }
+  }
+  if (BACKGROUND_UNSUPPORTED.has(origin.activeRuntime)) {
+    return { ok: false, error: 'Las sub-tareas en segundo plano todavía no corren con Codex ni con DeepSeek PWA.' }
+  }
+  if (subtasks.length > MAX_SUBTASKS_PER_CALL) {
+    return { ok: false, error: `Como mucho ${MAX_SUBTASKS_PER_CALL} sub-tareas por llamada (pediste ${subtasks.length}).` }
+  }
+  const originLabel = getChatTitle(originChatId) ?? 'parallel_ask'
+  const modelLabel = origin.model.displayName || origin.model.model || 'modelo desconocido'
+  const sandbox = subtaskSandbox(origin.sandbox)
+  const assignments = subtasks.map((subtask, i): ParallelSubtaskAssignment => ({
+    index: i + 1,
+    subtask,
+    label: `Sub-tarea ${i + 1}`,
+    originChatId,
+    originLabel,
+    providerId: origin.provider!.id,
+    modelId: origin.model!.id,
+    modelLabel,
+    workspace: origin.activeWorkspace!,
+    sandbox
+  }))
+  return {
+    ok: true,
+    assignments,
+    approvalTitle: `Repartir ${subtasks.length} sub-tarea(s) en paralelo, en chats nuevos en segundo plano`,
+    approvalDetail: describePlan(assignments, origin.sandbox)
+  }
+}
+
+export const PLAN_IDENTITY_CHANGED =
+  'Este chat cambio de proveedor, modelo, carpeta o permisos desde que aprobaste el reparto: no se corrio ninguna ' +
+  'sub-tarea. Volve a pedirlo.'
+
+/**
+ * Entre la aprobacion y el arranque el chat de origen pudo reconectarse con otro proveedor, modelo, carpeta o permisos.
+ * Se vuelve a planificar con los MISMOS textos y se corre solo si todo coincide con lo aprobado (si no, nada). De lo
+ * aprobado solo se toman los textos y se COMPARA el resto: lo que corre lo arma siempre main (el pipe de los CLI manda
+ * de vuelta lo que recibio del plan, y no se le cree).
+ */
+export function confirmApprovedPlan(originChatId: string, approved: readonly ParallelSubtaskAssignment[]): ParallelPlanResult {
+  const list = Array.isArray(approved) ? approved : []
+  const subtasks = list.map(assignment => String(assignment?.subtask ?? '').trim())
+  if (subtasks.length === 0 || subtasks.some(text => !text)) {
+    return { ok: false, error: 'El reparto aprobado llego vacio o incompleto: no se corrio ninguna sub-tarea.' }
+  }
+  const plan = planParallelAsk(originChatId, subtasks)
+  if (!plan.ok) return plan
+  const same = plan.assignments.every((fresh, i) => {
+    const sent = list[i]
+    return sent.originChatId === fresh.originChatId &&
+      sent.providerId === fresh.providerId &&
+      sent.modelId === fresh.modelId &&
+      sent.workspace === fresh.workspace &&
+      sent.sandbox === fresh.sandbox
+  })
+  return same ? plan : { ok: false, error: PLAN_IDENTITY_CHANGED }
+}
+
+// ---- lugares para sub-tareas (tope propio, en toda la app) ----
+let runningSubtasks = 0
+const slotWaiters: Array<() => void> = []
+
+/** Espera un lugar libre. false = se cancelo el origen mientras esperaba (no se tomo ningun lugar). */
+async function acquireSlot(signal?: AbortSignal): Promise<boolean> {
+  while (runningSubtasks >= MAX_CONCURRENT_SUBTASKS) {
+    if (signal?.aborted) return false
+    await new Promise<void>(resolve => {
+      const wake = (): void => {
+        const at = slotWaiters.indexOf(wake)
+        if (at >= 0) slotWaiters.splice(at, 1)
+        signal?.removeEventListener('abort', wake)
+        resolve()
+      }
+      slotWaiters.push(wake)
+      signal?.addEventListener('abort', wake, { once: true })
+    })
+  }
+  if (signal?.aborted) return false
+  runningSubtasks++
+  return true
+}
+
+function releaseSlot(): void {
+  runningSubtasks--
+  slotWaiters.shift()?.()
+}
+
+/** Solo pruebas: lugares en uso ahora. */
+export function subtaskSlotsInUse(): number {
+  return runningSubtasks
+}
+
+function subtaskTitle(assignment: ParallelSubtaskAssignment): string {
+  const text = assignment.subtask.replace(/\s+/g, ' ').trim()
+  return `${assignment.label} · ${text.length > 50 ? `${text.slice(0, 49)}…` : text}`
+}
+
+/**
+ * Corre las sub-tareas, cada una en su chat hijo. Una que falla o se cancela NUNCA aborta a las demas: cada resultado
+ * vuelve etiquetado. `originSignal`: la cancelacion del turno de origen, en cascada.
  */
 export async function runParallelAsk(assignments: ParallelSubtaskAssignment[], originSignal?: AbortSignal): Promise<ParallelAskOutcome[]> {
-  const byPanel = new Map<string, ParallelSubtaskAssignment[]>()
-  for (const assignment of assignments) {
-    const queue = byPanel.get(assignment.panelId)
-    if (queue) queue.push(assignment)
-    else byPanel.set(assignment.panelId, [assignment])
-  }
-
-  const results = new Map<ParallelSubtaskAssignment, ParallelAskOutcome>()
-  const activePanels = new Set<string>()
+  const active = new Set<string>()
   const onOriginAbort = (): void => {
-    for (const panelId of activePanels) cancelSessionTurn(panelId)
+    for (const chatId of active) cancelSessionTurn(chatId)
   }
   originSignal?.addEventListener('abort', onOriginAbort)
-
   try {
-    const perPanel = Array.from(byPanel.entries()).map(async ([panelId, queue]) => {
-      for (const assignment of queue) {
-        if (originSignal?.aborted) {
-          results.set(assignment, {
-            subtask: assignment.subtask,
-            panelLabel: assignment.panelLabel,
-            modelLabel: assignment.modelLabel,
-            ok: false,
-            error: 'Cancelado -- el turno que llamo a parallel_ask se cancelo antes de que esta sub-tarea arrancara.'
-          })
-          continue
-        }
-        // PIEZA 4 del fix del Hallazgo 1 (docs/_arch/verify_parallel_idle_detection_design.md,
-        // Tarea 4): re-chequeo FRESCO justo antes del dispatch. La ventana
-        // real es la espera de aprobacion humana (planParallelAsk() calculo el
-        // reparto ANTES de ctx.confirm()) -- un panel pudo ocuparse (el usuario
-        // tipeo en el, u otro orquestador lo tomo). El caso mismo-panel ya lo
-        // cubre el for secuencial de arriba (await por sub-tarea); esto es solo
-        // para ocupacion EXTERNA. Si ya no esta idle -> saltar con error claro
-        // (NO reencolar: rompe el reparto que el usuario aprobo; NO esperar:
-        // bloqueo). El guard de entrada de runTurnForWindow() es la red final
-        // (esto es la optimizacion que evita disparar un turno destinado a
-        // fallar y da un mensaje mejor).
-        const liveSession = sessionRegistry.get(panelId)
-        if (!liveSession || !liveSession.activeRuntime || liveSession.turnInFlight) {
-          results.set(assignment, {
-            subtask: assignment.subtask,
-            panelLabel: assignment.panelLabel,
-            modelLabel: assignment.modelLabel,
-            ok: false,
-            error: `El panel "${assignment.panelLabel}" se ocupo (o se desconecto) entre la aprobacion y la ejecucion -- sub-tarea salteada.`
-          })
-          continue
-        }
-        // Hallazgo 2 de la 4ta revision externa (docs/_arch/
-        // verify_parallel_ask_identity_guard_design.md): el chequeo de
-        // arriba solo valida OCUPACION, nunca IDENTIDAD -- un panel puede
-        // seguir idle y conectado pero haberse reconectado a otro chat/
-        // carpeta/proveedor/modelo en la ventana real de la aprobacion
-        // humana (ctx.confirm(), tool-registry.ts). Sin este chequeo,
-        // dispatchTurnForWindow() (ipc-agent.ts) despacha SIEMPRE contra la
-        // identidad VIVA de la sesion (session.provider/session.model/
-        // session.activeChatId), nunca la aprobada -- reproducido real:
-        // la sub-tarea se ejecutaba contra el destino nuevo, etiquetada con
-        // el destino viejo. Guardia MONOTONA (docs/_arch/CONTRACT.md --
-        // principio de diseño): esto SOLO puede rechazar esta sub-tarea
-        // puntual: la ausencia de mismatch no "aprueba" nada nuevo, deja
-        // que el flujo YA existente (dispatch normal, sin cambios) siga
-        // como siempre. Mensaje de error DISTINGUIBLE del de ocupacion de
-        // arriba a proposito -- son 2 diagnosticos reales distintos.
-        if (
-          liveSession.activeChatId !== assignment.approvedChatId ||
-          liveSession.activeWorkspace !== assignment.approvedWorkspace ||
-          liveSession.provider?.id !== assignment.providerId ||
-          liveSession.model?.id !== assignment.modelId
-        ) {
-          results.set(assignment, {
-            subtask: assignment.subtask,
-            panelLabel: assignment.panelLabel,
-            modelLabel: assignment.modelLabel,
-            ok: false,
-            error: `El panel "${assignment.panelLabel}" cambio de chat, carpeta, proveedor o modelo entre la aprobacion y la ejecucion -- sub-tarea salteada (nunca se ejecuta contra una identidad distinta de la aprobada).`
-          })
-          continue
-        }
-        activePanels.add(panelId)
-        try {
-          const payload: RunTurnPayload = {
-            text: assignment.subtask,
-            providerId: assignment.providerId,
-            modelId: assignment.modelId,
-            // Mismo placeholder que sendToWindowByTitle() ya usa
-            // (cross-window-messaging.ts): runTurnForWindow() no lee
-            // payload.sandbox (confirmado con grep, campo requerido por el
-            // tipo RunTurnPayload pero sin consumidor real dentro de esa
-            // funcion) -- el sandbox real que aplica es session.sandbox del
-            // panel DESTINO, ya vivo desde que ese panel se conecto.
-            sandbox: 'workspace-write',
-            // E1.4: main guarda la sub-tarea como pedido en el chat destino, marcado con el chat de origen.
-            injectedBy: { fromLabel: assignment.originLabel ?? 'parallel_ask' }
-          }
-          const result = await runTurnForWindow(panelId, payload)
-          results.set(assignment, {
-            subtask: assignment.subtask,
-            panelLabel: assignment.panelLabel,
-            modelLabel: assignment.modelLabel,
-            ok: Boolean(result.success && result.text && !result.cancelled),
-            text: result.text,
-            error: !result.success
-              ? (result.failure?.message || 'El turno fallo sin mas detalle.') // E4.2: el motivo, si el runtime lo informo
-              : result.cancelled
-                ? `Cancelado${result.text ? ` (texto parcial: ${result.text})` : ' (sin texto parcial)'}.`
-                : !result.text
-                  ? 'El turno no devolvio texto (pudo haberse cancelado del lado del panel destino).'
-                  : undefined
-          })
-        } catch (error) {
-          results.set(assignment, {
-            subtask: assignment.subtask,
-            panelLabel: assignment.panelLabel,
-            modelLabel: assignment.modelLabel,
-            ok: false,
-            error: error instanceof Error ? error.message : String(error)
-          })
-        } finally {
-          activePanels.delete(panelId)
-        }
-      }
-    })
-    await Promise.allSettled(perPanel)
+    return await Promise.all(assignments.map(assignment => runOne(assignment, active, originSignal)))
   } finally {
     originSignal?.removeEventListener('abort', onOriginAbort)
   }
+}
 
-  return assignments.map(a => results.get(a)!)
+async function runOne(assignment: ParallelSubtaskAssignment, active: Set<string>, signal?: AbortSignal): Promise<ParallelAskOutcome> {
+  const base = { index: assignment.index, subtask: assignment.subtask, label: assignment.label, modelLabel: assignment.modelLabel }
+  const notStarted = (): ParallelAskOutcome => ({
+    ...base,
+    ok: false,
+    error: 'Cancelado -- el turno que llamo a parallel_ask se cancelo antes de que esta sub-tarea arrancara.'
+  })
+  if (signal?.aborted) return notStarted()
+  if (!(await acquireSlot(signal))) return notStarted()
+  let chatId: string | null = null
+  let chatTitle: string | undefined
+  try {
+    if (signal?.aborted) return notStarted()
+    chatId = `sub_${randomUUID()}`
+    chatTitle = subtaskTitle(assignment)
+    // La fila del chat va ANTES del turno: sus mensajes tienen clave foranea al chat.
+    ensureChatSession({
+      id: chatId,
+      title: chatTitle,
+      workspacePath: assignment.workspace,
+      workspaceName: path.basename(assignment.workspace),
+      providerId: assignment.providerId,
+      modelId: assignment.modelId,
+      parentChatId: assignment.originChatId
+    })
+    sendToShell('chats:changed', { chatId, parentChatId: assignment.originChatId })
+    await connectSessionForWindow(
+      chatId,
+      { providerId: assignment.providerId, modelId: assignment.modelId, workspace: assignment.workspace, chatId, sandbox: assignment.sandbox },
+      { subtaskOf: { originChatId: assignment.originChatId, index: assignment.index, label: assignment.label } }
+    )
+    if (signal?.aborted) return { ...notStarted(), chatId, chatTitle }
+    active.add(chatId)
+    const payload: RunTurnPayload = {
+      text: assignment.subtask,
+      chatId,
+      providerId: assignment.providerId,
+      modelId: assignment.modelId,
+      sandbox: assignment.sandbox,
+      // E1.4: main guarda la sub-tarea como pedido del chat hijo, marcado con el chat de origen.
+      injectedBy: { fromLabel: assignment.originLabel }
+    }
+    const result = await runTurnForWindow(chatId, payload)
+    return {
+      ...base,
+      chatId,
+      chatTitle,
+      ok: Boolean(result.success && result.text && !result.cancelled),
+      text: result.text,
+      error: !result.success
+        ? (result.failure?.message || 'El turno fallo sin mas detalle.') // E4.2: el motivo, si el runtime lo informo
+        : result.cancelled
+          ? `Cancelado${result.text ? ` (texto parcial: ${result.text})` : ' (sin texto parcial)'}.`
+          : !result.text
+            ? 'El turno no devolvio texto.'
+            : undefined
+    }
+  } catch (error) {
+    return { ...base, ...(chatId ? { chatId, chatTitle } : {}), ok: false, error: error instanceof Error ? error.message : String(error) }
+  } finally {
+    if (chatId) {
+      active.delete(chatId)
+      // Libera el runtime; el chat queda (con el pedido y la respuesta) para abrirlo cuando se quiera. Si nadie lo esta
+      // mirando, su estado vivo tampoco hace falta (abrirlo despues lo lee de la base, como cualquier chat).
+      disconnectSession(chatId)
+      if (sessionRegistry.get(chatId)?.visiblePanelId == null) sessionRegistry.delete(chatId)
+      sendToShell('chats:changed', { chatId, parentChatId: assignment.originChatId })
+    }
+    releaseSlot()
+  }
+}
+
+/** El output de la herramienta: un bloque por sub-tarea, con su chat (para abrirlo) o el motivo si fallo. El mismo
+ *  texto en el camino API y en el pipe de los CLI. */
+export function formatParallelAskOutput(outcomes: readonly ParallelAskOutcome[]): string {
+  const blocks = outcomes.map(outcome => {
+    const where = outcome.chatTitle ? ` · chat «${outcome.chatTitle}»` : ''
+    const header = outcome.ok
+      ? `## ${outcome.label} -- resuelta (${outcome.modelLabel})${where}`
+      : `## ${outcome.label} -- FALLO (${outcome.modelLabel})${where}`
+    const body = outcome.ok ? (outcome.text ?? '') : (outcome.error ?? 'Error desconocido.')
+    return `${header}\n${body}`
+  })
+  return `Resultados de ${outcomes.length} sub-tarea(s) en paralelo (cada una quedo en su chat, hijo de este):\n\n${blocks.join('\n\n')}`
 }

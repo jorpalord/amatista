@@ -370,8 +370,18 @@ interface ToolApprovalHandle {
    *  (close_app/lock_screen/power) -- el dialogo real oculta el checkbox
    *  de "confiar" cuando esto es `false`, ver el render mas abajo. */
   allowTrust: boolean
+  /** E3.1: la pide una sub-tarea en segundo plano de este chat (parallel_ask): su etiqueta ("Sub-tarea N"). */
+  subtaskLabel: string | null
+  /** E3.1: cuantas mas esperan detras de esta en el mismo panel. */
+  queued: number
   onToggleTrust: (value: boolean) => void
   onAnswer: (approved: boolean) => void
+}
+
+/** E3.1: el titulo sin la etiqueta de la sub-tarea que main le antepone (el dialogo la muestra aparte). */
+function approvalTitleWithoutSubtask(request: ToolApprovalRequest): string {
+  const prefix = request.subtask ? `${request.subtask.label}: ` : ''
+  return prefix && request.title.startsWith(prefix) ? request.title.slice(prefix.length) : request.title
 }
 
 /** Fase Paneles-2b, Tarea 3: confirmado en la investigacion (verify_panels_
@@ -1682,7 +1692,10 @@ function ChatPanel(props: ChatPanelProps) {
   const [agentEvents, setAgentEvents] = useState<string[]>([])
   const [debugOpen, setDebugOpen] = useState(false)
   const [approval, setApproval] = useState<Approval | null>(null)
-  const [toolApproval, setToolApproval] = useState<ToolApprovalRequest | null>(null)
+  // E3.1: una COLA, no un lugar: las sub-tareas en segundo plano de este chat pueden pedir varias a la vez. Se muestra
+  // la primera; las demas esperan (nunca se pisan ni se pierden).
+  const [toolApprovals, setToolApprovals] = useState<ToolApprovalRequest[]>([])
+  const toolApproval = toolApprovals[0] ?? null
   const [toolApprovalTrust, setToolApprovalTrust] = useState(false)
   const [toolTrustActive, setToolTrustActive] = useState(false)
   // Familia A (computer use, docs/_arch/verify_computer_use_security_model.md)
@@ -2705,7 +2718,7 @@ function ChatPanel(props: ChatPanelProps) {
     setToolStatus('')
     resetTurnSteps()
     setApproval(null)
-    setToolApproval(null)
+    setToolApprovals([])
     setComputerUseActive(false)
     setBrowserControlActive(false)
 
@@ -2746,11 +2759,8 @@ function ChatPanel(props: ChatPanelProps) {
         setToolStatus(snapshot.turn.activeTool)
       }
     }
-    const approvalRequest = snapshot.pendingApprovals[snapshot.pendingApprovals.length - 1]
-    if (approvalRequest) {
-      setToolApprovalTrust(false)
-      setToolApproval(approvalRequest)
-    }
+    // E3.1: TODAS las pendientes (las de este chat y las de sus sub-tareas), en orden.
+    setToolApprovals(snapshot.pendingApprovals)
     if (snapshot.pendingServerRequest) {
       setApproval({
         requestId: snapshot.pendingServerRequest.requestId,
@@ -3035,10 +3045,10 @@ function ChatPanel(props: ChatPanelProps) {
   }
 
   async function answerToolApproval(approved: boolean): Promise<void> {
-    if (!toolApproval) return
-    await api.respondToolApproval(toolApproval.id, approved, approved && toolApprovalTrust)
-    setToolApproval(null)
-    setToolApprovalTrust(false)
+    const answered = toolApproval
+    if (!answered) return
+    await api.respondToolApproval(answered.id, approved, approved && toolApprovalTrust && answered.allowTrust)
+    setToolApprovals(current => current.filter(item => item.id !== answered.id))
   }
 
   async function pickAttachments(): Promise<void> {
@@ -3208,12 +3218,11 @@ function ChatPanel(props: ChatPanelProps) {
     const stopAgent = api.onAgentEvent(event => gateSessionEvent(event, () => handleAgentEvent(event)))
     const stopIncomingMessage = api.onIncomingMessage(message => gateSessionEvent(message, () => handleIncomingMessage(message)))
     const stopToolApproval = api.onToolApprovalRequest(request => gateSessionEvent(request, () => {
-      setToolApprovalTrust(false)
-      setToolApproval(request)
+      setToolApprovals(current => (current.some(item => item.id === request.id) ? current : [...current, request]))
     }))
     // E5.5: si la respondio el telefono (o se anulo), el dialogo de la PC se cierra solo.
     const stopApprovalResolved = api.onToolApprovalResolved(event => gateSessionEvent(event, () => {
-      setToolApproval(current => (current && current.id === event.id ? null : current))
+      setToolApprovals(current => current.filter(item => item.id !== event.id))
     }))
     const stopServerRequestResolved = api.onServerRequestResolved(event => gateSessionEvent(event, () => {
       setApproval(current => (current && String(current.requestId) === event.requestId ? null : current))
@@ -3424,15 +3433,22 @@ function ChatPanel(props: ChatPanelProps) {
 
   useEffect(() => {
     onToolApprovalChange(panelId, toolApproval ? {
-      title: toolApproval.title,
+      title: approvalTitleWithoutSubtask(toolApproval),
       detail: toolApproval.detail,
       trust: toolApprovalTrust,
       allowTrust: toolApproval.allowTrust,
+      subtaskLabel: toolApproval.subtask?.label ?? null,
+      queued: toolApprovals.length - 1,
       onToggleTrust: setToolApprovalTrust,
       onAnswer: approved => void answerToolApproval(approved)
     } : null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [panelId, toolApproval, toolApprovalTrust])
+  }, [panelId, toolApproval, toolApprovals.length, toolApprovalTrust])
+
+  // E3.1: el tilde de "confiar" es de la aprobacion que se esta mostrando: al pasar a la siguiente de la cola, se apaga.
+  useEffect(() => {
+    setToolApprovalTrust(false)
+  }, [toolApproval?.id])
 
   /** Fase Paneles-3: paso 2 del handshake de auto-open+connect -- el
    *  ChatPanel NUNCA se conecta solo al montarse (confirmado en la
@@ -4812,6 +4828,39 @@ export default function App() {
       setBackgroundActivity(chats)
     })
     return () => stop()
+  }, [])
+
+  // E3.1: main creo o termino el chat hijo de una sub-tarea en segundo plano. La lista se relee de la base; de los
+  // mensajes solo se toman los del chat avisado y los de chats que este renderer todavia no tenia (los de los demas
+  // los lleva su propio panel, y pisarlos con la base podria borrar lo que se esta mostrando en vivo).
+  useEffect(() => {
+    let disposed = false
+    const stop = window.universalAgent.onChatsChanged(({ chatId }) => {
+      void window.universalAgent.loadChats().then(storedChats => {
+        if (disposed) return
+        setChatSessions(storedChats.sessions.filter(chat => !isQChat(chat.id)).map(chat => ({
+          id: chat.id,
+          title: chat.title,
+          workspacePath: chat.workspacePath,
+          workspaceName: chat.workspaceName,
+          updatedAt: chat.updatedAt,
+          providerId: chat.providerId,
+          modelId: chat.modelId,
+          parentChatId: chat.parentChatId
+        })))
+        setChats(current => {
+          const next = { ...current }
+          for (const [id, messages] of Object.entries(storedChats.messages)) {
+            if (id === chatId || !(id in current)) next[id] = messages.map(toChatMessage)
+          }
+          return next
+        })
+      }).catch(error => console.error('[amatista] lista de chats', error))
+    })
+    return () => {
+      disposed = true
+      stop()
+    }
   }, [])
 
   // Acceso remoto F0 (docs/_experiments/remote-control/CONTRACT.md): estado del puente de red, empujado por main en
@@ -7960,6 +8009,12 @@ export default function App() {
             <h3>Aprobacion requerida</h3>
             {toolApprovalOrigin && (
               <p className="approval-origin">Lo pide: {toolApprovalOrigin === 'Q' ? 'Q' : `«${toolApprovalOrigin}» (panel del taller)`}</p>
+            )}
+            {visibleToolApproval.subtaskLabel && (
+              <p className="approval-origin">{visibleToolApproval.subtaskLabel}, en segundo plano (pedida desde este chat)</p>
+            )}
+            {visibleToolApproval.queued > 0 && (
+              <p className="approval-origin">{visibleToolApproval.queued} aprobacion(es) mas en espera</p>
             )}
             <small>{visibleToolApproval.title}</small>
             {visibleToolApproval.title.startsWith('Escribir archivo:') ? (

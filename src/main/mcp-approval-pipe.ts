@@ -504,11 +504,8 @@ function emitToolStatus(panelId: string, name: OrchestratorToolName | ComputerUs
   sendSessionEvent(panelId, { kind: 'notification', method: 'item/toolCall/status', params: { name, phase } })
 }
 
-/** Mismo formato real que formatParallelPlanDetail() (tool-registry.ts) --
- *  duplicado a proposito, no importado: ese archivo arrastra un arbol de
- *  imports (VCS, generacion de imagenes, lectura de documentos) ajeno a
- *  este pipe chico, mismo criterio de duplicacion ya establecido en
- *  mcp-lsp-server.ts. */
+/** Confirmacion pedida por el proceso MCP. E3.1: el titulo y el detalle de parallel_ask los arma main
+ *  (planParallelAsk, devueltos por handlePlanParallelAsk); el servidor MCP solo los reenvia. */
 async function handleConfirm(request: ConfirmRequest): Promise<{ approved: boolean; error?: string }> {
   if (!request.toolName) {
     // Camino original, sin cambios: confirm generico, sin gate, sin eventos
@@ -553,7 +550,7 @@ async function handleSendToWindow(request: SendToWindowRequest): Promise<{ ok: b
 
 async function handlePlanParallelAsk(
   request: PlanParallelAskRequest
-): Promise<{ ok: boolean; assignments?: ParallelSubtaskAssignment[]; error?: string }> {
+): Promise<{ ok: boolean; assignments?: ParallelSubtaskAssignment[]; approvalTitle?: string; approvalDetail?: string; error?: string }> {
   if (!isPanelAllowedToOrchestrate(request.panelId)) {
     // Sin 'start' emitido todavia (nada arranco de verdad para el
     // watchdog) -- fallo instantaneo, ni siquiera intenta planificar.
@@ -569,7 +566,7 @@ async function handlePlanParallelAsk(
       emitToolStatus(request.panelId, 'parallel_ask', 'done')
       return { ok: false, error: plan.error }
     }
-    return { ok: true, assignments: plan.assignments }
+    return { ok: true, assignments: plan.assignments, approvalTitle: plan.approvalTitle, approvalDetail: plan.approvalDetail }
   } catch (error) {
     emitToolStatus(request.panelId, 'parallel_ask', 'done')
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
@@ -578,13 +575,13 @@ async function handlePlanParallelAsk(
 
 async function handleRunParallelAsk(
   request: RunParallelAskRequest
-): Promise<{ ok: boolean; outcomes?: ParallelAskOutcome[]; error?: string }> {
+): Promise<{ ok: boolean; outcomes?: ParallelAskOutcome[]; output?: string; error?: string }> {
   if (!isPanelAllowedToOrchestrate(request.panelId)) {
     emitToolStatus(request.panelId, 'parallel_ask', 'done')
     return { ok: false, error: NOT_PRINCIPAL_ERROR }
   }
   try {
-    const { runParallelAsk } = await import('./parallel-orchestrator.js')
+    const { confirmApprovedPlan, formatParallelAskOutput, runParallelAsk } = await import('./parallel-orchestrator.js')
     // Fix real (docs/_arch/verify_computer_use_cli_extension.md, Tarea 4 --
     // PASO 0.2 del pedido de implementacion): ANTES, esta llamada no pasaba
     // ningun AbortSignal -- brecha real, ya documentada, de que un turno
@@ -596,8 +593,13 @@ async function handleRunParallelAsk(
     // cableado, no que no existiera. Mismo mecanismo real que ya usa el
     // camino API nativo (ExecuteContext.runParallelAsk, ipc-agent.ts).
     const signal = sessionRegistry.get(request.panelId)?.turnAbortSignal?.signal
-    const outcomes = await runParallelAsk(request.assignments, signal)
-    return { ok: true, outcomes }
+    // E3.1 (parte de H2 del contrato E3): del proceso MCP solo se toman los TEXTOS de las sub-tareas; con quien, donde y
+    // con que permisos corren lo vuelve a armar main desde la sesion de este chat, y tiene que coincidir con lo que se
+    // aprobo (el plan firmado y atado al aprobado es E3.2).
+    const plan = confirmApprovedPlan(request.panelId, request.assignments)
+    if (!plan.ok) return { ok: false, error: plan.error }
+    const outcomes = await runParallelAsk(plan.assignments, signal)
+    return { ok: true, outcomes, output: formatParallelAskOutput(outcomes) }
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   } finally {

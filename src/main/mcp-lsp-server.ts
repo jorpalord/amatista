@@ -397,19 +397,16 @@ function callApprovalPipe<T>(request: Record<string, unknown>): Promise<T> {
 
 interface ConfirmResponse { approved: boolean; error?: string }
 interface SendToWindowResponse { ok: boolean; text?: string; error?: string }
+// E3.1: forma del orquestador (ParallelSubtaskAssignment); de vuelta a main solo cuenta el texto de cada sub-tarea.
 interface ParallelPlanAssignment {
+  index: number
   subtask: string
-  panelId: string
-  panelLabel: string
-  providerId: string
-  modelId: string
+  label: string
   modelLabel: string
-  approvedChatId: string
-  approvedWorkspace: string | null
 }
-interface PlanParallelAskResponse { ok: boolean; assignments?: ParallelPlanAssignment[]; error?: string }
-interface ParallelAskOutcomeShape { subtask: string; panelLabel: string; modelLabel: string; ok: boolean; text?: string; error?: string }
-interface RunParallelAskResponse { ok: boolean; outcomes?: ParallelAskOutcomeShape[]; error?: string }
+interface PlanParallelAskResponse { ok: boolean; assignments?: ParallelPlanAssignment[]; approvalTitle?: string; approvalDetail?: string; error?: string }
+interface ParallelAskOutcomeShape { subtask: string; label: string; modelLabel: string; ok: boolean; text?: string; error?: string }
+interface RunParallelAskResponse { ok: boolean; outcomes?: ParallelAskOutcomeShape[]; output?: string; error?: string }
 
 /** Registro inicial de las herramientas compuestas (lo asigna el bloque de recetas, mas abajo): corre ANTES de
  *  conectar, para que el primer tools/list del CLI ya las incluya. */
@@ -466,22 +463,19 @@ if (panelId && isPrincipalPanel) {
     'parallel_ask',
     // Mismo criterio que send_to_window de arriba -- descripcion reusada
     // literal de tool-registry.ts.
-    'Reparte N sub-tareas INDEPENDIENTES entre otros paneles de AMATISTA ya conectados e inactivos ahora mismo, ' +
-      'las corre EN PARALELO real (Amatista decide a que panel/modelo va cada una segun disponibilidad -- vos NO ' +
-      'elegis destino, a diferencia de send_to_window), y te devuelve UN UNICO resultado agregado con la respuesta ' +
-      'de cada sub-tarea etiquetada por el panel/modelo real que la resolvio. Pensada para sub-tareas que NO se ' +
-      'pisen entre si (ej. investigar temas distintos, no editar el mismo archivo a la vez) -- si 2 sub-tareas ' +
-      'tocan el mismo archivo, la proteccion existente contra escrituras concurrentes puede hacer que una de las ' +
-      'dos falle limpio con un error explicito, sin corromper nada. Si hay mas sub-tareas que paneles disponibles, ' +
-      'un mismo panel toma varias en SECUENCIA (nunca 2 turnos a la vez en el mismo panel). No auto-abre paneles ' +
-      'nuevos -- si no hay ningun panel conectado e inactivo, esta tool devuelve un error claro en vez de intentar ' +
-      'abrir uno. Requiere SIEMPRE aprobacion explicita del usuario (gasta una llamada real por cada sub-tarea, N ' +
-      'veces) -- el dialogo muestra cada sub-tarea junto con el panel/modelo real que se le va a asignar, ANTES de ' +
-      'disparar nada. Una sub-tarea que falla o no responde NUNCA aborta a las demas -- el resultado agregado ' +
-      'marca cual fallo y por que, las que funcionaron se devuelven igual.' +
+    'Reparte N sub-tareas INDEPENDIENTES (hasta 12) y las corre EN PARALELO, cada una en un chat NUEVO, hijo de ' +
+      'este, en segundo plano (no usa ni ocupa los paneles del usuario): con tu mismo modelo, en tu misma carpeta y ' +
+      'con tus permisos, pero nunca en "Acceso completo". Corren hasta 4 a la vez; las demas esperan su lugar. Te ' +
+      'devuelve UN UNICO resultado agregado con la respuesta de cada sub-tarea y el chat donde quedo. Cada chat hijo ' +
+      'empieza VACIO: escribi cada sub-tarea completa, con todo el contexto que necesite. Pensada para sub-tareas que ' +
+      'NO se pisen entre si (investigar temas distintos, no editar el mismo archivo a la vez). Las aprobaciones que ' +
+      'pida cada sub-tarea se le muestran al usuario en ESTE panel. Requiere SIEMPRE aprobacion explicita del usuario ' +
+      '(gasta una llamada real por cada sub-tarea) -- el dialogo muestra cada sub-tarea, el modelo y los permisos ' +
+      'ANTES de disparar nada. Una sub-tarea que falla NUNCA aborta a las demas -- el resultado marca cual fallo y por ' +
+      'que.' +
       ' NOTA de este servidor MCP: solo disponible si este chat es el "principal" de su grupo de paneles, mismo ' +
       'criterio que send_to_window. Cancelar este turno desde Amatista tambien cancela las sub-tareas que esten ' +
-      'corriendo en otros paneles, y las que todavia no arrancaron quedan marcadas como canceladas sin ejecutarse.',
+      'corriendo, y las que todavia no arrancaron quedan canceladas sin ejecutarse.',
     {
       subtasks: z
         .array(z.string())
@@ -494,17 +488,13 @@ if (panelId && isPrincipalPanel) {
       const plan = await callApprovalPipe<PlanParallelAskResponse>({ panelId, action: 'planParallelAsk', subtasks: clean })
       if (!plan.ok || !plan.assignments) return textResult(plan.error ?? 'No se pudo planificar el reparto.', true)
 
-      // Mismo formato real que formatParallelPlanDetail() (tool-registry.ts)
-      // -- duplicado a proposito, mismo motivo de siempre en este archivo.
-      const detail = plan.assignments.map((a, i) => `${i + 1}. [${a.panelLabel} -- ${a.modelLabel}] ${a.subtask}`).join('\n\n')
-      const panelCount = new Set(plan.assignments.map(a => a.panelId)).size
-
+      // E3.1: el titulo y el detalle los arma main (planParallelAsk): el mismo texto que en el camino API.
       const confirmResult = await callApprovalPipe<ConfirmResponse>({
         panelId,
         action: 'confirm',
         toolName: 'parallel_ask',
-        title: `Repartir ${clean.length} sub-tarea(s) en paralelo entre ${panelCount} panel(es)`,
-        detail
+        title: plan.approvalTitle ?? `Repartir ${clean.length} sub-tarea(s) en paralelo`,
+        detail: plan.approvalDetail ?? clean.map((subtask, i) => `${i + 1}. ${subtask}`).join('\n')
       })
       if (!confirmResult.approved) {
         return textResult(confirmResult.error ?? 'El usuario rechazo repartir las sub-tareas en paralelo.')
@@ -513,15 +503,8 @@ if (panelId && isPrincipalPanel) {
       const run = await callApprovalPipe<RunParallelAskResponse>({ panelId, action: 'runParallelAsk', assignments: plan.assignments })
       if (!run.ok || !run.outcomes) return textResult(run.error ?? 'Fallo desconocido repartiendo las sub-tareas.', true)
 
-      // Mismo formato real que formatParallelAskOutput() (tool-registry.ts).
-      const blocks = run.outcomes.map((outcome, index) => {
-        const header = outcome.ok
-          ? `## Sub-tarea ${index + 1} -- resuelta por ${outcome.panelLabel} (${outcome.modelLabel})`
-          : `## Sub-tarea ${index + 1} -- FALLO (${outcome.panelLabel} -- ${outcome.modelLabel})`
-        const body = outcome.ok ? (outcome.text ?? '') : (outcome.error ?? 'Error desconocido.')
-        return `${header}\n${body}`
-      })
-      return textResult(`Resultados de ${run.outcomes.length} sub-tarea(s) en paralelo:\n\n${blocks.join('\n\n')}`)
+      // E3.1: el texto lo arma main (formatParallelAskOutput): el mismo que en el camino API.
+      return textResult(run.output ?? `Resultados de ${run.outcomes.length} sub-tarea(s) en paralelo.`)
     }
   )
 }

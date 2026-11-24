@@ -23,7 +23,7 @@ Encontrados al revisar el código para escribir los contratos. No cambian el ord
 3. **Ids de mensaje por hora.** `` `${runtime}-${Date.now()}` `` + un upsert que no comprueba el chat pueden hacer que un turno pise el mensaje de otro chat (E1 §2.2).
 4. **Pérdidas en la reproducción.** El `eventLog` se vacía al reconectar aunque el renderer descarte los eventos, y el texto parcial se pierde al cerrar (E1 §2.3, §2.4).
 5. **`trust` no se valida en main.** Una respuesta con `trust` activa la confianza de sesión aunque la aprobación no lo permitiera (E5 R1). Es un arreglo de seguridad que conviene hacer ya, independiente del acceso remoto.
-6. **El paralelismo depende de F2.** Repartir trabajo sin un panel visible por destino es la orquestación hacia sesiones en segundo plano, todavía sin diseñar (E3 §3.2).
+6. **El paralelismo depende de F2.** Repartir trabajo sin un panel visible por destino es la orquestación hacia sesiones en segundo plano (E3 §3.2). Decidida y hecha en `E3.1` (2026-11-23).
 
 ## 3. Incrementos y orden
 
@@ -49,7 +49,7 @@ Disciplina de cada incremento (de la ruta): **hallazgo o necesidad → contrato 
 
 ### Bloque 3 — paralelismo aislado
 
-`E3.0` (resto de correcciones previas: H3, H5, H6, H8; **hecho**, 2026-11-11) → **decisión F2** → `E3.1` → `E3.2` → `E3.3` → `E3.4` → `E3.5`.
+`E3.0` (resto de correcciones previas: H3, H5, H6, H8; **hecho**, 2026-11-11) → **decisión F2** (decisiones 5 a 7, **tomadas** el 2026-11-23, con las de E3 §6.4 y §6.5) → `E3.1` (sub-tareas de `parallel_ask` en chats hijos, en segundo plano; **hecho en la rama `experiment/amatista-cubic`**, 2026-11-23) → `E3.2` → `E3.3` → `E3.4` → `E3.5`.
 
 ### Bloque 4 — eficiencia medible
 
@@ -67,9 +67,9 @@ Después de los bloques 1 y 2 y de `E5.1`: `E5.2` → `E5.3` → `E5.4` → `E5.
 | 2 | Frecuencia de guardado del texto en streaming | E1 §6.2 | Como mucho cada 2 s y al terminar cada ítem |
 | 3 | Cómo nace una tarea | E2 §7.1 | El humano la crea; el modelo puede proponerla — **decidido: así** (2026-11-11) |
 | 4 | Registrar ejecuciones de turnos sin tarea | E2 §7.2 | Sí — **decidido: sí**, con retención de 30 días + purga manual para sus eventos (E2 §7.3) (2026-11-11) |
-| 5 | F2: aprobaciones, entrega de resultados y tope de sub-tareas | E3 §6.1 | Aprobaciones en el chat de origen, entrega por persistencia, tope propio de 4 |
-| 6 | Cambios sin commitear al crear worktrees | E3 §6.2 | Exigir árbol limpio por defecto |
-| 7 | Sandbox de implementadores CLI en worktrees | E3 §6.3 | Forzar `workspace-write` |
+| 5 | F2: aprobaciones, entrega de resultados y tope de sub-tareas | E3 §6.1 | Aprobaciones en el chat de origen, entrega por persistencia, tope propio de 4 — **decidido: así** (2026-11-23, hecho como `E3.1`) |
+| 6 | Cambios sin commitear al crear worktrees | E3 §6.2 | Exigir árbol limpio por defecto — **decidido: así** (2026-11-23) |
+| 7 | Sandbox de implementadores CLI en worktrees | E3 §6.3 | Forzar `workspace-write` — **decidido: así** (2026-11-23; `E3.1` ya lo aplica a toda sub-tarea) |
 | 8 | Tareas del experimento | E4 §5.1 | 5 tareas reales en copias temporales |
 | 9 | Política al alcanzar un presupuesto | E4 §5.2 | Pausar |
 | 10 | `run_command` desde el teléfono | E5 §5.1 | Tratarlo como aprobación dura — **decidido: así** (2026-11-23) |
@@ -80,4 +80,4 @@ Después de los bloques 1 y 2 y de `E5.1`: `E5.2` → `E5.3` → `E5.4` → `E5.
 
 ## 5. Primer paso recomendado
 
-Bloque 0, empezando por `E1.1` (`send_to_window`) y `E5.0` (validación de `trust` en main): son chicos, cada uno tiene una prueba en rojo clara y no dependen de ninguna decisión abierta. **Hechos el 2026-11-11.** `E1.2` y `E3.0a` también hechos. Del bloque 0 solo queda `E5.1` (prueba con teléfono físico, la hace el usuario). `E1.3` a `E1.6` hechos; la decisión 1 de §4 la tomó el usuario (sí al diálogo). `E1.7` hecho: la decisión con evidencia está en el contrato E1 §3.8. `E1.8` (la mitigación que propuso E1.7) también hecho: el bloque 1 está completo. Las decisiones 3 y 4 (y la retención, E2 §7.3) las tomó el usuario: el bloque 2 puede empezar por `E2.1`. **El bloque 2 está completo** (`E2.1` a `E2.7`). Sin decisiones pendientes se puede seguir con `E3.0` o con `E4.1`/`E4.2`; el resto del bloque 3 espera la decisión F2 (5 a 7) y el bloque 5 espera `E5.1`. `E3.0` hecho (2026-11-11): sin decisiones pendientes queda `E4.1`/`E4.2`.
+Bloque 0, empezando por `E1.1` (`send_to_window`) y `E5.0` (validación de `trust` en main): son chicos, cada uno tiene una prueba en rojo clara y no dependen de ninguna decisión abierta. **Hechos el 2026-11-11.** `E1.2` y `E3.0a` también hechos. Del bloque 0 solo queda `E5.1` (prueba con teléfono físico, la hace el usuario). `E1.3` a `E1.6` hechos; la decisión 1 de §4 la tomó el usuario (sí al diálogo). `E1.7` hecho: la decisión con evidencia está en el contrato E1 §3.8. `E1.8` (la mitigación que propuso E1.7) también hecho: el bloque 1 está completo. Las decisiones 3 y 4 (y la retención, E2 §7.3) las tomó el usuario: el bloque 2 puede empezar por `E2.1`. **El bloque 2 está completo** (`E2.1` a `E2.7`). Sin decisiones pendientes se puede seguir con `E3.0` o con `E4.1`/`E4.2`; el resto del bloque 3 espera la decisión F2 (5 a 7) y el bloque 5 espera `E5.1`. `E3.0` hecho (2026-11-11): sin decisiones pendientes queda `E4.1`/`E4.2`. La decisión F2 (5 a 7) la tomó el usuario el 2026-11-23 y `E3.1` está hecho en la rama `experiment/amatista-cubic`: sigue `E3.2`.

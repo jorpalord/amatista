@@ -1540,6 +1540,13 @@ body,
   min-width: 0;
 }
 
+/* E3.1: un titulo truncado lleva container-type: inline-size (.marquee-outer.is-truncated, mas abajo), y con eso su
+   ancho propio es 0: como item de esta fila se achicaba a nada y el titulo no se veia (pasaba con cualquier titulo
+   largo; los de los chats hijos de parallel_ask lo son siempre). Ocupa el resto de la fila. */
+.chat-title-main-row > .marquee-outer {
+  flex: 1 1 0;
+}
+
 /* F1 del rediseño de sesiones en segundo plano -- PUNTO 1: badge simple,
    "algo no invasivo" (pedido explicito del usuario) -- un punto de color,
    nada elaborado. Mismo #c5935f ya usado en esta paleta para el resto de

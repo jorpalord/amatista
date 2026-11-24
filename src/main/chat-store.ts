@@ -371,8 +371,11 @@ export function panelAliasForTitle(title: string): string | null {
 export function isPrincipalChat(chatId: string): boolean {
   // Q1: Q no orquesta el taller en esta fase (Q2 lo hara con sus propias reglas).
   if (isQChat(chatId)) return false
-  const row = db().prepare('SELECT title FROM chat_sessions WHERE id = ?').get(chatId) as { title: string } | undefined
+  const row = db().prepare('SELECT title, parent_chat_id FROM chat_sessions WHERE id = ?').get(chatId) as { title: string; parent_chat_id: string | null } | undefined
   if (!row) return false
+  // E3.1: un chat hijo (una sub-tarea de parallel_ask, o un "Panel N") nunca es el principal: no orquesta (sin
+  // sub-tareas de sub-tareas). Los "Panel N" ya quedaban afuera por su sufijo.
+  if (row.parent_chat_id) return false
   return panelAliasForTitle(row.title) === null
 }
 

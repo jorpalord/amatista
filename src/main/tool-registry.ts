@@ -332,7 +332,9 @@ export interface ExecuteContext {
    * sesion (el ORIGEN del reparto, nunca elegible como destino). Mismo
    * criterio de opcionalidad que el resto de esta interfaz.
    */
-  planParallelAsk?: (subtasks: string[]) => Promise<{ ok: true; assignments: ParallelSubtaskAssignment[] } | { ok: false; error: string }>
+  planParallelAsk?: (subtasks: string[]) => Promise<
+    { ok: true; assignments: ParallelSubtaskAssignment[]; approvalTitle: string; approvalDetail: string } | { ok: false; error: string }
+  >
 
   /**
    * Orquestador paralelo: EJECUCION real -- llamada DESPUES de que
@@ -343,7 +345,8 @@ export interface ExecuteContext {
    * parallel-orchestrator.ts). Promise.allSettled real por dentro: una
    * sub-tarea que falla nunca aborta a las demas.
    */
-  runParallelAsk?: (assignments: ParallelSubtaskAssignment[]) => Promise<ParallelAskOutcome[]>
+  /** E3.1: devuelve tambien el texto del resultado (formatParallelAskOutput, el mismo que usa el pipe de los CLI). */
+  runParallelAsk?: (assignments: ParallelSubtaskAssignment[]) => Promise<{ outcomes: ParallelAskOutcome[]; output: string; error?: string }>
 
   /**
    * UI Paso 1: SOLO para la tool list_windows. Closure inyectada por
@@ -594,27 +597,6 @@ export function readOnlyBlockedMessage(action: string): string {
  * (ver send_to_window/generate_image), la orquestacion real solo devuelve
  * datos.
  */
-function formatParallelPlanDetail(assignments: ParallelSubtaskAssignment[]): string {
-  return assignments
-    .map((a, i) => `${i + 1}. [${a.panelLabel} -- ${a.modelLabel}] ${a.subtask}`)
-    .join('\n\n')
-}
-
-/** Orquestador paralelo (Tarea 4): agrega N ParallelAskOutcome a un unico
- *  string -- un bloque por sub-tarea, encabezado con el panel/modelo real
- *  que la resolvio (o "FALLO" + el motivo si no). Siempre parcial-tolerante
- *  -- ninguna sub-tarea fallida omite las demas del texto agregado. */
-function formatParallelAskOutput(outcomes: ParallelAskOutcome[]): string {
-  const blocks = outcomes.map((outcome, index) => {
-    const header = outcome.ok
-      ? `## Sub-tarea ${index + 1} -- resuelta por ${outcome.panelLabel} (${outcome.modelLabel})`
-      : `## Sub-tarea ${index + 1} -- FALLO (${outcome.panelLabel} -- ${outcome.modelLabel})`
-    const body = outcome.ok ? (outcome.text ?? '') : (outcome.error ?? 'Error desconocido.')
-    return `${header}\n${body}`
-  })
-  return `Resultados de ${outcomes.length} sub-tarea(s) en paralelo:\n\n${blocks.join('\n\n')}`
-}
-
 const RUN_COMMAND_TIMEOUT_MS = 30_000
 
 /** E3.0 (H3): las herramientas que disparan o inspeccionan turnos en otros chats. Solo el chat principal del grupo. */
@@ -1284,19 +1266,17 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: 'parallel_ask',
     description:
-      'Reparte N sub-tareas INDEPENDIENTES entre otros paneles de AMATISTA ya conectados e inactivos ahora mismo, ' +
-      'las corre EN PARALELO real (Amatista decide a que panel/modelo va cada una segun disponibilidad -- vos NO ' +
-      'elegis destino, a diferencia de send_to_window), y te devuelve UN UNICO resultado agregado con la respuesta ' +
-      'de cada sub-tarea etiquetada por el panel/modelo real que la resolvio. Pensada para sub-tareas que NO se ' +
-      'pisen entre si (ej. investigar temas distintos, no editar el mismo archivo a la vez) -- si 2 sub-tareas ' +
-      'tocan el mismo archivo, la proteccion existente contra escrituras concurrentes puede hacer que una de las ' +
-      'dos falle limpio con un error explicito, sin corromper nada. Si hay mas sub-tareas que paneles disponibles, ' +
-      'un mismo panel toma varias en SECUENCIA (nunca 2 turnos a la vez en el mismo panel). No auto-abre paneles ' +
-      'nuevos -- si no hay ningun panel conectado e inactivo, esta tool devuelve un error claro en vez de intentar ' +
-      'abrir uno. Requiere SIEMPRE aprobacion explicita del usuario (gasta una llamada real por cada sub-tarea, N ' +
-      'veces) -- el dialogo muestra cada sub-tarea junto con el panel/modelo real que se le va a asignar, ANTES de ' +
-      'disparar nada. Una sub-tarea que falla o no responde NUNCA aborta a las demas -- el resultado agregado ' +
-      'marca cual fallo y por que, las que funcionaron se devuelven igual.',
+      'Reparte N sub-tareas INDEPENDIENTES (hasta 12) y las corre EN PARALELO, cada una en un chat NUEVO, hijo de ' +
+      'este, en segundo plano (no usa ni ocupa los paneles del usuario): con tu mismo modelo, en tu misma carpeta y ' +
+      'con tus permisos, pero nunca en "Acceso completo". Corren hasta 4 a la vez; las demas esperan su lugar. Te ' +
+      'devuelve UN UNICO resultado agregado con la respuesta de cada sub-tarea y el chat donde quedo. Cada chat hijo ' +
+      'empieza VACIO: escribi cada sub-tarea completa, con todo el contexto que necesite. Pensada para sub-tareas que ' +
+      'NO se pisen entre si (investigar temas distintos, no editar el mismo archivo a la vez) -- si 2 tocan el mismo ' +
+      'archivo, la proteccion contra escrituras concurrentes puede hacer que una falle limpio. Las aprobaciones que ' +
+      'pida cada sub-tarea se le muestran al usuario en ESTE panel. Requiere SIEMPRE aprobacion explicita del usuario ' +
+      '(gasta una llamada real por cada sub-tarea) -- el dialogo muestra cada sub-tarea, el modelo y los permisos ' +
+      'ANTES de disparar nada. Una sub-tarea que falla NUNCA aborta a las demas -- el resultado marca cual fallo y por ' +
+      'que. Cancelar este turno cancela las que esten corriendo.',
     parameters: {
       type: 'object',
       properties: {
@@ -3938,17 +3918,15 @@ export class ToolRegistry {
           // seguro o no). Detalle COMPLETO -- cada sub-tarea + el panel/
           // modelo real que se le va a asignar, calculado por
           // ctx.planParallelAsk() arriba, mostrado ANTES de disparar nada.
-          const approved = await ctx.confirm(
-            `Repartir ${subtasks.length} sub-tarea(s) en paralelo entre ${new Set(plan.assignments.map(a => a.panelId)).size} panel(es)`,
-            formatParallelPlanDetail(plan.assignments),
-            REMOTE_APPROVABLE
-          )
+          // E3.1: el titulo y el detalle los arma el orquestador (el mismo texto en el pipe de los CLI).
+          const approved = await ctx.confirm(plan.approvalTitle, plan.approvalDetail, REMOTE_APPROVABLE)
           if (!approved) {
             return { ok: false, output: 'El usuario rechazo repartir las sub-tareas en paralelo.' }
           }
 
-          const outcomes = await ctx.runParallelAsk(plan.assignments)
-          return { ok: true, output: formatParallelAskOutput(outcomes) }
+          const run = await ctx.runParallelAsk(plan.assignments)
+          if (run.error) return { ok: false, output: run.error }
+          return { ok: true, output: run.output }
         }
 
         case 'generate_image': {

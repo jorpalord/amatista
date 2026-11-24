@@ -1,174 +1,124 @@
-// Test de regresion real (candidato #4, docs/_arch/verify_regression_test_infra_design.md):
-// guard de identidad completa de parallel_ask (parallel-orchestrator.ts),
-// Hallazgo 2 de la 4ta revision externa. El re-chequeo de ocupacion (ya
-// existente) valida conexion+ocupacion, pero NUNCA comparaba que el destino
-// siguiera siendo la MISMA identidad (chat/workspace/proveedor/modelo) que
-// cuando planParallelAsk() armo la asignacion aprobada -- es un 2do chequeo
-// aditivo, facil de "simplificar" fusionandolo con el primero sin darse
-// cuenta de que cambia la semantica.
+// Guard de identidad de parallel_ask (Hallazgo 2 de la 4ta revision externa), en la forma de E3.1
+// (docs/_arch/evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md §3.2).
 //
-// MIGRADO al contrato de F0 (docs/_arch/CONTRACT.md, "F0 del rediseño de
-// sesiones en segundo plano"): sessionRegistry ahora se indexa por CHATID
-// (antes por panelId) y un panel es una ventana que MUESTRA un chat, no su
-// dueño. Consecuencias para este test:
-//  - La clave del registro (y `assignment.panelId`, nombre heredado) ES el
-//    chatId; el "origen" que recibe planParallelAsk() tambien (ipc-agent.ts
-//    le pasa `chatId`).
-//  - idlePanels() exige ademas `visiblePanelId` (un panel real mostrando la
-//    sesion) -- el setup ahora engancha un panel con attachPanelToChat(), la
-//    misma funcion que corre agent:attach en la app real.
-//  - Las propiedades que protege son LAS MISMAS (identidad completa
-//    aprobada + mensaje de ocupacion distinguible del de identidad). Lo unico
-//    que cambia es que "reconexion a otro chat" ya no es un camino real
-//    (una sesion por chat: activeChatId no puede divergir de su clave via el
-//    flujo de connect), asi que el guard se prueba campo por campo -- con
-//    proveedor/modelo/carpeta como los caminos reales de F0 (mismo chat
-//    reconectado con otra config tras un disconnectSession()) y activeChatId
-//    conservado como defensa en profundidad.
+// Antes de E3.1 las sub-tareas se prestaban a OTROS chats visibles, y el guard comprobaba que el destino siguiera
+// siendo el aprobado. Desde E3.1 cada sub-tarea corre en un chat hijo NUEVO con el proveedor, el modelo, la carpeta y
+// los permisos (topados) del chat de ORIGEN; lo que puede cambiar entre la aprobacion y el arranque es el origen (se
+// reconecta con otra configuracion mientras el dialogo esta abierto). confirmApprovedPlan() vuelve a planificar con
+// los mismos textos y corre solo si TODO coincide con lo aprobado: cada campo se prueba AISLADO (un guard degradado a
+// comparar un solo campo no pasa), y un rechazo no crea ningun chat.
 //
-// AMATISTA_STORAGE_ROOT llega ya seteado, real y aislado, por
-// _support/run.cjs -- ver el comentario completo alli (hallazgo real:
-// setearlo aca antes de un import propio no alcanza).
+// Tambien: lo que planParallelAsk() rechaza antes de pedir la aprobacion.
+//
+// AMATISTA_STORAGE_ROOT llega ya seteado, real y aislado, por _support/run.cjs.
 import { test, type TestContext } from 'node:test'
 import assert from 'node:assert/strict'
+import { getSession, sessionRegistry } from '../../src/main/runtime-state'
+import { getChatDatabase } from '../../src/main/chat-store'
 import {
-  attachPanelToChat,
-  detachPanelFromChat,
-  getSession,
-  panelToChatId,
-  sessionRegistry
-} from '../../src/main/runtime-state'
-import { planParallelAsk, runParallelAsk } from '../../src/main/parallel-orchestrator'
-import type { ProviderProfile, ModelProfile } from '../../src/shared/types'
+  confirmApprovedPlan,
+  MAX_SUBTASKS_PER_CALL,
+  PLAN_IDENTITY_CHANGED,
+  planParallelAsk,
+  subtaskSandbox
+} from '../../src/main/parallel-orchestrator'
+import { Q_CHAT_ID } from '../../src/shared/q-assistant'
+import type { ModelProfile, ProviderProfile, SandboxMode } from '../../src/shared/types'
 
-const ORIGIN_CHAT = 'chat-origen'
-const IDENTITY_MESSAGE = /cambio de chat, carpeta, proveedor o modelo/i
+const ORIGIN = 'chat-identidad-origen'
 
 function fakeProvider(id: string): ProviderProfile {
   return { id, name: `Proveedor ${id}`, type: 'anthropic', authMode: 'api-key', enabled: true, models: [] }
 }
-function fakeModel(id: string, providerId: string): ModelProfile {
-  return { id, providerId, displayName: `Modelo ${id}`, model: id, runtime: 'anthropic-api', enabled: true, capabilities: { tools: true, reasoning: true, vision: false, web: false } }
+function fakeModel(id: string, providerId: string, runtime: ModelProfile['runtime'] = 'anthropic-api'): ModelProfile {
+  return { id, providerId, displayName: `Modelo ${id}`, model: id, runtime, enabled: true, capabilities: { tools: true, reasoning: true, vision: false, web: false } }
 }
 
-/** Sesion conectada, idle y MOSTRADA por un panel -- el estado que F0 exige para que
- *  planParallelAsk() la considere destino. Se limpia sola (registro + mapa panel->chat). */
-function visibleConnectedSession(t: TestContext, chatId: string, panelId: string, workspace: string, providerId: string, modelId: string) {
-  t.after(() => {
-    sessionRegistry.delete(chatId)
-    panelToChatId.delete(panelId)
-  })
+/** Origen conectado (a mano, sin red: planificar no llama a nadie). Se limpia solo. */
+function connectedOrigin(t: TestContext, chatId = ORIGIN, sandbox: SandboxMode = 'workspace-write') {
+  t.after(() => sessionRegistry.delete(chatId))
   const session = getSession(chatId)
   session.activeRuntime = 'anthropic-api'
   session.activeChatId = chatId
-  session.activeWorkspace = workspace
-  session.turnInFlight = false
-  session.provider = fakeProvider(providerId)
-  session.model = fakeModel(modelId, providerId)
-  attachPanelToChat(panelId, chatId)
+  session.activeWorkspace = '/workspace/original'
+  session.sandbox = sandbox
+  session.provider = fakeProvider('prov-original')
+  session.model = fakeModel('model-original', 'prov-original')
   return session
 }
 
-test('parallel_ask real -- reconexion a otra identidad en la ventana de aprobacion se RECHAZA, con mensaje distinguible', async (t) => {
-  const chatId = 'chat-original'
-  const session = visibleConnectedSession(t, chatId, 'panel-1', '/workspace/original', 'prov-original', 'model-original')
+function childChats(): number {
+  return (getChatDatabase().prepare('SELECT COUNT(*) AS n FROM chat_sessions WHERE parent_chat_id = ?').get(ORIGIN) as { n: number }).n
+}
 
-  const plan = planParallelAsk(ORIGIN_CHAT, ['hace algo real'])
-  assert.equal(plan.ok, true, `deberia encontrar la sesion idle y visible: ${JSON.stringify(plan)}`)
-  if (!plan.ok) return
-  assert.equal(plan.assignments[0].panelId, chatId, 'F0: la clave de la asignacion es el chatId, no el panelId')
-  assert.equal(plan.assignments[0].approvedChatId, 'chat-original')
-  assert.equal(plan.assignments[0].providerId, 'prov-original')
-
-  // Reconexion real durante la ventana de aprobacion humana (ctx.confirm())
-  // -- la sesion sigue idle y conectada (y visible), pero con otro chat/
-  // carpeta/proveedor/modelo que los aprobados.
-  session.activeChatId = 'chat-nuevo'
-  session.activeWorkspace = '/workspace/nuevo'
-  session.provider = fakeProvider('prov-nuevo')
-  session.model = fakeModel('model-nuevo', 'prov-nuevo')
-
-  const outcomes = await runParallelAsk(plan.assignments)
-  assert.equal(outcomes[0].ok, false, `deberia rechazar la sub-tarea contra la identidad nueva: ${JSON.stringify(outcomes[0])}`)
-  assert.match(String(outcomes[0].error), IDENTITY_MESSAGE)
+test('sin cambios entre la aprobacion y el arranque, se corre lo aprobado', (t) => {
+  connectedOrigin(t)
+  const plan = planParallelAsk(ORIGIN, ['uno', 'dos'])
+  assert.ok(plan.ok, JSON.stringify(plan))
+  const checked = confirmApprovedPlan(ORIGIN, plan.assignments)
+  assert.ok(checked.ok, JSON.stringify(checked))
+  assert.deepEqual(checked.assignments, plan.assignments)
 })
 
-// El test original mutaba varios campos A LA VEZ: un guard degradado a
-// comparar un solo campo lo seguia pasando. Con F0 los caminos reales de
-// cambio son proveedor/modelo/carpeta (mismo chat reconectado con otra
-// config) -- cada uno se prueba AISLADO, sin tocar los otros 3 campos.
 const SINGLE_FIELD_MUTATIONS: Array<{ campo: string; mutate: (s: ReturnType<typeof getSession>) => void }> = [
   { campo: 'proveedor', mutate: s => { s.provider = fakeProvider('prov-nuevo') } },
   { campo: 'modelo', mutate: s => { s.model = fakeModel('model-nuevo', 'prov-original') } },
   { campo: 'carpeta (workspace)', mutate: s => { s.activeWorkspace = '/workspace/nuevo' } },
-  { campo: 'activeChatId (defensa en profundidad -- no alcanzable por el connect real de F0)', mutate: s => { s.activeChatId = 'chat-nuevo' } }
+  { campo: 'permisos (sandbox)', mutate: s => { s.sandbox = 'read-only' } }
 ]
 for (const { campo, mutate } of SINGLE_FIELD_MUTATIONS) {
-  test(`parallel_ask real -- cambio de SOLO ${campo} en la ventana de aprobacion se RECHAZA con el mensaje de identidad`, async (t) => {
-    const session = visibleConnectedSession(t, 'chat-original', 'panel-1', '/workspace/original', 'prov-original', 'model-original')
-
-    const plan = planParallelAsk(ORIGIN_CHAT, ['hace algo real'])
-    assert.equal(plan.ok, true, `deberia encontrar la sesion idle y visible: ${JSON.stringify(plan)}`)
-    if (!plan.ok) return
-
+  test(`cambio de SOLO ${campo} del origen durante la aprobacion: no corre nada`, (t) => {
+    const session = connectedOrigin(t)
+    const plan = planParallelAsk(ORIGIN, ['hace algo real'])
+    assert.ok(plan.ok)
+    const chatsBefore = childChats()
     mutate(session)
-
-    const outcomes = await runParallelAsk(plan.assignments)
-    assert.equal(outcomes[0].ok, false, `deberia rechazar la sub-tarea al cambiar solo ${campo}: ${JSON.stringify(outcomes[0])}`)
-    assert.match(String(outcomes[0].error), IDENTITY_MESSAGE)
+    const checked = confirmApprovedPlan(ORIGIN, plan.assignments)
+    assert.equal(checked.ok, false, `deberia rechazar al cambiar solo ${campo}`)
+    if (!checked.ok) assert.equal(checked.error, PLAN_IDENTITY_CHANGED)
+    assert.equal(childChats(), chatsBefore, 'ningun chat hijo creado')
   })
 }
 
-test('parallel_ask real -- ocupacion real (sesion tomada por otro turno) da un mensaje DISTINTO al de identidad', async (t) => {
-  const session = visibleConnectedSession(t, 'chat-x', 'panel-2', '/workspace/x', 'prov-x', 'model-x')
-
-  const plan = planParallelAsk(ORIGIN_CHAT, ['hace algo real'])
-  assert.equal(plan.ok, true)
-  if (!plan.ok) return
-
-  // Ocupacion real (sin ningun cambio de identidad) -- el OTRO chequeo,
-  // el que ya existia antes del Hallazgo 2.
-  session.turnInFlight = true
-
-  const outcomes = await runParallelAsk(plan.assignments)
-  assert.equal(outcomes[0].ok, false)
-  assert.match(String(outcomes[0].error), /se ocupo/i)
-  // Confirma que es un diagnostico DISTINTO del de identidad -- ambos
-  // chequeos son reales y separados, no deben confundirse entre si.
-  assert.doesNotMatch(String(outcomes[0].error), IDENTITY_MESSAGE)
+test('lo aprobado que vuelve alterado (el pipe de los CLI lo manda de vuelta) tampoco corre', (t) => {
+  connectedOrigin(t)
+  const plan = planParallelAsk(ORIGIN, ['hace algo real'])
+  assert.ok(plan.ok)
+  for (const tampered of [
+    { ...plan.assignments[0], sandbox: 'danger-full-access' as SandboxMode },
+    { ...plan.assignments[0], workspace: 'C:/otra' },
+    { ...plan.assignments[0], originChatId: 'chat-ajeno' }
+  ]) {
+    const checked = confirmApprovedPlan(ORIGIN, [tampered])
+    assert.equal(checked.ok, false, JSON.stringify(tampered))
+  }
+  const empty = confirmApprovedPlan(ORIGIN, [{ ...plan.assignments[0], subtask: '  ' }])
+  assert.equal(empty.ok, false)
+  assert.equal(confirmApprovedPlan(ORIGIN, []).ok, false)
 })
 
-// Invariante NUEVA de F0 que faltaba cubrir (y cuya ausencia en el setup
-// viejo fue justamente lo que rompio los 2 tests de arriba): parallel_ask
-// solo reparte a sesiones con un panel VISIBLE mostrandolas. Una sesion
-// conectada e idle en segundo plano NO es destino (orquestacion cross-chat
-// hacia background es F2, fuera de alcance de F0).
-test('planParallelAsk real -- F0: una sesion en segundo plano (sin panel visible) NO es destino; con panel visible si; al desengancharlo vuelve a excluirse', (t) => {
-  const chatId = 'chat-bg'
-  const panelId = 'panel-bg'
-  t.after(() => {
-    sessionRegistry.delete(chatId)
-    panelToChatId.delete(panelId)
-  })
-  const session = getSession(chatId)
+test('"Acceso completo" del origen se topa en las sub-tareas; pasar de Acceso completo a escribir-pidiendo no cambia lo aprobado', (t) => {
+  const session = connectedOrigin(t, ORIGIN, 'danger-full-access')
+  assert.equal(subtaskSandbox('danger-full-access'), 'workspace-write')
+  assert.equal(subtaskSandbox('read-only'), 'read-only')
+  const plan = planParallelAsk(ORIGIN, ['uno'])
+  assert.ok(plan.ok)
+  assert.equal(plan.assignments[0].sandbox, 'workspace-write')
+  session.sandbox = 'workspace-write'
+  assert.equal(confirmApprovedPlan(ORIGIN, plan.assignments).ok, true, 'las sub-tareas iban a correr igual')
+})
+
+test('planificar rechaza: Q, un chat sin conectar, Codex/DeepSeek PWA y mas de 12 sub-tareas', (t) => {
+  assert.match(String((planParallelAsk(Q_CHAT_ID, ['a']) as { error?: string }).error), /Q no reparte/)
+  assert.match(String((planParallelAsk('chat-sin-conectar', ['a']) as { error?: string }).error), /no está conectado/)
+
+  const session = connectedOrigin(t)
+  for (const runtime of ['codex', 'deepseek-pwa']) {
+    session.activeRuntime = runtime
+    assert.match(String((planParallelAsk(ORIGIN, ['a']) as { error?: string }).error), /Codex ni con DeepSeek PWA/, runtime)
+  }
   session.activeRuntime = 'anthropic-api'
-  session.activeChatId = chatId
-  session.activeWorkspace = '/workspace/bg'
-  session.turnInFlight = false
-  session.provider = fakeProvider('prov-bg')
-  session.model = fakeModel('model-bg', 'prov-bg')
-  assert.equal(session.visiblePanelId, null, 'precondicion: sesion conectada e idle, sin ningun panel mostrandola')
-
-  const background = planParallelAsk(ORIGIN_CHAT, ['hace algo real'])
-  assert.equal(background.ok, false, `una sesion sin panel visible no debe ser destino: ${JSON.stringify(background)}`)
-
-  attachPanelToChat(panelId, chatId)
-  const visible = planParallelAsk(ORIGIN_CHAT, ['hace algo real'])
-  assert.equal(visible.ok, true, `con un panel mostrandola debe ser destino: ${JSON.stringify(visible)}`)
-  if (visible.ok) assert.equal(visible.assignments[0].panelId, chatId)
-
-  detachPanelFromChat(panelId)
-  assert.equal(session.visiblePanelId, null)
-  const detached = planParallelAsk(ORIGIN_CHAT, ['hace algo real'])
-  assert.equal(detached.ok, false, `tras desenganchar el panel vuelve a ser segundo plano y se excluye: ${JSON.stringify(detached)}`)
+  const many = Array.from({ length: MAX_SUBTASKS_PER_CALL + 1 }, (_, i) => `t${i}`)
+  assert.match(String((planParallelAsk(ORIGIN, many) as { error?: string }).error), /Como mucho 12/)
+  assert.equal(planParallelAsk(ORIGIN, many.slice(0, MAX_SUBTASKS_PER_CALL)).ok, true)
 })

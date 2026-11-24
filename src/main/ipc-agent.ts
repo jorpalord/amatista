@@ -62,6 +62,7 @@ import {
   panelToChatId,
   resolveChatIdForPanel,
   resolveToolApproval,
+  findSubtaskApproval,
   answerServerRequest,
   requestHardToolApproval,
   requestRecipeRunApproval,
@@ -82,7 +83,8 @@ import {
   wireCli,
   wireCodex,
   withSettingsLock,
-  type SessionRuntimeState
+  type SessionRuntimeState,
+  type SubtaskLink
 } from './runtime-state'
 import { saveSettings } from './settings-store'
 import { runtimeAttachmentView } from './attachments'
@@ -1375,7 +1377,11 @@ export interface ConnectSessionResult {
  *  cross-window-messaging.ts, auto-conectando el panel DESTINO de
  *  send_to_window antes de correrle un turno). El handler IPC real (mas
  *  abajo) pasa a ser un wrapper delgado. */
-export async function connectSessionForWindow(chatId: string, payload: ConnectSessionPayload): Promise<ConnectSessionResult> {
+/** E3.1: conectar una sesion de SUB-TAREA (parallel_ask), sin panel: cuenta en su propio tope (MAX_CONCURRENT_SUBTASKS, lo
+ *  aplica el orquestador), no en el de los chats del usuario, y no cambia el proveedor ni el modelo sugeridos. */
+export interface ConnectSessionOptions { subtaskOf?: SubtaskLink }
+
+export async function connectSessionForWindow(chatId: string, payload: ConnectSessionPayload, options: ConnectSessionOptions = {}): Promise<ConnectSessionResult> {
     const provider = settings.providers.find(item => item.id === payload.providerId)
     if (!provider || !provider.enabled) throw new Error('Proveedor no disponible.')
     const model = provider.models.find(item => item.id === payload.modelId && item.enabled)
@@ -1412,7 +1418,7 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
       payload = { ...payload, workspace: qWorkspaceDir(), sandbox: 'read-only', chatId }
     }
 
-    if (countConnectedSessions(chatId) >= MAX_CONCURRENT_SESSIONS) {
+    if (!options.subtaskOf && countConnectedSessions(chatId) >= MAX_CONCURRENT_SESSIONS) {
       throw new Error(
         `Ya hay ${MAX_CONCURRENT_SESSIONS} chats conectados en simultaneo (el maximo actual) -- ` +
         'desconecta o cerra alguno antes de conectar uno nuevo.'
@@ -1436,6 +1442,8 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
     // hay nada que capturar ni restaurar aca.
     disconnectSession(chatId)
     const session = getSession(chatId)
+    // E3.1: antes de crear el runtime: sus aprobaciones van tambien al chat de origen desde la primera.
+    session.subtaskOf = options.subtaskOf ?? null
     // Fase 22c: se guarda el objeto COMPLETO ya validado arriba contra
     // settings.providers -- agent:send va a usar esto directo de aca en
     // adelante, sin volver a buscarlo en settings.providers en cada turno
@@ -1718,9 +1726,8 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
         // siempre async, asi que ExecuteContext.planParallelAsk
         // devuelve una Promise (a diferencia de listWindows, que sigue
         // sincrona porque nunca necesito este import). Cerrada sobre
-        // `chatId` de ESTA conexion, el ORIGEN del reparto, nunca
-        // elegible el mismo como destino (idlePanels() lo excluye
-        // explicitamente).
+        // `chatId` de ESTA conexion, el ORIGEN del reparto (E3.1: las
+        // sub-tareas corren en chats hijos nuevos, nunca en otro chat).
         planParallelAsk: async (subtasks: string[]) => {
           const { planParallelAsk } = await import('./parallel-orchestrator.js')
           return planParallelAsk(chatId, subtasks)
@@ -1732,13 +1739,14 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
         // session.currentTurnAbort, solo API) -- creado SIEMPRE por
         // runTurnForWindow() antes de bifurcar por runtime, disparado
         // por cancelSessionTurn()/disconnectSession() para los 3
-        // runtimes. Hoy el origen de parallel_ask solo puede ser API
-        // (parallel_ask no esta wireado para CLI/Codex, confirmado en
-        // el doc de diseno) asi que el comportamiento real no cambia
-        // -- deja la base lista para cuando lo este.
+        // runtimes (el pipe de los CLI usa el mismo, mcp-approval-pipe.ts).
         runParallelAsk: async (assignments: ParallelSubtaskAssignment[]) => {
-          const { runParallelAsk } = await import('./parallel-orchestrator.js')
-          return runParallelAsk(assignments, session.turnAbortSignal?.signal)
+          const { confirmApprovedPlan, formatParallelAskOutput, runParallelAsk } = await import('./parallel-orchestrator.js')
+          // E3.1: lo aprobado tiene que seguir siendo lo que hay (el chat pudo reconectarse durante la aprobacion).
+          const checked = confirmApprovedPlan(chatId, assignments)
+          if (!checked.ok) return { outcomes: [], output: '', error: checked.error }
+          const outcomes = await runParallelAsk(checked.assignments, session.turnAbortSignal?.signal)
+          return { outcomes, output: formatParallelAskOutput(outcomes) }
         },
         refresh: () => buildApiToolContext(),
         // Aprobacion unica de una corrida de receta: sin checkbox de "confiar" (ver runtime-state.ts).
@@ -1895,15 +1903,18 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
     // withSettingsLock() -- ver runtime-state.ts -- vuelve explicita la
     // atomicidad de esta lectura-modificacion-escritura frente a cualquier
     // otra que pase por la misma cola (hoy: workspace:open()).
-    await withSettingsLock(() => {
-      setSettings({
-        ...settings,
-        activeProviderId: provider.id,
-        activeModelId: model.id,
-        activeProjectPath: payload.workspace?.trim() ? session.activeWorkspace ?? undefined : settings.activeProjectPath
+    // E3.1: una sub-tarea no es "la ultima conexion del usuario": no cambia lo sugerido.
+    if (!options.subtaskOf) {
+      await withSettingsLock(() => {
+        setSettings({
+          ...settings,
+          activeProviderId: provider.id,
+          activeModelId: model.id,
+          activeProjectPath: payload.workspace?.trim() ? session.activeWorkspace ?? undefined : settings.activeProjectPath
+        })
+        saveSettings(settings)
       })
-      saveSettings(settings)
-    })
+    }
     return {
       connected: true,
       runtime: session.activeRuntime,
@@ -2013,8 +2024,14 @@ export function registerAgentIpc(): void {
     // E5.0: la regla "solo una aprobacion de tipo 'session' puede activar la confianza" la aplica main
     // (resolveToolApproval), no solo el checkbox escondido del renderer.
     const outcome = resolveToolApproval(chatId, payload.id, payload.approved, payload.trust === true)
-    if (!outcome) return { success: false }
-    return { success: true, trustIgnored: outcome.trustIgnored }
+    if (outcome) return { success: true, trustIgnored: outcome.trustIgnored }
+    // E3.1: una aprobacion de una sub-tarea de ESTE chat, mostrada en su panel. Nunca activa la confianza (ni la del
+    // origen ni la de la sub-tarea): un tilde en el panel de origen no puede leerse como confianza en otra sesion.
+    const subtaskChatId = findSubtaskApproval(chatId, payload.id)
+    if (!subtaskChatId) return { success: false }
+    const subtaskOutcome = resolveToolApproval(subtaskChatId, payload.id, payload.approved, false)
+    if (!subtaskOutcome) return { success: false }
+    return { success: true, trustIgnored: payload.trust === true }
   })
 
   ipcMain.handle('agent:toolTrust:disable', (_event, payload: { panelId: string }) => {

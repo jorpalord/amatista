@@ -160,7 +160,19 @@ export function sendToShell(channel: string, payload: Record<string, unknown>): 
  *  que sesion pertenece cada aprobacion pendiente -- mismo motivo por el
  *  que toolTrustSession (que si estaba en la lista) tiene que ser por
  *  sesion. */
+/** E3.1 (docs/_arch/evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md §3.2): una sesion de sub-tarea de parallel_ask, con su
+ *  chat de ORIGEN. Solo mientras la sub-tarea esta conectada (disconnectSession lo limpia). */
+export interface SubtaskLink {
+  originChatId: string
+  /** 1..N, en el orden del pedido. */
+  index: number
+  /** "Sub-tarea N" -- lo que se antepone a sus aprobaciones en el panel de origen. */
+  label: string
+}
+
 export interface SessionRuntimeState {
+  /** E3.1: presente = es una sesion de sub-tarea, en segundo plano, de ese chat de origen. */
+  subtaskOf: SubtaskLink | null
   codexClient: CodexClient | null
   cliRuntime: CliAgentRuntime | null
   apiRuntime: ApiAgentRuntime | null
@@ -217,9 +229,9 @@ export interface SessionRuntimeState {
   /** PIEZA 1 del fix del Hallazgo 1: señal de ocupacion UNIFICADA, fiable
    *  para los 3 runtimes (API/CLI/Codex). Seteada true al inicio de
    *  runTurnForWindow() antes de bifurcar, limpiada en su finally (cubre
-   *  exito/error/cancelacion). idlePanels() (parallel-orchestrator.ts) la
-   *  consulta en vez de currentTurnAbort. Un runtime futuro queda cubierto
-   *  sin tocar idlePanels(). */
+   *  exito/error/cancelacion). Es la señal de "ocupado" para todo el que la
+   *  necesite (antes, idlePanels() de parallel_ask; E3.1 lo quito: las
+   *  sub-tareas ya no usan chats ajenos). */
   turnInFlight: boolean
   /** PIEZA 5 del fix del Hallazgo 1: hook de cancelacion real para CLI/Codex
    *  (API usa currentTurnAbort). Registrado por dispatchTurnForWindow() en el
@@ -417,7 +429,8 @@ function createEmptySession(): SessionRuntimeState {
     currentRunDiscarded: false,
     currentOutput: null,
     pendingServerRequests: new Map(),
-    lastPcEffort: undefined
+    lastPcEffort: undefined,
+    subtaskOf: null
   }
 }
 
@@ -468,14 +481,39 @@ export function resolveChatIdForPanel(panelId: string): string {
  *  nunca (getSession() de un chat nuevo que jamas mando un mensaje) no
  *  cuenta como sesion real. */
 export const MAX_CONCURRENT_SESSIONS = 8
+/** E3.1 (decision 5 del plan, F2): tope PROPIO de sub-tareas de parallel_ask corriendo a la vez, en toda la app --
+ *  separado de las 8 sesiones del usuario (una sub-tarea nunca le quita lugar a un chat suyo). */
+export const MAX_CONCURRENT_SUBTASKS = 4
 
+/** Sesiones del USUARIO conectadas (las de sub-tarea tienen su propio tope, MAX_CONCURRENT_SUBTASKS). */
 export function countConnectedSessions(excludeChatId?: string): number {
   let count = 0
   for (const [chatId, session] of sessionRegistry) {
     if (chatId === excludeChatId) continue
-    if (session.activeRuntime) count += 1
+    if (session.activeRuntime && !session.subtaskOf) count += 1
   }
   return count
+}
+
+/** E3.1: aprobaciones de una sub-tarea que se ven en el panel de ORIGEN (tambien en el de la sub-tarea, si alguien la
+ *  abrio). Se contestan desde el origen (findSubtaskApproval). */
+const SUBTASK_FORWARDED_CHANNELS: ReadonlySet<string> = new Set(['agent:toolApproval', 'agent:toolApprovalResolved'])
+
+/** Como se ve en el origen una aprobacion de una sub-tarea: con su etiqueta, y nunca con "confiar en la sesion" (ese
+ *  tilde, en el panel de origen, se leeria como confianza en el origen). */
+function forwardedSubtaskPayload(channel: string, raw: Record<string, unknown>, childChatId: string, link: SubtaskLink): Record<string, unknown> {
+  const subtask = { chatId: childChatId, index: link.index, label: link.label }
+  if (channel !== 'agent:toolApproval') return { ...raw, subtask }
+  return { ...raw, title: `${link.label}: ${String(raw.title ?? '')}`, allowTrust: false, subtask }
+}
+
+/** E3.1: la sub-tarea (hija de `originChatId`) que tiene pendiente la aprobacion `approvalId`, o null. Solo hijas de
+ *  ESE origen: un panel nunca contesta aprobaciones de chats que no son suyos. */
+export function findSubtaskApproval(originChatId: string, approvalId: string): string | null {
+  for (const [chatId, session] of sessionRegistry) {
+    if (session.subtaskOf?.originChatId === originChatId && session.pendingToolApprovals.has(approvalId)) return chatId
+  }
+  return null
 }
 
 /**
@@ -517,6 +555,18 @@ const EVENT_LOG_MAX = 500
 let lastEventSeq = 0
 
 export function sendToChatWindow(chatId: string, channel: string, rawPayload: Record<string, unknown>): void {
+  deliverToChatWindow(chatId, channel, rawPayload)
+  // E3.1: las aprobaciones de una sub-tarea en segundo plano tambien van al chat de ORIGEN (que tiene panel).
+  const link = sessionRegistry.get(chatId)?.subtaskOf
+  if (link && SUBTASK_FORWARDED_CHANNELS.has(channel) && sessionRegistry.has(link.originChatId)) {
+    deliverToChatWindow(link.originChatId, channel, forwardedSubtaskPayload(channel, rawPayload, chatId, link), true)
+  }
+}
+
+/** `forwarded`: copia de un evento de una sub-tarea para el panel de su origen. Solo va a ese panel (o a su eventLog):
+ *  el telefono, el registro de la ejecucion y los pasos del turno ya lo tienen en el chat de la sub-tarea, donde se
+ *  contesta (el telefono ve los chats hijos con su `parentChatId`). */
+function deliverToChatWindow(chatId: string, channel: string, rawPayload: Record<string, unknown>, forwarded = false): void {
   const session = sessionRegistry.get(chatId)
   // E1.5: TODOS los eventos de sesion llevan su chat (`chatId`) y su numero (`eventSeq`), y los avisos de sistema que
   // el evento agrega al chat quedan guardados por main antes de salir (`noticeIds`, ver eventSystemNotices()).
@@ -531,8 +581,8 @@ export function sendToChatWindow(chatId: string, channel: string, rawPayload: Re
   }
   // Acceso remoto F0 (docs/_experiments/remote-control/CONTRACT.md §3): copia FILTRADA a los observadores remotos
   // y al anillo con secuencia. No toca visiblePanelId ni el eventLog: lo de abajo sigue exactamente igual.
-  try { fanOutToRemote(chatId, channel, payload) } catch { /* el telefono nunca rompe ni demora un turno */ }
-  if (session) {
+  if (!forwarded) try { fanOutToRemote(chatId, channel, payload) } catch { /* el telefono nunca rompe ni demora un turno */ }
+  if (session && !forwarded) {
     collectTurnStep(session, channel, payload)
     // E2.2 (contrato E2 §4.2): herramientas, cambios y errores al registro de la ejecucion en curso. Mismo criterio que
     // fanOutToRemote: nunca rompe ni demora el flujo.
@@ -662,9 +712,22 @@ export function attachPanelToChat(panelId: string, chatId: string): ChatAttachSn
           activeTool: session.currentToolRunning
         }
       : null,
-    pendingApprovals: [...session.pendingToolApprovals.entries()].map(([id, pending]) => ({
-      id, title: pending.title, detail: pending.detail, allowTrust: pending.allowTrust, kind: pending.kind
-    })),
+    pendingApprovals: [
+      ...[...session.pendingToolApprovals.entries()].map(([id, pending]) => ({
+        id, title: pending.title, detail: pending.detail, allowTrust: pending.allowTrust, kind: pending.kind
+      })),
+      // E3.1: las de sus sub-tareas en segundo plano, como se ven en el origen.
+      ...[...sessionRegistry.entries()]
+        .filter(([, child]) => child.subtaskOf?.originChatId === chatId)
+        .flatMap(([childChatId, child]) => [...child.pendingToolApprovals.entries()].map(([id, pending]) => ({
+          id,
+          title: `${child.subtaskOf!.label}: ${pending.title}`,
+          detail: pending.detail,
+          allowTrust: false,
+          kind: pending.kind,
+          subtask: { chatId: childChatId, index: child.subtaskOf!.index, label: child.subtaskOf!.label }
+        })))
+    ],
     // Solo los campos de la foto (E1.5): `requestedAt` es interno (E2.4, espera de la decision).
     pendingServerRequest: serverRequests.length > 0
       ? (({ requestId, method, params }) => ({ requestId, method, params }))(serverRequests[serverRequests.length - 1])
@@ -1284,6 +1347,8 @@ function rejectAllPendingApprovals(session: SessionRuntimeState, chatId: string,
     // E2.4: anulada (nadie la decidio): el turno se cancelo o la sesion se desconecto.
     recordApprovalDecided(chatId, { approvalId: id, kind: pending.kind, title: pending.title, decision: 'cancelada', origin: 'sistema', reason, waitedMs: waitedSince(pending.requestedAt) })
     noteResolvedApproval(chatId, id, 'cancelada', 'sistema')
+    // E3.1: el dialogo se cierra donde se este mostrando (el chat, y el de origen si es una sub-tarea).
+    sendToChatWindow(chatId, 'agent:toolApprovalResolved', { id, approved: false, origin: 'sistema' })
   }
   session.pendingToolApprovals.clear()
 }
@@ -1460,6 +1525,9 @@ export function disconnectSession(chatId: string): void {
     session.turnAbortSignal = null
     rejectAllPendingApprovals(session, chatId, 'desconexion')
     cancelPendingServerRequests(chatId, 'desconexion')
+    // E3.1: despues de rechazar sus pendientes (el aviso de "resuelta" todavia llega al origen): desconectada, una
+    // sub-tarea vuelve a ser un chat comun (si el usuario la reconecta, es una sesion suya).
+    session.subtaskOf = null
     if (session.toolTrustSession) setSessionToolTrust(chatId, false)
     // Fix estructural (docs/_arch/verify_session_flags_survive_disconnect_design.md,
     // ya aprobado): computerUseActive/browserControlActive DEJAN de

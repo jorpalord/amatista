@@ -1,9 +1,9 @@
 # CONTRACT — Etapa 3: paralelismo aislado e integración
 
-> **Estado:** en implementación — `E3.0` hecho (correcciones previas, 2026-11-11); el resto espera la decisión F2. Base del diseño: Amatista 0.16.0, `master` @ `6a06a35`.
+> **Estado:** en implementación — `E3.0` hecho (correcciones previas, 2026-11-11). **F2 decidida** (decisiones 5 a 7 del plan, el usuario aceptó las recomendaciones el 2026-11-23) y **`E3.1` hecho** en la rama `experiment/amatista-cubic` (2026-11-23): las sub-tareas de `parallel_ask` corren en chats hijos, en segundo plano (§3.2). Sigue `E3.2`. Base del diseño: Amatista 0.16.0, `master` @ `6a06a35`.
 > **Ruta:** [`RUTA_EVOLUCION_AMATISTA.md`](../RUTA_EVOLUCION_AMATISTA.md), etapa 3. **Plan:** [`PLAN.md`](PLAN.md).
 > **Depende de:** etapa 1 (identidad por `chatId`, persistencia desde el motor) y etapa 2 (tareas, ejecuciones, comprobaciones). **Requiere decidir F2** (orquestación hacia sesiones en segundo plano, `docs/_arch/PENDING.md`).
-> Nota de nombres: desde F0, `sessionRegistry` se indexa por `chatId`; los campos que todavía se llaman `panelId` (por ejemplo `ParallelSubtaskAssignment.panelId`) guardan un `chatId` (`runtime-state.ts:278-286`, `tests/regression/parallel-ask-identity.test.ts:79`).
+> Nota de nombres: desde F0, `sessionRegistry` se indexa por `chatId`. Desde E3.1, `ParallelSubtaskAssignment` ya no tiene `panelId`: lleva `originChatId` (el chat de origen) y cada sub-tarea crea su chat. El pipe de los CLI sigue llamando `panelId` al chat de origen del pedido.
 
 ## 1. Objetivo
 
@@ -11,7 +11,9 @@ Que varios modelos trabajen a la vez sobre partes de una misma tarea, cada uno a
 
 ## 2. Estado actual verificado
 
-### 2.1 `parallel_ask` hoy
+### 2.1 `parallel_ask` antes de E3.1
+
+> Estado al diseñar la etapa (2026-11-11). E3.1 reemplazó el reparto entre chats visibles por chats hijos en segundo plano (§3.2); se deja como registro de lo que se cambió.
 
 - **Reparto plano por turnos:** cada sub-tarea va, en round-robin, a un chat **ya conectado, inactivo y visible** distinto del origen (`parallel-orchestrator.ts:77-95`, `:126-127`). No crea chats ni sesiones.
 - **Tope real:** el destino debe estar en un panel visible y la interfaz admite 4 paneles (`App.tsx:322`), así que hay como máximo **3 destinos**. `MAX_CONCURRENT_SESSIONS = 8` solo se aplica al conectar (`runtime-state.ts:395`; `ipc-agent.ts:993-998`).
@@ -75,9 +77,9 @@ interface ParallelPlan {
 - **La aprobación se ata al plan, no a lo que reenvíe el modelo:** main guarda `ParallelPlan` y la aprobación cubre exactamente `planId` + `contentHash`. El camino CLI manda solo `planId` (corrige H2). Cualquier diferencia → rechazo.
 - La aprobación sigue siendo incondicional (`ctx.confirm`, hoy `tool-registry.ts:3602-3637`) y muestra el grafo completo: nodos, dependencias, destino, aislamiento y tiempo máximo.
 
-### 3.2 Sesiones de sub-tarea (requiere decidir F2)
+### 3.2 Sesiones de sub-tarea (F2 decidida; hecho en E3.1)
 
-Hoy las sub-tareas se "prestan" a chats visibles del usuario. Para esta etapa se propone que **main cree sesiones dedicadas**:
+Antes, las sub-tareas se "prestaban" a chats visibles del usuario. Se propuso que **main cree sesiones dedicadas** (lo que sigue es la propuesta; lo construido, al final de la sección):
 
 - Cada nodo crea un chat hijo (`parent_chat_id` = chat de origen) con el pedido persistido como mensaje de usuario por main (requiere E1).
 - Esas sesiones corren en segundo plano: no ocupan paneles y se pueden abrir para mirar.
@@ -85,6 +87,17 @@ Hoy las sub-tareas se "prestan" a chats visibles del usuario. Para esta etapa se
   1. **Aprobación:** las aprobaciones de una sub-tarea se muestran en el chat de **origen** (que tiene panel), con la etiqueta del nodo. Si el origen tampoco está visible, quedan pendientes en el aviso fijo de la ventana (mismo patrón que la confirmación de emparejamiento).
   2. **Entrega de resultados:** por la persistencia desde el motor (E1), no por `chat:incomingMessage`.
   3. **Tope:** contador propio de sub-tareas (propuesta: 4 en paralelo), separado de las 8 sesiones del usuario.
+
+**Lo construido en E3.1** (decisión 5 = las 3 respuestas de arriba; `parallel-orchestrator.ts`, `runtime-state.ts`, `ipc-agent.ts`):
+
+- **Un chat hijo por sub-tarea**, `sub_<uuid>`, título `Sub-tarea N · <primeros 50 caracteres>`, `parent_chat_id` = origen. Main lo crea antes del turno, guarda el pedido (marcado con el título del origen, E1.4) y la respuesta. Aparece anidado bajo el origen en la barra lateral (`chats:changed`) y se puede abrir mientras corre.
+- **Con qué corre:** el proveedor, el modelo y la carpeta del origen. El sandbox es el del origen pero **nunca "Acceso completo"** (se topa a `workspace-write`: cada escritura pide aprobación; decisión 7 aplicada desde ya a todas las sub-tareas). Elegir el modelo de cada nodo llega con el plan (E3.2). DeepSeek PWA y Codex no corren como origen (el primero necesita su vista; el segundo no tiene `parallel_ask`).
+- **Tope:** `MAX_CONCURRENT_SUBTASKS = 4` en toda la app; las demás esperan su lugar sin sondeo. No cuentan en las 8 sesiones del usuario ni cambian el proveedor o el modelo sugeridos. Hasta 12 sub-tareas por llamada.
+- **Aprobaciones en el origen:** cada una se ve en el panel del origen con "Sub-tarea N: …", sin "confiar", y se contesta desde ahí (solo el panel de **ese** origen). En el panel aparece una cola: varias a la vez no se pisan. Si el origen no está a la vista, quedan en su chat (al abrirlo, la foto las trae) y el chat figura trabajando en segundo plano; el aviso fijo de la ventana no se hizo (`PENDING.md`). El teléfono ve el chat hijo (con su `parentChatId`) y la contesta ahí, con las reglas de E5.5.
+- **Entrega:** sincrónica, como resultado de la herramienta del turno que la llamó, con el chat donde quedó cada una (decisión 5: por la persistencia, nunca `chat:incomingMessage`).
+- **Al terminar:** la sesión de la sub-tarea se desconecta; si nadie la mira, su estado vivo se descarta. El chat queda.
+- **Lo aprobado es lo que corre:** entre la aprobación y el arranque, main vuelve a planificar con los mismos textos y corre solo si el proveedor, el modelo, la carpeta, los permisos y el origen coinciden con lo aprobado (`confirmApprovedPlan`). Del pipe de los CLI se toman solo los textos (parte de H2; atar la aprobación a `planId` + hash sigue siendo E3.2).
+- **Un chat hijo nunca orquesta** (`isPrincipalChat` es `false` si tiene padre). Cancelar el origen cancela las que corren y las que esperan no arrancan.
 
 ### 3.3 Aislamiento
 
@@ -128,7 +141,7 @@ Hoy las sub-tareas se "prestan" a chats visibles del usuario. Para esta etapa se
 | Id | Alcance | Prueba específica |
 |---|---|---|
 | E3.0 | Correcciones previas: H3 (comprobar "chat principal" también al ejecutar), H4 (descripción MCP), H5 (timeout de Codex: cortar o marcar `interrumpido`), H6 (cascada de cancelación en `send_to_window`), H8 (pruebas que faltan). H1 se corrige en E1.1 (**hecho**; H4 ya estaba en E3.0a) | Una prueba por hallazgo, en rojo antes y en verde después |
-| E3.1 | Decisión F2 y sesiones de sub-tarea en segundo plano | Una sub-tarea corre sin panel, su pedido y su respuesta quedan persistidos, la aprobación aparece en el origen |
+| E3.1 | Decisión F2 y sesiones de sub-tarea en segundo plano (**hecho**, 2026-11-23) | Una sub-tarea corre sin panel, su pedido y su respuesta quedan persistidos, la aprobación aparece en el origen |
 | E3.2 | `ParallelPlan`: validación (ciclos), guardado en main, aprobación atada a `planId` + hash, también por el pipe CLI | Plan con ciclo rechazado; plan alterado por el pipe rechazado |
 | E3.3 | Despachador con dependencias, estados, tope y tiempo por nodo | Grafo de 4 nodos con una dependencia fallida: los independientes terminan, el dependiente queda `bloqueado` |
 | E3.4 | Worktrees: crear, conectar la sesión del nodo, limpiar | Repo temporal: 2 implementadores en paralelo sin tocar el checkout principal |
@@ -136,11 +149,11 @@ Hoy las sub-tareas se "prestan" a chats visibles del usuario. Para esta etapa se
 
 ## 6. Decisiones abiertas
 
-1. **F2:** ¿se aprueban las respuestas de §3.2 (aprobaciones en el origen, entrega por persistencia, tope propio de 4)?
-2. **Cambios sin commitear del usuario al crear worktrees:** (a) exigir árbol limpio, (b) partir de `HEAD` e ignorarlos avisando, o (c) copiarlos al worktree. Recomendación: (a) por defecto, con (b) como opción explícita.
-3. **Sandbox de implementadores CLI en worktrees:** en "Acceso completo" los CLI no están confinados. ¿Se fuerza `workspace-write` para los nodos de implementación, o se acepta el riesgo?
-4. **Codex como destino:** el timeout de 120 s y la cancelación destructiva lo hacen frágil. ¿Se lo admite como nodo desde el principio o después de E3.0?
-5. **Quién elige el modelo de cada nodo:** el humano en el plan (recomendado para empezar) o una política suya de reparto (etapa 4).
+1. **F2:** ¿se aprueban las respuestas de §3.2 (aprobaciones en el origen, entrega por persistencia, tope propio de 4)? — **Decidido: sí** (2026-11-23, hecho en E3.1).
+2. **Cambios sin commitear del usuario al crear worktrees:** (a) exigir árbol limpio, (b) partir de `HEAD` e ignorarlos avisando, o (c) copiarlos al worktree. Recomendación: (a) por defecto, con (b) como opción explícita. — **Decidido: (a), exigir árbol limpio** (2026-11-23; se aplica en E3.4).
+3. **Sandbox de implementadores CLI en worktrees:** en "Acceso completo" los CLI no están confinados. ¿Se fuerza `workspace-write` para los nodos de implementación, o se acepta el riesgo? — **Decidido: se fuerza `workspace-write`** (2026-11-23). E3.1 ya lo aplica a toda sub-tarea.
+4. **Codex como destino:** el timeout de 120 s y la cancelación destructiva lo hacen frágil. ¿Se lo admite como nodo desde el principio o después de E3.0? — **Admitido** (2026-11-23; E3.0 ya corrigió el timeout, H5). En E3.1 ningún nodo es Codex: cada sub-tarea usa el modelo del origen, y Codex no llama a `parallel_ask`.
+5. **Quién elige el modelo de cada nodo:** el humano en el plan (recomendado para empezar) o una política suya de reparto (etapa 4). — **Decidido: el humano, en el plan** (2026-11-23; llega con E3.2).
 
 ## 7. Fuera de alcance
 

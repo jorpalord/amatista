@@ -48,7 +48,7 @@ No hay automatización web ni scraping de `chatgpt.com`/`claude.ai`/`gemini.goog
 ## Orquestación multi-panel
 
 - `list_windows` / `send_to_window`: un panel puede enviarle un turno completo a otro panel y esperar el resultado.
-- `parallel_ask`: fan-out/fan-in real — reparte sub-tareas entre paneles idle ya conectados (nunca abre paneles nuevos), corre en paralelo real entre paneles distintos, en secuencia dentro de un mismo panel; guard de identidad completa (chat/workspace/proveedor/modelo) revalidado justo antes de despachar cada sub-tarea, para que una reconexión durante la aprobación humana no la despache contra un destino distinto del aprobado.
+- `parallel_ask`: fan-out/fan-in real — cada sub-tarea (hasta 12) corre en un **chat hijo nuevo, en segundo plano**, sin ocupar paneles: con el modelo y la carpeta del chat de origen, nunca en "Acceso completo", hasta 4 a la vez. Sus aprobaciones aparecen en el panel de origen (en cola, con el número de la sub-tarea); el pedido y la respuesta quedan en el chat hijo, anidado bajo el origen en la barra lateral. Si el origen cambia de proveedor, modelo, carpeta o permisos durante la aprobación humana, no corre ninguna (en la rama `experiment/amatista-cubic`, E3.1).
 - **Orquestación por suscripción**: `send_to_window`/`parallel_ask` disponibles también como ORIGEN desde paneles conectados por CLI (Claude Code CLI/Antigravity CLI), no solo como destino — vía el mismo servidor MCP propio que ya expone LSP a esos runtimes, con el gate de "panel principal" re-verificado siempre del lado de `main`, nunca confiando en lo que declare el proceso CLI hijo.
 
 ## Herramientas del agente
