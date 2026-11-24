@@ -7468,6 +7468,125 @@ Capturas: [aprobar un archivo desde el teléfono](../_experiments/remote-control
 
 Archivos: `src/shared/types.ts`, `src/main/runtime-state.ts`, `src/main/tool-registry.ts`, `src/main/ipc-agent.ts`, `src/main/remote-control.ts`, `src/main/remote-server.ts`, `src/main/remote-observers.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/renderer/src/App.tsx`, `tests/regression/remote-approvals.test.ts` (nuevo); Android: `RemoteSession.kt`, `MainActivity.kt`, `app/build.gradle.kts`.
 
+## E5.6 — Procedimientos de Windows verificables y su inicio remoto (rama experiment/amatista-cubic)
+
+Quinto incremento del bloque 5 y último de la etapa (`docs/_arch/evolucion/PLAN.md`), en la rama `experiment/amatista-cubic`. Contrato: `evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md` §3.3, §3.5 y §4. Pruebas del contrato: **un procedimiento cuyo `verify` falla queda sin completar; un cambio de ventana provoca una nueva resolución**.
+
+**Decisiones del usuario (contrato E5 §5, 2026-11-23):**
+- **3 (recetas desde el teléfono):** la corrida de un procedimiento **remoto** que solo edita archivos del workspace se puede aprobar desde el teléfono. Es lo mismo que el teléfono ya aprobaba de a una en E5.5. Las demás corridas de recetas siguen solo-rechazar.
+- **5 (clave de las recetas):** se protege con `safeStorage` antes de permitir iniciar procedimientos desde el teléfono.
+
+**Hallazgo que cambió el diseño:** después de aprobar un clic en el diálogo de Amatista, la ventana al frente es **Amatista**. `mouse_click`/`keyboard_type` con `description` resolvían el control "en la ventana en primer plano" recién después de aprobar, así que buscaban en Amatista y no en la app que se quería tocar. Pasaba desde la Familia A.
+
+**Contrato:**
+- **Procedimiento = receta con `procedure`** (`composed-tools.ts`): `{preconditions, scope: {apps, windows?}, verify, verifyWaitSeconds, remote}`.
+  - Se crea con `propose_composed_tool` (parámetro `procedure`, JSON). La aprobación de creación es dura, como siempre; el diálogo muestra las precondiciones, el alcance, las comprobaciones y si se puede iniciar desde el teléfono.
+  - Se guarda con sus valores por defecto explícitos y **entra en la firma**: marcarlo a mano como remoto lo invalida.
+  - No se anida en otra receta: sus comprobaciones no correrían.
+- **Comprobaciones** (`procedure-checks.ts`). Las declara el procedimiento y las evalúa Amatista, nunca el modelo; todas son de solo lectura.
+  - `process-running`: tasklist.
+  - `window-exists`: el helper, `list_windows`.
+  - `uia-value`: el helper, `get_value` (ValuePattern, Toggle o selección; nunca un campo de contraseña).
+  - `file-exists`.
+  - Cada una da `ok`, `fail` (se pudo mirar y no se cumple) o `error` (no se pudo mirar).
+  - Como plantilla, solo `{{input.X}}`.
+- **Corrida:**
+  1. Precondiciones: si alguna no da `ok`, **NO INICIADO**. No se lee ni se pide nada.
+  2. La corrida de siempre: lectura, plan congelado, una aprobación y acciones. En cada paso viaja el alcance.
+  3. `verify`, reintentando cada 0,5 s hasta `verifyWaitSeconds` (máximo 60). El resultado:
+     - **COMPLETADO** si todas se cumplen;
+     - **FALLIDO** si alguna no se cumple, o si falló una acción;
+     - **PENDIENTE DE COMPROBAR** si no se pudo mirar, o si se canceló mientras comprobaba;
+     - **CANCELADO** si se canceló a mitad de las acciones.
+  "Completado" nunca sale de haber hecho los pasos. El resultado queda en el registro de la ejecución (`procedure_result`).
+- **Alcance:**
+  - `open_app`/`close_app` solo con apps de `scope.apps`. Un clic o tipeo, solo si el proceso del objetivo resuelto está en `apps` y, si se declararon, su título contiene alguna de `windows`.
+  - Se comprueba **antes** de pedir la aprobación.
+  - En un procedimiento: sin `mouse_move` ni coordenadas, y Windows solo con `scope.apps` declarado.
+  - `remote: true` solo si `apply` edita archivos del workspace (`write_file`, `apply_patch`, `revert_file`), también en las recetas hijas.
+- **Objetivo aprobado** (para todo `mouse_click`/`keyboard_type` con `description`, en procedimientos y fuera de ellos; camino API y pipe de los CLI):
+  1. El objetivo se resuelve **antes** de pedir la aprobación: en la ventana `window` (parámetro nuevo, fragmento del título) o en la que esté al frente. Si no hay uno único, no se pregunta nada.
+  2. Nunca una ventana de Amatista ni el diálogo de UAC.
+  3. La aprobación muestra el control, la ventana y el proceso.
+  4. Al actuar, el helper vuelve a resolver el control **dentro de esa ventana**:
+     - mismo handle y mismo proceso;
+     - un único control con el mismo AutomationId, nombre y tipo;
+     - trae la ventana al frente.
+     Recién ahí actúa. Si algo cambió, `target_changed` y **no actúa sobre ningún otro objetivo**.
+  5. Al escribir, cada carácter va solo si esa ventana sigue al frente.
+- **Desde el teléfono:**
+  - **Rutas:** el contrato decía `/api/v1/procedures/:name/run`. Pasaron a ser por chat, porque los procedimientos viven en el workspace y las aprobaciones son del chat.
+    - `GET /api/v1/chats/:chatId/procedures`: solo con control; sin firma. Devuelve los remotos y válidos hoy, en texto legible y sin rutas ni secretos, la ejecución en curso y los últimos 10 resultados.
+    - `POST /api/v1/chats/:chatId/procedures/:name/run {inputs, clientRequestId}`: con firma; cuerpo de hasta 16 KB; comparte el límite de 20 pedidos de control por minuto.
+  - **Cómo corre:** en main, **sin modelo** (`startProcedureFromMain`), en un chat conectado y libre, con exactamente sus inputs.
+    - Mismo ciclo de vida que un turno: `turnInFlight`, una ejecución con id, y `run/started` con `source: 'phone'`. La PC lo trata como propio: muestra Detener, y se cancela con el `runId` de E5.2.
+    - Las aprobaciones son las de siempre, en ese chat.
+    - En el chat quedan dos avisos: que empezó y cómo terminó.
+  - **Repetidos:** idempotente por `clientRequestId`, como un mensaje.
+  - **Auditoría:** `remote-procedure` registra los **nombres** de los inputs, nunca sus valores.
+- **Clave de firma** (decisión 5):
+  - Cifrada con `safeStorage` en `composed-tools.key.enc`. La de texto plano se migra: es la misma clave, así que las recetas siguen valiendo.
+  - La copia en texto plano se borra solo con la clave maestra ya en disco (E1.8).
+  - Una clave cifrada ilegible no verifica ninguna receta (falla cerrada). Proponer una nueva la aparta (nunca la borra) y crea otra.
+- **App de Android** (`0.6.0-e56`), con control, botón **Procedimientos** en el chat:
+  - cada uno con "Queda completado si: …", su detalle (precondiciones, pasos, espera), sus datos e **Iniciar en la PC**;
+  - las aprobaciones del chat;
+  - **Detener en la PC**;
+  - los últimos resultados con sus comprobaciones;
+  - una respuesta perdida se reintenta con el mismo id.
+- **Invariantes que no cambian** (E5 §3.6):
+  - las duras nunca se aprueban desde el teléfono;
+  - la confianza de sesión nunca se activa por la red;
+  - el teléfono nunca arma el control de escritorio ni el navegador;
+  - un procedimiento remoto no toca Windows: solo lo mira.
+
+**Encontrado durante la implementación y la prueba:**
+- **Al aprobar un clic, la ventana al frente es Amatista** (ver el hallazgo de arriba): corregido con el objetivo aprobado, también fuera de los procedimientos.
+- **En el teléfono, el resultado de una corrida quedaba fuera de la pantalla:** la lista de resultados va debajo de las tarjetas. Ahora cada tarjeta muestra su último resultado ("Último: Completado — …") junto a **Iniciar en la PC**.
+- **Del kit de prueba:**
+  - el botón Detener de la PC es un ícono (título "Detener generacion"), no un texto;
+  - la búsqueda de una tarjeta que estaba arriba en la lista ahora sube antes de bajar;
+  - la mutación "la lista sale sin limpiar" era equivalente: la pasada final (`scrubDeep`) limpia igual, aun con las raíces vacías. Rehecha sacando también esa pasada, se detecta.
+- **Fuera de E5.6, en el README:** decía que el teléfono "todavía no permite mandar ni aprobar nada", falso desde E5.3. Se sacó.
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas | `tests/regression/windows-procedures.test.ts` (11) con las herramientas reales y un helper de UI Automation FALSO (`tests/regression/_support/fake-flaui-helper.cjs`, el mismo protocolo sobre ventanas simuladas que la prueba cambia mientras el diálogo de aprobación está abierto): <br>• **prueba del contrato 1:** `verify` que no se cumple → FALLIDO aunque la acción se hizo; que se cumple → COMPLETADO; queda en el registro; <br>• **prueba del contrato 2:** entre la aprobación y el clic, la ventana cerrada y reabierta, reemplazada por otro proceso, el control cambiado o que ya no está, o no se puede traer al frente → `target_changed` y ningún clic; con otra ventana al frente, se trae la aprobada y el clic va ahí; <br>• formato (sin verify, remoto con comandos, coordenadas, `mouse_move`, app fuera del alcance, plantillas de pasos, anidado), creación y firma, `verify` que espera, precondiciones (tasklist real), PENDIENTE DE COMPROBAR, sin objetivo único no se pregunta, nunca Amatista, tipeo que se corta, procedimiento con Windows completo y fuera del alcance, la clave de firma. <br>`tests/regression/remote-procedures.test.ts` (10) con el servidor real: permisos, lista sin rutas ni secretos, iniciar de punta a punta con la aprobación desde el teléfono, FALLIDO, las demás corridas solo-rechazar, idempotencia, rechazos, cancelar con `runId`, frecuencia, revocado y auditoría. <br>**45 mutaciones de las reglas: 44 detectadas. La otra era equivalente (la pasada final limpia igual); rehecha sin esa pasada, se detecta.** <br>Las de E5.5 (`remote-approvals` 9/9, con la prueba de la lista blanca ampliada a la marca de la corrida remota), recetas (`composed-tools-cli-pipe` 10/10) y aprobaciones (`approval-trust` 6/6, `approval-decisions` 6/6), sin cambios |
+| 2 | Helper real | **5/5**, con el helper compilado de este cambio (`dotnet publish` sin red, desde la caché local) sobre 2 ventanas de prueba propias (WinForms) y con el OK del usuario: <br>• `list_windows` ve las dos con su proceso; <br>• `get_value` lee el campo sin actuar; <br>• `resolve` da la ventana, el proceso y el control; <br>• **la ventana A, cerrada y reabierta con el mismo título entre la resolución y el clic: `target_changed window_closed`, ningún clic**; <br>• con el objetivo nuevo, el helper la trae al frente y el clic llega ahí: su campo pasa a "Clic recibido" y la otra ventana no recibe nada. <br>Un solo clic real; nada con el teclado. Al terminar, 0 ventanas y 0 procesos de la prueba |
+| 3 | App real y APK real | **23/23**: Amatista real (storage aislado, sin acceso a cuentas, procedimientos firmados por la semilla con la clave en texto plano) y el APK real en un emulador sin ventana (Android 14). Detalle abajo |
+| 4 | No-regresión | E2E de E5.5, E5.4, E5.3 y E5.2 con el APK nuevo: **19/19**, **27/27**, **25/25** y **21/21**. Suite 429/429 en 3 de 3 corridas. Typecheck y build limpios. Con el build final, en la app real: VZ3 18/18, VZ2 36/36, VZ1 34/34, Q1 31/31 y Q2 20/20. Ningún log con Codex ni Claude |
+
+**Prueba en la app real:**
+
+- **Emparejar y dar control:** el QR real y los mismos 6 dígitos. El consentimiento y el pedido de control dicen que se pueden iniciar los procedimientos marcados como remotos.
+- **Antes:** la clave de firma estaba en texto plano (la semilla, como una instalación anterior a E5.6).
+- **Lista:** el teléfono ve solo los 4 remotos (ni el que no es remoto ni la receta común), cada uno con "Queda completado si: …", sin la ruta del workspace.
+- **Iniciar con un dato** (`escribir_nota`): HTTP 200 con el id de la ejecución.
+  - La PC lo trata como un turno propio (Detener) y muestra su diálogo "Correr herramienta: escribir_nota -- 1 accion(es)".
+  - El teléfono muestra la misma aprobación con **Aprobar**: es una receta, remota y que solo edita.
+  - Aprobar: 200. El diálogo de la PC se cierra solo.
+  - El archivo tiene el texto del teléfono, y COMPLETADO lo decidió la comprobación.
+  - El chat de la PC muestra que empezó y cómo terminó, con ✓ por comprobación, y las líneas "📱 … inició el procedimiento «escribir_nota» en «Remoto»" y "aprobó «Correr herramienta: …»".
+- **FALLIDO:** `falla_verify` escribió su archivo, pero su comprobación no se cumple: "Último: Fallido — una comprobacion de despues no se cumple (5 intento(s) en 2 s)".
+- **Respuesta perdida:** el reintento usa el mismo `clientRequestId` y la PC devuelve la misma ejecución (duplicado). Corrió una sola vez: un solo aviso de inicio en la PC.
+- **Detener mientras comprueba:** `espera_cancelable` ya había escrito su archivo. Detener desde el teléfono da "Pendiente de comprobar — se cancelo mientras se comprobaba el resultado", nunca completado.
+- **La clave de firma:** la app real, con el DPAPI de verdad, la migró. Quedó solo `composed-tools.key.enc`, y las recetas firmadas con la de antes siguieron valiendo (todo lo de arriba corrió).
+- **Auditoría:** 4 iniciados y 1 repetido, cada uno con su chat y su procedimiento; el nombre del dato, nunca su valor.
+- **Revocar:** el teléfono queda afuera.
+- Ningún log con Codex ni Claude. Al terminar, 0 procesos (app de prueba, emulador y adb).
+- Llegar al 23/23 llevó 3 corridas. Las 2 primeras fallaron por el guion: el botón Detener es un ícono, el resultado quedaba fuera de la pantalla (eso se mejoró en la app), y no se encontraba una tarjeta que estaba arriba en la lista.
+
+Capturas: [aprobar la corrida desde el teléfono](../_experiments/remote-control/assets/e56-telefono-aprobar-la-corrida.png) · [el resultado en la tarjeta](../_experiments/remote-control/assets/e56-telefono-procedimientos.png) · [los avisos en el chat de la PC](../_experiments/remote-control/assets/e56-pc-avisos-del-procedimiento.png).
+
+**No verificado:**
+- **Un teléfono físico** (E5.1, con la guía; Parte F para esto).
+- **Un procedimiento con pasos de Windows creado por un modelo real** y corrido en la PC: el ejecutor se probó con el helper falso, y el helper real por separado (punto 2).
+- **El helper real dentro de la app** (Amatista con Familia A armada): el helper se probó solo, con el mismo protocolo que usa la app.
+- **Los CLI** (Claude, Antigravity): `window` en `mouse_click`/`keyboard_type` llega por el pipe, con la misma resolución previa; no se corrió un CLI real.
+
+Archivos: `resources/flaui-helper/Program.cs`, `src/main/flaui-client.ts`, `src/main/computer-use-actions.ts`, `src/main/composed-tools.ts`, `src/main/procedure-checks.ts` (nuevo), `src/main/tool-registry.ts`, `src/main/mcp-approval-pipe.ts`, `src/main/mcp-lsp-server.ts`, `src/main/runtime-state.ts`, `src/main/ipc-agent.ts`, `src/main/remote-control.ts`, `src/main/remote-server.ts`, `src/renderer/src/App.tsx`, `tests/regression/windows-procedures.test.ts`, `tests/regression/remote-procedures.test.ts`, `tests/regression/_support/fake-flaui-helper.cjs` (nuevos), `tests/regression/remote-approvals.test.ts`; Android: `RemoteSession.kt`, `MainActivity.kt`, `app/build.gradle.kts`.
+
 ## Espacio cúbico (rama experiment/amatista-cubic)
 
 Rama experimental `experiment/amatista-cubic`, creada desde `master` en `d3b49c7` (con `dc6f369`, 0.17.0, integrado en `4ed62d5`). Diseño vigente: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` (decisiones D1–D7 en §1, incrementos en §5, aceptación en §6); el contrato del experimento es `docs/_experiments/cubic-interface/CONTRACT.md`. Cada subsección fija las interfaces y las invariantes de una etapa; **el detalle de cada verificación está en el doc de su etapa** (`docs/_experiments/cubic-interface/<ETAPA>.md`). Lo abierto de la rama está en PENDING.md ("Espacio cúbico").

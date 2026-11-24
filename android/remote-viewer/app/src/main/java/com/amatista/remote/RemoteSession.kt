@@ -65,6 +65,17 @@ data class ApprovalView(val id: String, val source: String, val kind: String, va
 
 /** E5.4: un criterio con su procedimiento ya en texto (comando, diagnosticos o instrucciones, limpios en la PC). */
 data class CriterionView(val id: String, val text: String, val required: Boolean, val procedure: String)
+// E5.6: procedimientos de Windows verificables de un chat (solo los marcados remotos) y sus ultimos resultados.
+data class ProcedureView(val name: String, val description: String, val inputs: List<Pair<String, String>>, val preconditions: List<String>,
+                         val verify: List<String>, val actions: List<String>, val verifyWaitSeconds: Int)
+data class ProcedureCheckInfo(val phase: String, val label: String, val outcome: String, val detail: String)
+data class ProcedureRunInfo(val runId: String, val name: String, val status: String, val reason: String, val startedAt: String, val endedAt: String,
+                            val actionsDone: Int, val actionsTotal: Int, val checks: List<ProcedureCheckInfo>)
+data class ProceduresState(val connected: Boolean, val runningRunId: String?, val procedures: List<ProcedureView>, val runs: List<ProcedureRunInfo>)
+/** Un pedido de iniciar: el `clientRequestId` se crea UNA vez; si no se supo la respuesta, reintentar lo reusa y la PC no
+ *  corre el procedimiento dos veces. */
+data class ProcedureRequest(val chatId: String, val name: String, val inputs: Map<String, String>, val clientRequestId: String,
+                            val sending: Boolean = true, val unknown: Boolean = false)
 /** E5.4: una ejecucion de la tarea: cambios (archivos relativos al workspace) y resultados (consumo, errores, notas). */
 data class RunView(
     val id: String, val lifecycle: String, val startedAt: String, val endedAt: String?, val engine: String, val usage: String, val tools: String,
@@ -135,6 +146,11 @@ object RemoteSession {
     val pendingApprovals: StateFlow<Map<String, List<ApprovalView>>> = _pendingApprovals
     private val _answering = MutableStateFlow<Set<String>>(emptySet())
     val answering: StateFlow<Set<String>> = _answering
+    /** E5.6: los procedimientos remotos de cada chat abierto, y el pedido de iniciar de cada chat (en vuelo o sin respuesta). */
+    private val _procedures = MutableStateFlow<Map<String, ProceduresState>>(emptyMap())
+    val procedures: StateFlow<Map<String, ProceduresState>> = _procedures
+    private val _procedureRequests = MutableStateFlow<Map<String, ProcedureRequest>>(emptyMap())
+    val procedureRequests: StateFlow<Map<String, ProcedureRequest>> = _procedureRequests
     private val _flags = MutableStateFlow<Map<String, String>>(emptyMap())
     val flags: StateFlow<Map<String, String>> = _flags
     private val _keyProtection = MutableStateFlow<String?>(null)
@@ -422,7 +438,10 @@ object RemoteSession {
                 if (chatId == null) return
                 val current = _live.value[chatId] ?: LiveTurn()
                 val updated = when (method) {
-                    "turn/started", "run/started" -> if (method == "run/started" || !current.running) LiveTurn(running = true) else current
+                    "turn/started", "run/started" -> {
+                        if (method == "run/started" && _procedures.value.containsKey(chatId)) refreshProceduresAsync(chatId) // E5.6
+                        if (method == "run/started" || !current.running) LiveTurn(running = true) else current
+                    }
                     "item/agentMessage/delta" -> current.copy(text = current.text + params?.optString("delta").orEmpty())
                     "item/toolCall/status" -> {
                         val name = params?.optString("name").orEmpty()
@@ -437,6 +456,7 @@ object RemoteSession {
                     // E1.3/E5.3: el fin de la ejecucion lo anuncia main para todos los motores (tambien si fallo).
                     "run/finished" -> {
                         scheduleRefresh()
+                        if (_procedures.value.containsKey(chatId)) refreshProceduresAsync(chatId) // E5.6: el resultado ya quedo guardado
                         current.copy(running = false, status = if (params?.optString("lifecycle") == "fallido") "Terminó con error en la PC" else current.status)
                     }
                     "error" -> current.copy(status = "Error en la PC: ${params?.optString("error").orEmpty().take(200)}")
@@ -456,6 +476,7 @@ object RemoteSession {
                 val message = parseMessage(payload)
                 val current = _messages.value[chatId].orEmpty()
                 if (current.none { it.id == message.id }) _messages.value = _messages.value + (chatId to current + message)
+                if (_procedures.value.containsKey(chatId)) refreshProceduresAsync(chatId) // E5.6: el aviso de como termino
             }
             "agent:toolApproval" -> if (chatId != null) {
                 _approvals.value = _approvals.value + (chatId to payload?.optString("title").orEmpty())
@@ -493,12 +514,14 @@ object RemoteSession {
         store.clear()
         _chats.value = emptyList(); _messages.value = emptyMap(); _activity.value = emptyMap(); _live.value = emptyMap()
         _approvals.value = emptyMap(); _pendingApprovals.value = emptyMap(); _answering.value = emptySet(); _flags.value = emptyMap(); _projects.value = emptyList(); _outbox.value = emptyList()
+        _procedures.value = emptyMap(); _procedureRequests.value = emptyMap()
         clearControlState()
         _phase.value = Phase.Unpaired
     }
 
     private fun clearControlState() {
         _me.value = null; _control.value = ControlPhase.Idle; _tasks.value = null; _task.value = null; _taskNotice.value = null; _notices.value = emptyMap()
+        _procedures.value = emptyMap(); _procedureRequests.value = emptyMap()
     }
 
     // ---------------------------------------------------------------- E5.2: permisos, control, Detener y tareas
@@ -834,6 +857,7 @@ object RemoteSession {
     private fun JSONObject.textOrNull(name: String): String? = if (!has(name) || isNull(name)) null else optString(name)
     private fun JSONObject.stringList(name: String): List<String> = optJSONArray(name)?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList()
     private fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else (0 until length()).mapNotNull { optJSONObject(it) }
+    private fun JSONArray?.strings(): List<String> = if (this == null) emptyList() else (0 until length()).map { optString(it) }
 
     private fun parseTask(json: JSONObject): TaskView {
         val task = json.getJSONObject("task")
@@ -1064,6 +1088,123 @@ object RemoteSession {
                 refreshApprovalsAsync(chatId)
             }
         }
+    }
+
+    // ---------------------------------------------------------------- E5.6: procedimientos
+    /** GET /api/v1/chats/:id/procedures: solo con control. Los procedimientos remotos del workspace del chat (con sus
+     *  comprobaciones en texto, sin rutas ni secretos), la ejecucion en curso y los ultimos resultados. */
+    fun refreshProceduresAsync(chatId: String) {
+        if (_me.value?.hasControl != true) return
+        scope.launch {
+            try {
+                val transport = transport() ?: return@launch
+                val token = store.token() ?: return@launch
+                val (code, text) = transport.request("GET", "/api/v1/chats/" + URLEncoder.encode(chatId, "UTF-8") + "/procedures", auth(token))
+                if (code == 401) { onRevoked(); return@launch }
+                if (code == 403) { _procedures.value = _procedures.value - chatId; return@launch }
+                if (code != 200) { Log.w(TAG, "PROCEDIMIENTOS: HTTP $code"); return@launch }
+                val json = JSONObject(text)
+                val list = json.optJSONArray("procedures").objects().map { p ->
+                    ProcedureView(
+                        p.optString("name"), p.optString("description"),
+                        p.optJSONArray("inputs").objects().map { it.optString("name") to it.optString("description") },
+                        p.optJSONArray("preconditions").strings(), p.optJSONArray("verify").strings(), p.optJSONArray("actions").strings(),
+                        p.optInt("verifyWaitSeconds")
+                    )
+                }
+                val runs = json.optJSONArray("runs").objects().map { r ->
+                    ProcedureRunInfo(
+                        r.optString("runId"), r.optString("name"), r.optString("status"), r.optString("reason"), r.optString("startedAt"), r.optString("endedAt"),
+                        r.optInt("actionsDone"), r.optInt("actionsTotal"),
+                        r.optJSONArray("checks").objects().map { ProcedureCheckInfo(it.optString("phase"), it.optString("label"), it.optString("outcome"), it.optString("detail")) }
+                    )
+                }
+                val running = json.optJSONObject("running")?.optString("runId")?.ifEmpty { null }
+                _procedures.value = _procedures.value + (chatId to ProceduresState(json.optBoolean("connected"), running, list, runs))
+                Log.i(TAG, "PROCEDIMIENTOS: chat=$chatId ${list.size} remoto(s); ultimo=${runs.firstOrNull()?.let { "${it.name}/${it.status}" } ?: "ninguno"}; en curso=${running ?: "no"}")
+            } catch (e: Exception) {
+                Log.w(TAG, "PROCEDIMIENTOS fallo: ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+    }
+
+    fun startProcedure(chatId: String, name: String, inputs: Map<String, String>) {
+        if (_procedureRequests.value[chatId]?.sending == true) return
+        val request = ProcedureRequest(chatId, name, inputs, UUID.randomUUID().toString())
+        Log.i(TAG, "PROCEDIMIENTO: iniciar $name en chat=$chatId (clientRequestId=${request.clientRequestId})")
+        sendProcedure(request)
+    }
+
+    /** El mismo pedido otra vez (mismo clientRequestId): si la PC ya lo habia recibido, devuelve la misma ejecucion. */
+    fun retryProcedure(chatId: String) {
+        val request = _procedureRequests.value[chatId] ?: return
+        if (request.sending) return
+        Log.i(TAG, "PROCEDIMIENTO: reintento pedido por el usuario (clientRequestId=${request.clientRequestId})")
+        sendProcedure(request)
+    }
+
+    fun discardProcedureRequest(chatId: String) { _procedureRequests.value = _procedureRequests.value - chatId }
+
+    private fun sendProcedure(request: ProcedureRequest) {
+        val chatId = request.chatId
+        _procedureRequests.value = _procedureRequests.value + (chatId to request.copy(sending = true, unknown = false))
+        setNotice(chatId, "Iniciando «${request.name}» en la PC…")
+        scope.launch {
+            try {
+                val transport = transport() ?: return@launch
+                val path = "/api/v1/chats/" + URLEncoder.encode(chatId, "UTF-8") + "/procedures/" + URLEncoder.encode(request.name, "UTF-8") + "/run"
+                val inputs = JSONObject().apply { request.inputs.forEach { (key, value) -> put(key, value) } }
+                val body = JSONObject().put("inputs", inputs).put("clientRequestId", request.clientRequestId).toString()
+                val (code, text) = transport.request("POST", path, signedHeaders("POST", path, body), body)
+                if (BuildConfig.DEBUG && loseNextSendResponse) {
+                    loseNextSendResponse = false
+                    Log.i(TAG, "DEPURACION: la PC respondio HTTP $code al procedimiento pero se descarta la respuesta; se puede reintentar con el mismo clientRequestId=${request.clientRequestId}")
+                    throw IOException("respuesta descartada (depuracion)")
+                }
+                val error = errorOf(text, code)
+                Log.i(TAG, "PROCEDIMIENTO: ${request.name} chat=$chatId clientRequestId=${request.clientRequestId} -> HTTP $code${if (code == 200) " runId=${runCatching { JSONObject(text).optString("runId") }.getOrDefault("")} duplicado=${runCatching { JSONObject(text).optBoolean("duplicate") }.getOrDefault(false)}" else " ($error)"}")
+                val message = when (code) {
+                    200 -> if (JSONObject(text).optBoolean("duplicate")) "La PC ya lo tenía: no se inició dos veces." else "Iniciado en la PC. Si tiene acciones, pide una aprobación."
+                    400 -> if (error == "bad_inputs") "Faltan o sobran datos del procedimiento." else "La PC no entendió el pedido ($error)."
+                    401 -> when (error) {
+                        "unauthorized" -> { onRevoked(); return@launch }
+                        "stale" -> { refreshMe(); "La hora del teléfono no coincidía con la de la PC; ya se ajustó: probá de nuevo." }
+                        else -> "La PC rechazó la firma ($error)."
+                    }
+                    403 -> if (error == "not_remote") "Ese procedimiento no se puede iniciar desde el teléfono." else { refreshMe(); "Este teléfono ya no tiene control. Pedilo de nuevo." }
+                    404 -> "Ese procedimiento ya no está en la PC (o se editó fuera de Amatista)."
+                    409 -> when (error) {
+                        "busy" -> "Ese chat está trabajando en la PC: probá cuando termine."
+                        "not_connected" -> "Este chat no está conectado en la PC: conectalo allá."
+                        "no_workspace" -> "Este chat no tiene un proyecto abierto en la PC."
+                        "invalid_procedure" -> "El procedimiento ya no es válido en la PC: hay que volver a crearlo allá."
+                        "request_id_conflict" -> "La PC ya usó ese pedido para otra cosa."
+                        else -> "La PC no lo inició ($error)."
+                    }
+                    413 -> "Los datos son demasiado largos."
+                    429 -> "Demasiados pedidos seguidos: esperá un minuto."
+                    else -> "La PC respondió HTTP $code."
+                }
+                _procedureRequests.value = _procedureRequests.value - chatId
+                setNotice(chatId, message)
+            } catch (e: Exception) {
+                Log.w(TAG, "PROCEDIMIENTO fallo: ${e.javaClass.simpleName}: ${e.message}")
+                _procedureRequests.value = _procedureRequests.value + (chatId to request.copy(sending = false, unknown = true))
+                setNotice(chatId, if (PinnedTransport.isPinMismatch(e)) "El certificado de la PC no coincide: no se envió nada."
+                    else "No se supo si la PC lo recibió. Reintentar usa el mismo pedido: no lo inicia dos veces.")
+            } finally {
+                refreshProceduresAsync(chatId)
+            }
+        }
+    }
+
+    fun procedureStatusLabel(status: String): String = when (status) {
+        "completado" -> "Completado"
+        "pendiente_de_comprobar" -> "Pendiente de comprobar"
+        "fallido" -> "Fallido"
+        "no_iniciado" -> "No iniciado (no se hizo nada)"
+        "cancelado" -> "Cancelado"
+        else -> status
     }
 
     // ---------------------------------------------------------------- notificaciones

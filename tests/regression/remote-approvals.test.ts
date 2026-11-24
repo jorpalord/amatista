@@ -23,6 +23,7 @@ import {
 } from '../../src/main/runtime-state'
 import { acknowledgeRemoteAccess } from '../../src/main/remote-devices'
 import { projectForRemote } from '../../src/main/remote-observers'
+import { REMOTE_PROCEDURE_TOOLS } from '../../src/main/composed-tools'
 import {
   acknowledgeRemoteControlAccess, confirmRemoteControl, confirmRemotePairing, getRemoteAccessStatus, revokeRemoteDevice, startRemoteAccess,
   startRemotePairing, stopRemoteAccess
@@ -331,12 +332,22 @@ test('revocado: 401 y nada se resuelve. Auditoria: cada respuesta con su chat, i
 })
 
 test('la lista blanca es exactamente esta: ninguna otra herramienta se marca como aprobable desde el telefono', () => {
+  // Sin comentarios: solo cuenta el codigo. Cada tramo va de un `case` o de una funcion al siguiente.
   const source = fs.readFileSync(path.join(process.cwd(), 'src', 'main', 'tool-registry.ts'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/.*$/gm, '')
   const marked = new Set<string>()
-  const cases = [...source.matchAll(/case '([a-z_]+)': \{/g)]
-  cases.forEach((match, i) => {
-    const end = i + 1 < cases.length ? cases[i + 1].index! : source.length
-    if (source.slice(match.index!, end).includes('REMOTE_APPROVABLE')) marked.add(match[1])
+  const starts = [...source.matchAll(/case '([a-z_]+)': \{|(?:private |export )?(?:async )?function (\w+)\(|private (?:async )?(\w+)\(/g)]
+  starts.forEach((match, i) => {
+    const end = i + 1 < starts.length ? starts[i + 1].index! : source.length
+    const label = match[1] ?? `funcion ${match[2] ?? match[3]}`
+    if (/REMOTE_APPROVABLE\b(?!:)/.test(source.slice(match.index!, end))) marked.add(label)
   })
-  assert.deepEqual([...marked].sort(), ['apply_patch', 'exit_plan_mode', 'generate_image', 'parallel_ask', 'revert_file', 'send_to_window', 'web_fetch', 'web_search', 'write_file'])
+  assert.deepEqual([...marked].sort(), [
+    'apply_patch', 'exit_plan_mode', 'funcion executeRecipeRun', 'generate_image', 'parallel_ask', 'revert_file', 'send_to_window', 'web_fetch', 'web_search', 'write_file'
+  ])
+  // E5.6 (decision 3): la unica marca fuera de una herramienta es la corrida de un procedimiento REMOTO cuyo plan solo
+  // edita archivos -- con esa condicion exacta, y esa lista exacta.
+  assert.ok(source.includes("procedure?.remote === true && plan.every(call => REMOTE_PROCEDURE_TOOLS.has(call.tool))"))
+  assert.deepEqual([...REMOTE_PROCEDURE_TOOLS].sort(), ['apply_patch', 'revert_file', 'write_file'])
 })

@@ -581,6 +581,19 @@ Contrato y verificación: `docs/_arch/CONTRACT.md` → "E5.5".
 - Lo nuevo, con control: `GET /api/v1/chats/:chatId/approvals` (el detalle, sin rutas locales ni secretos) y `POST /api/v1/chats/:chatId/approvals/:id {approved}` con firma. Aprobar solo lo de la lista blanca; rechazar cualquiera; nunca la confianza de sesión ni `acceptForSession`.
 - La app de Android pasa a `0.5.0-e55`. La guía suma la Parte E.
 
+## 14. E5.6: iniciar procedimientos verificables (2026-11-23)
+
+Contrato y verificación: `docs/_arch/CONTRACT.md` → "E5.6".
+- **Lo nuevo, con control:**
+  - `GET /api/v1/chats/:chatId/procedures`: los procedimientos remotos del workspace del chat, en texto legible y sin rutas ni secretos, la ejecución en curso y los últimos resultados.
+  - `POST /api/v1/chats/:chatId/procedures/:name/run {inputs, clientRequestId}`, con firma: corre en main, sin modelo, en un chat conectado y libre. Es idempotente por `clientRequestId` y se cancela con el `runId` de E5.2.
+- **Lo de E5.5 que cambia:** la corrida de un procedimiento **remoto** que solo edita archivos se puede aprobar desde el teléfono (decisión 3 del contrato E5). Las demás corridas de recetas siguen solo-rechazar.
+- **En la PC:**
+  - la ejecución se ve como un turno propio del panel, con Detener;
+  - el chat guarda dos avisos: que empezó y cómo terminó;
+  - aparece la línea "📱 «…» inició el procedimiento «…» en «…»".
+- **Android:** la app pasa a `0.6.0-e56`. La guía suma la Parte F.
+
 ## Fuentes
 
 - Código: `master` @ `4996703`, citado por archivo y línea.

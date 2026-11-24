@@ -1,5 +1,28 @@
 import { clipboard, Notification, shell } from 'electron'
-import { clickAt, clickByDescription, describeCoordinateTarget, moveMouseTo, takeScreenshot, typeByDescription, typeText } from './computer-use-actions'
+import {
+  clickAt,
+  clickUiTarget,
+  describeCoordinateTarget,
+  describeTargetChanged,
+  describeUiLookupFailure,
+  describeUiTarget,
+  forbiddenUiTarget,
+  moveMouseTo,
+  resolveUiTarget,
+  takeScreenshot,
+  typeText,
+  typeUiTarget
+} from './computer-use-actions'
+import type { UiaTarget } from './flaui-client'
+import {
+  describeCheckResults,
+  PROCEDURE_STATUS_LABEL,
+  runChecks,
+  verifyWithRetries,
+  type CheckResult,
+  type ProcedureRunRecord,
+  type ProcedureStatus
+} from './procedure-checks'
 import { exec, execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
@@ -23,17 +46,21 @@ import {
   MAX_DISCOVERY_CALLS,
   MAX_EFFECT_CALLS,
   MAX_RECIPE_NESTING,
+  normalizeProcedureSpec,
   normalizeProposal,
   PROPOSE_COMPOSED_TOOL,
   RECIPE_FORMAT_GUIDE,
   recipeExists,
   RecipeRunGrant,
+  REMOTE_PROCEDURE_TOOLS,
   renderArgs,
   resolveReference,
   saveRecipe,
   validateRecipe,
   type ComposedRecipe,
   type PlannedCall,
+  type ProcedureScope,
+  type ProcedureSpec,
   type RecipeInput,
   type RecipeStep,
   type RecipeValidationEnv,
@@ -50,7 +77,7 @@ import type { LspManager, LspSymbolsResult } from './lsp-manager'
 import type { WebFetchResult, WebSearchResult } from './web-search'
 import type { TerminalCommandResult } from './terminal-manager'
 import { getSkillBody } from './skill-manager'
-import { beginAction, finishAction, recordAuxiliaryUsage, recordHumanNote } from './run-store'
+import { activeRunFor, appendRunEvent, beginAction, finishAction, recordAuxiliaryUsage, recordHumanNote } from './run-store'
 import { usageFromAuxiliaryCalls } from './usage'
 import { priceUsage } from './price-table'
 import type { UsageBreakdown } from './api-agent-runtime'
@@ -124,6 +151,9 @@ export interface ToolExecutionResult {
    *  un adjunto. Por eso el `output` de la tool nunca debe afirmar que la imagen "se adjunta". ExecuteContext.
    *  resultImageMaxBytes le dice a la tool el limite real (base64) del runtime, para ajustar el tamano. */
   resultImageDataUrl?: string
+  /** E5.6: el resultado estructurado de un procedimiento (estado y comprobaciones). Canal lateral: nunca llega al
+   *  modelo (lee `output`); lo usa quien corre un procedimiento desde main (el telefono). */
+  procedure?: ProcedureRunRecord
 }
 
 export type ConfirmFn = (title: string, detail: string, options?: ApprovalRequestOptions) => Promise<boolean>
@@ -452,6 +482,53 @@ export interface ExecuteContext {
   /** Senal de cancelacion del turno (session.turnAbortSignal) -- mismo valor
    *  que computerUseAbortSignal, con un nombre que no la ata a computer use. */
   turnAbortSignal?: AbortSignal
+  /** E5.6: alcance del procedimiento en curso -- lo pone el ejecutor en cada paso de `apply` de un procedimiento. Sus
+   *  pasos de Windows solo tocan estas apps (y ventanas): open_app/close_app por nombre, mouse_click/keyboard_type por
+   *  el proceso y el titulo del objetivo resuelto, comprobado ANTES de pedir la aprobacion. */
+  procedureScope?: ProcedureScope
+}
+
+/** E5.6: resuelve el objetivo de mouse_click/keyboard_type ANTES de pedir la aprobacion y lo controla: nunca una
+ *  ventana de Amatista ni el dialogo de UAC y, en un procedimiento, solo dentro de su alcance. Si no hay un objetivo
+ *  unico y valido, el texto para el modelo: no se pide ninguna aprobacion. La ventana es `window` (fragmento del
+ *  titulo); en un procedimiento con una sola ventana en su alcance, esa; si no, la que este al frente. */
+async function prepareUiTarget(
+  description: string,
+  rawWindow: unknown,
+  ctx: ExecuteContext,
+  action: 'click' | 'type'
+): Promise<{ ok: true; target: UiaTarget } | { ok: false; output: string }> {
+  const explicit = typeof rawWindow === 'string' && rawWindow.trim() ? rawWindow.trim() : undefined
+  const scopeWindows = ctx.procedureScope?.windows ?? []
+  const window = explicit ?? (scopeWindows.length === 1 ? scopeWindows[0] : undefined)
+  const lookup = await resolveUiTarget(description, window)
+  if (lookup.status !== 'ok') return { ok: false, output: describeUiLookupFailure(lookup, window, action, !ctx.procedureScope) }
+  const forbidden = forbiddenUiTarget(lookup.target)
+  if (forbidden) return { ok: false, output: forbidden }
+  if (ctx.procedureScope) {
+    const outside = uiTargetOutOfScope(ctx.procedureScope, lookup.target)
+    if (outside) return { ok: false, output: `No se pidio la aprobacion: ${outside}.` }
+  }
+  return { ok: true, target: lookup.target }
+}
+
+/** E5.6: un nombre de app (open_app/close_app) esta en el alcance del procedimiento. */
+function appInScope(scope: ProcedureScope, name: string): boolean {
+  const wanted = name.trim().toLowerCase().replace(/\.exe$/, '')
+  return scope.apps.some(app => app.toLowerCase() === wanted)
+}
+
+/** E5.6: el objetivo resuelto de un clic o tipeo esta en el alcance (su proceso en `apps` y, si se declararon,
+ *  su titulo contiene alguna de `windows`). null si esta adentro; si no, el motivo. */
+function uiTargetOutOfScope(scope: ProcedureScope, target: UiaTarget): string | null {
+  if (!appInScope(scope, target.window.processName)) {
+    return `el control esta en "${target.window.processName}", que no esta en el alcance del procedimiento (${scope.apps.join(', ') || 'ninguna app'})`
+  }
+  const windows = scope.windows ?? []
+  if (windows.length > 0 && !windows.some(title => target.window.title.toLowerCase().includes(title.toLowerCase()))) {
+    return `la ventana "${target.window.title}" no esta en el alcance del procedimiento (${windows.map(title => `"${title}"`).join(', ')})`
+  }
+  return null
 }
 
 /**
@@ -1575,6 +1652,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       type: 'object',
       properties: {
         description: { type: 'string', description: 'Nombre/texto visible real del control de Windows a clickear. Excluyente con x/y, preferido.' },
+        window: { type: 'string', description: 'Fragmento del titulo de la ventana donde esta el control (recomendado: sin esto, la ventana al frente). Solo con "description".' },
         x: { type: 'number', description: 'Coordenada X absoluta (pixeles). Solo para contenido no-semantico real -- requiere screenshot reciente.' },
         y: { type: 'number', description: 'Coordenada Y absoluta (pixeles). Idem x.' },
         button: { type: 'string', enum: ['left', 'right'], description: 'Boton del mouse. Default "left" si no se indica.' }
@@ -1601,6 +1679,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       type: 'object',
       properties: {
         description: { type: 'string', description: 'Nombre/etiqueta real del campo de Windows donde escribir. Sin esto, escribe en el foco actual.' },
+        window: { type: 'string', description: 'Fragmento del titulo de la ventana donde esta el campo (recomendado: sin esto, la ventana al frente). Solo con "description".' },
         text: { type: 'string', description: 'Texto a escribir, tal cual (sin contraseñas/credenciales -- ver restriccion de arriba).' }
       },
       required: ['text']
@@ -1711,6 +1790,15 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
             'JSON: pasos con efectos (write_file/apply_patch/run_command/revert_file u otras tools). Solo pueden usar ' +
             'resultados de discover ({{steps.ID.campo}}, o iterando {{steps.leer.items}} con "as":"r": {{r.item.path}}, ' +
             '{{r.leido.output}}), nunca de otro paso de apply. "[]" si la herramienta solo lee.'
+        },
+        procedure: {
+          type: 'string',
+          description:
+            'Opcional (E5.6). JSON: convierte la receta en un PROCEDIMIENTO de Windows verificable: ' +
+            '{"preconditions":[...],"scope":{"apps":["notepad"],"windows":["Bloc de notas"]},"verify":[...],"verifyWaitSeconds":10,"remote":false}. ' +
+            'Comprobaciones: {"kind":"process-running","name":"notepad"}, {"kind":"window-exists","title":"..."}, ' +
+            '{"kind":"uia-value","window":"...","element":"...","expect":"..."}, {"kind":"file-exists","path":"..."} ("expect":false para lo contrario). ' +
+            '"completado" lo decide verify despues de actuar; remote:true solo si apply edita archivos del workspace.'
         }
       },
       required: ['name', 'description', 'inputs', 'discover', 'apply']
@@ -1886,6 +1974,16 @@ interface ComposedDiscoveryEntry {
   ok: boolean
   output: string
   fields: Record<string, unknown>
+}
+
+/** Una corrida de receta: `not_started` = no se hizo ninguna accion (se aborto antes, se rechazo o se bloqueo). */
+interface RecipeRunReport {
+  result: ToolExecutionResult
+  runId: string
+  stage: 'not_started' | 'executed'
+  outcome?: 'completa' | 'fallida' | 'cancelada'
+  actionsDone: number
+  actionsTotal: number
 }
 
 interface ComposedExpansionState {
@@ -2437,6 +2535,12 @@ export class ToolRegistry {
     }
   }
 
+  /** E5.6: la receta (ya cargada con firma valida) pasa hoy la validacion de creacion -- la misma que se hace antes
+   *  de cada corrida. La usa el telefono para listar solo procedimientos que van a poder correr. */
+  isRecipeValid(workspace: string, recipe: ComposedRecipe): boolean {
+    return validateRecipe(recipe, this.recipeValidationEnv(workspace)).ok
+  }
+
   private async runComposedTool(recipeName: string, args: Record<string, unknown>, ctx: ExecuteContext): Promise<ToolExecutionResult> {
     const loaded = loadStoredRecipe(ctx.workspace, recipeName)
     if (!loaded.ok) return { ok: false, output: loaded.error }
@@ -2451,9 +2555,96 @@ export class ToolRegistry {
     const missing = recipe.inputs.filter(input => args[input.name] === undefined || args[input.name] === null).map(input => input.name)
     if (missing.length > 0) return { ok: false, output: `Faltan inputs de "${COMPOSED_TOOL_PREFIX}${recipe.name}": ${missing.join(', ')}.` }
     for (const input of recipe.inputs) inputs[input.name] = String(args[input.name])
+    if (recipe.procedure) return this.runProcedure(recipe, recipe.procedure, inputs, ctx)
+    return (await this.executeRecipeRun(recipe, inputs, ctx)).result
+  }
 
+  /**
+   * E5.6 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.5): un procedimiento verificable. Precondiciones
+   * antes de todo (si no se cumplen, no se lee ni se pide nada); despues la corrida de siempre (lectura, plan
+   * congelado, UNA aprobacion, acciones) con el alcance del procedimiento en cada paso; y "completado" lo decide
+   * `verify`, nunca haber hecho los pasos. El resultado queda en el registro de la ejecucion (`procedure_result`).
+   */
+  private async runProcedure(recipe: ComposedRecipe, spec: ProcedureSpec, inputs: Record<string, string>, ctx: ExecuteContext): Promise<ToolExecutionResult> {
+    const startedAt = new Date().toISOString()
+    const pre = await runChecks(spec.preconditions, 'pre', inputs, ctx.workspace)
+    if (pre.outcome !== 'ok') {
+      const reason = pre.outcome === 'fail' ? 'no se cumple una precondicion; no se hizo nada' : 'no se pudo comprobar una precondicion; no se hizo nada'
+      return this.finishProcedure(recipe, ctx, { startedAt, status: 'no_iniciado', reason, pre: pre.results, verify: [], run: null })
+    }
+    const run = await this.executeRecipeRun(recipe, inputs, ctx, spec)
+    if (run.stage === 'not_started') {
+      return this.finishProcedure(recipe, ctx, { startedAt, status: 'no_iniciado', reason: 'no se hizo ninguna accion', pre: pre.results, verify: [], run })
+    }
+    if (run.outcome === 'cancelada') {
+      return this.finishProcedure(recipe, ctx, { startedAt, status: 'cancelado', reason: 'se cancelo a mitad de camino; no se comprobo el resultado', pre: pre.results, verify: [], run })
+    }
+    if (run.outcome === 'fallida') {
+      return this.finishProcedure(recipe, ctx, { startedAt, status: 'fallido', reason: 'una accion fallo; no se comprobo el resultado', pre: pre.results, verify: [], run })
+    }
+    const verify = await verifyWithRetries(spec.verify, inputs, ctx.workspace, spec.verifyWaitSeconds, (ctx.refresh?.() ?? ctx).turnAbortSignal)
+    let status: ProcedureStatus
+    let reason: string
+    if (verify.outcome === 'ok') {
+      status = 'completado'
+      reason = 'se cumplen todas las comprobaciones de despues'
+    } else if (verify.interrupted) {
+      // Las acciones ya se hicieron: sin comprobar no hay "completado" ni "fallido".
+      status = 'pendiente_de_comprobar'
+      reason = 'se cancelo mientras se comprobaba el resultado'
+    } else if (verify.outcome === 'fail') {
+      status = 'fallido'
+      reason = `una comprobacion de despues no se cumple (${verify.attempts} intento(s) en ${spec.verifyWaitSeconds} s)`
+    } else {
+      status = 'pendiente_de_comprobar'
+      reason = 'no se pudo comprobar el resultado'
+    }
+    return this.finishProcedure(recipe, ctx, { startedAt, status, reason, pre: pre.results, verify: verify.results, run, attempts: verify.attempts })
+  }
+
+  private finishProcedure(
+    recipe: ComposedRecipe,
+    ctx: ExecuteContext,
+    outcome: {
+      startedAt: string
+      status: ProcedureStatus
+      reason: string
+      pre: CheckResult[]
+      verify: CheckResult[]
+      run: RecipeRunReport | null
+      attempts?: number
+    }
+  ): ToolExecutionResult {
+    const record: ProcedureRunRecord = {
+      name: recipe.name,
+      runId: outcome.run?.runId ?? randomUUID(),
+      status: outcome.status,
+      reason: outcome.reason,
+      checks: [...outcome.pre, ...outcome.verify].map(check => ({ phase: check.phase, label: check.label, outcome: check.outcome, detail: check.detail })),
+      actionsDone: outcome.run?.actionsDone ?? 0,
+      actionsTotal: outcome.run?.actionsTotal ?? 0,
+      startedAt: outcome.startedAt,
+      endedAt: new Date().toISOString()
+    }
+    const handle = activeRunFor(ctx.sessionId)
+    if (handle) appendRunEvent(handle, 'procedure_result', record as unknown as Record<string, unknown>)
+    const lines = [`Procedimiento "${recipe.name}" -- ${PROCEDURE_STATUS_LABEL[outcome.status]}: ${outcome.reason}.`]
+    if (outcome.pre.length > 0) lines.push('Antes de actuar:', ...describeCheckResults(outcome.pre).map(line => `  ${line}`))
+    if (outcome.verify.length > 0) {
+      lines.push(`Despues de actuar (${outcome.attempts ?? 1} intento(s)):`, ...describeCheckResults(outcome.verify).map(line => `  ${line}`))
+    }
+    if (outcome.status !== 'completado') lines.push('No reintentes automaticamente.')
+    if (outcome.run) lines.push('', outcome.run.result.output)
+    return { ok: outcome.status === 'completado', output: clip(lines.join('\n')), procedure: record }
+  }
+
+  /** La corrida de una receta (lectura -> plan congelado -> UNA aprobacion -> acciones). `procedure`: la de un
+   *  procedimiento (E5.6) -- su alcance viaja en cada paso, y si es remoto y el plan solo edita archivos, la
+   *  aprobacion de la corrida tambien se puede dar desde el telefono (decision del usuario, 2026-11-23). */
+  private async executeRecipeRun(recipe: ComposedRecipe, inputs: Record<string, string>, ctx: ExecuteContext, procedure?: ProcedureSpec): Promise<RecipeRunReport> {
     const runId = randomUUID()
     const shortId = runId.slice(0, 8)
+    const notStarted = (result: ToolExecutionResult, total = 0): RecipeRunReport => ({ result, runId, stage: 'not_started', actionsDone: 0, actionsTotal: total })
     const state: ComposedExpansionState = { discoveryCalls: 0, discoveryLog: [], notes: [], drafts: [] }
     // Mismas 3 capas deny-by-default que case 'explore' (allowlist + sandbox 'read-only' fijo -- NUNCA heredado,
     // danger-full-access auto-aprobaria -- + confirm que siempre rechaza), mas sessionId: asi cada read_file del
@@ -2467,56 +2658,67 @@ export class ToolRegistry {
     const expanded = await this.expandRecipe(recipe, inputs, discoveryCtx, ctx, state, recipe.name, [recipe.name])
     const discoverySummary = describeDiscovery(state)
     if (!expanded.ok) {
-      return {
+      return notStarted({
         ok: false,
         output: clip(`Corrida ${shortId} de "${recipe.name}" abortada ANTES de pedir aprobacion, sin ninguna accion con efectos: ${expanded.error}\n\n${discoverySummary}`)
-      }
+      })
     }
     const frozen = await this.freezeComposedPlan(state.drafts, ctx.workspace, ctx.sessionId)
     if (!frozen.ok) {
-      return {
+      return notStarted({
         ok: false,
         output: clip(`Corrida ${shortId} de "${recipe.name}" abortada ANTES de pedir aprobacion, sin ninguna accion con efectos: ${frozen.error}\n\n${discoverySummary}`)
-      }
+      })
     }
     const plan = frozen.calls
     if (plan.length === 0) {
-      return { ok: true, output: clip(`Herramienta compuesta "${recipe.name}" (corrida ${shortId}): solo lectura, nada que aprobar.\n\n${discoverySummary}`) }
+      return {
+        result: { ok: true, output: clip(`Herramienta compuesta "${recipe.name}" (corrida ${shortId}): solo lectura, nada que aprobar.\n\n${discoverySummary}`) },
+        runId,
+        stage: 'executed',
+        outcome: 'completa',
+        actionsDone: 0,
+        actionsTotal: 0
+      }
     }
 
     // Aprobacion unica. Principio: la corrida nunca pregunta MAS ni concede MAS que la suma de sus pasos bajo el
     // mismo modo -- solo agrupa las preguntas que esos pasos ya iban a hacer.
     const fresh0 = ctx.refresh?.() ?? ctx
-    if (fresh0.turnAbortSignal?.aborted) return { ok: false, output: `Corrida ${shortId} de "${recipe.name}" cancelada antes de ejecutar ninguna accion.` }
+    if (fresh0.turnAbortSignal?.aborted) return notStarted({ ok: false, output: `Corrida ${shortId} de "${recipe.name}" cancelada antes de ejecutar ninguna accion.` }, plan.length)
     const covered = plan.filter(call => call.coverage === 'run-grant')
     if (covered.length > 0) {
       if (fresh0.sandbox === 'read-only') {
         // resolveApproval() igual bloquearia cada una: nunca se le pide al usuario aprobar algo que se va a bloquear.
-        return {
+        return notStarted({
           ok: false,
           output: clip(
             `Este chat esta en modo solo lectura: la corrida ${shortId} de "${recipe.name}" incluye ${covered.length} ` +
             `accion(es) con efectos que se bloquearian (${covered.map(call => describeCall(call.tool, call.args)).join('; ')}). ` +
             `No se pidio aprobacion ni se ejecuto ninguna accion con efectos.\n\n${discoverySummary}`
           )
-        }
+        }, plan.length)
       }
       if (fresh0.sandbox === 'workspace-write') {
         if (!fresh0.confirmRecipeRun) {
-          return { ok: false, output: 'Las herramientas compuestas con acciones con efectos no estan disponibles en este contexto de ejecucion.' }
+          return notStarted({ ok: false, output: 'Las herramientas compuestas con acciones con efectos no estan disponibles en este contexto de ejecucion.' }, plan.length)
         }
+        // E5.6: la corrida de un procedimiento remoto que SOLO edita archivos del workspace se puede aprobar desde el
+        // telefono (lo mismo que el telefono ya aprueba de a una, E5.5). Se marca aca, donde se pide.
+        const remoteApprovable = procedure?.remote === true && plan.every(call => REMOTE_PROCEDURE_TOOLS.has(call.tool))
         const approved = await fresh0.confirmRecipeRun(
           `Correr herramienta: ${recipe.name} -- ${plan.length} accion(es)`,
-          describeRunForApproval(recipe, shortId, state, plan)
+          describeRunForApproval(recipe, shortId, state, plan),
+          remoteApprovable ? REMOTE_APPROVABLE : undefined
         )
         if (!approved) {
-          return {
+          return notStarted({
             ok: false,
             output: clip(
               `El usuario rechazo la corrida ${shortId} de "${recipe.name}": no se ejecuto ninguna accion con efectos. ` +
               `No reintentes automaticamente.\n\n${discoverySummary}`
             )
-          }
+          }, plan.length)
         }
       }
       // danger-full-access: resolveApproval() ya aprobaria cada llamada cubierta sin preguntar -> sin dialogo.
@@ -2534,10 +2736,12 @@ export class ToolRegistry {
           break
         }
         if (call.tool.startsWith(COMPOSED_TOOL_PREFIX)) throw new Error('plan invalido: receta anidada sin aplanar')
+        // E5.6: en un procedimiento, cada paso lleva su alcance (las apps y ventanas que puede tocar).
+        const scoped: ExecuteContext = procedure ? { ...fresh, procedureScope: procedure.scope } : fresh
         // Solo `confirm` se reemplaza (y solo para las 4 tools cubiertas): hardConfirm y todo lo demas, intactos.
         const stepCtx: ExecuteContext = call.coverage === 'run-grant'
-          ? { ...fresh, confirm: grant.confirmFor(call, fresh.confirm) }
-          : fresh
+          ? { ...scoped, confirm: grant.confirmFor(call, scoped.confirm) }
+          : scoped
         const result = await this.execute(call.tool, call.args, stepCtx)
         grant.disarm()
         done.push({ call, result })
@@ -2550,8 +2754,15 @@ export class ToolRegistry {
       grant.revoke()
     }
     return {
-      ok: outcome === 'completa',
-      output: clip(describeRunResult(recipe, shortId, outcome, plan, done, grant.lostCoverage, discoverySummary))
+      result: {
+        ok: outcome === 'completa',
+        output: clip(describeRunResult(recipe, shortId, outcome, plan, done, grant.lostCoverage, discoverySummary))
+      },
+      runId,
+      stage: 'executed',
+      outcome,
+      actionsDone: done.filter(entry => entry.result.ok).length,
+      actionsTotal: plan.length
     }
   }
 
@@ -2788,7 +2999,9 @@ export class ToolRegistry {
               output: `La receta no es valida, no se guardo nada:\n- ${validation.errors.join('\n- ')}\n\n${RECIPE_FORMAT_GUIDE}`
             }
           }
-          const draft = normalized.recipe as { name: string; description: string; inputs: RecipeInput[]; discover: RecipeStep[]; apply: RecipeStep[] }
+          const draft = normalized.recipe as { name: string; description: string; inputs: RecipeInput[]; discover: RecipeStep[]; apply: RecipeStep[]; procedure?: unknown }
+          // E5.6: un procedimiento se guarda (y se firma) con sus valores por defecto explicitos.
+          const procedure = draft.procedure && typeof draft.procedure === 'object' ? normalizeProcedureSpec(draft.procedure as Record<string, unknown>) : undefined
           if (recipeExists(ctx.workspace, draft.name)) {
             return {
               ok: false,
@@ -2800,8 +3013,8 @@ export class ToolRegistry {
           // consulta ninguno de los dos, y su dialogo no ofrece el checkbox de confianza).
           if (!ctx.hardConfirm) return { ok: false, output: 'propose_composed_tool no esta disponible en este contexto de ejecucion.' }
           const approved = await ctx.hardConfirm(
-            `Nueva herramienta: ${COMPOSED_TOOL_PREFIX}${draft.name}`,
-            describeRecipeForCreation(draft, validation)
+            `${procedure ? 'Nuevo procedimiento' : 'Nueva herramienta'}: ${COMPOSED_TOOL_PREFIX}${draft.name}`,
+            describeRecipeForCreation({ ...draft, procedure }, validation)
           )
           if (!approved) {
             return { ok: false, output: 'El usuario rechazo crear esta herramienta compuesta -- no se guardo nada. No la vuelvas a proponer salvo que te lo pida.' }
@@ -2815,7 +3028,8 @@ export class ToolRegistry {
             discover: draft.discover,
             apply: draft.apply,
             createdAt: now,
-            approvedAt: now
+            approvedAt: now,
+            ...(procedure ? { procedure } : {})
           })
           const inputList = draft.inputs.map(input => input.name).join(', ') || 'ninguno'
           return {
@@ -3983,6 +4197,9 @@ export class ToolRegistry {
         case 'open_app': {
           const appName = String(args.name ?? '').trim()
           if (!appName) return { ok: false, output: 'Falta "name".' }
+          if (ctx.procedureScope && !appInScope(ctx.procedureScope, appName)) {
+            return { ok: false, output: `"${appName}" no esta en el alcance del procedimiento (${ctx.procedureScope.apps.join(', ') || 'ninguna app'}): no se pidio la aprobacion.` }
+          }
           const approved = await resolveApproval(ctx.sandbox, ctx.confirm, 'Abrir aplicacion', appName)
           if (!approved) {
             return { ok: false, output: ctx.sandbox === 'read-only' ? readOnlyBlockedMessage('abrir aplicaciones') : 'El usuario rechazo abrir la aplicacion.' }
@@ -4052,6 +4269,9 @@ export class ToolRegistry {
         case 'close_app': {
           const appName = String(args.name ?? '').trim()
           if (!appName) return { ok: false, output: 'Falta "name".' }
+          if (ctx.procedureScope && !appInScope(ctx.procedureScope, appName)) {
+            return { ok: false, output: `"${appName}" no esta en el alcance del procedimiento (${ctx.procedureScope.apps.join(', ') || 'ninguna app'}): no se pidio la aprobacion.` }
+          }
           if (!ctx.hardConfirm) return { ok: false, output: 'close_app no esta disponible en este contexto de ejecucion.' }
           const approved = await ctx.hardConfirm(
             `Cerrar aplicacion: "${appName}"`,
@@ -4172,6 +4392,7 @@ export class ToolRegistry {
             return { ok: false, output: 'Control de escritorio no esta activado para este panel -- el usuario tiene que activarlo primero (Configuracion + toggle del composer).' }
           }
           if (!ctx.hardConfirm) return { ok: false, output: 'mouse_move no esta disponible en este contexto de ejecucion.' }
+          if (ctx.procedureScope) return { ok: false, output: 'En un procedimiento no se usa mouse_move (no tiene un objetivo que se pueda comprobar).' }
           const x = Number(args.x)
           const y = Number(args.y)
           if (!Number.isFinite(x) || !Number.isFinite(y)) return { ok: false, output: '"x"/"y" deben ser numeros reales.' }
@@ -4200,32 +4421,38 @@ export class ToolRegistry {
             return { ok: false, output: 'Falta "description" (control real de Windows a clickear por nombre), o "x"/"y" para el fallback de coordenadas.' }
           }
           const button = args.button === 'right' ? 'right' : 'left'
-          const detail = description
-            ? `Click en: "${description}"`
+          if (ctx.procedureScope && !description) {
+            return { ok: false, output: 'En un procedimiento, mouse_click va por "description" (el control por su nombre), nunca por coordenadas.' }
+          }
+          // E5.6: el objetivo se resuelve ANTES de pedir la aprobacion (ver computer-use-actions.ts, "objetivo
+          // aprobado"): el dialogo muestra la ventana, y el clic despues se hace solo sobre ese objetivo.
+          let target: UiaTarget | null = null
+          if (description) {
+            const prepared = await prepareUiTarget(description, args.window, ctx, 'click')
+            if (!prepared.ok) return { ok: false, output: prepared.output }
+            target = prepared.target
+          }
+          const detail = target
+            ? `Click en: "${description}"\nObjetivo: ${describeUiTarget(target)}`
             : `Click ${button === 'right' ? 'derecho' : 'izquierdo'} real en (${x}, ${y}).`
           const approved = await ctx.hardConfirm('Click del mouse', detail)
           if (!approved) return { ok: false, output: 'El usuario rechazo el click del mouse.' }
           ctx.computerUseBegin?.()
           try {
-            // Mecanismo PRIMARIO: UI Automation real por nombre/tipo de
-            // control (docs/_arch/verify_flaui_helper_viability.md) --
-            // resuelve + clickea en el mismo round-trip del helper, inmune
-            // a que la ventana se haya movido entre que el modelo decidio
-            // el target y esta tool corre.
-            if (description) {
-              const result = await clickByDescription(description, button)
+            // Mecanismo PRIMARIO: UI Automation real por nombre/tipo de control. E5.6: el helper vuelve a resolver el
+            // objetivo aprobado en SU ventana, compara su identidad y la trae al frente; si cambio, no actua.
+            if (description && target) {
+              const result = await clickUiTarget(description, target, button)
+              if (result.status === 'target_changed') return { ok: false, output: `No se hizo el click: ${describeTargetChanged(result, target)}` }
               if (result.status === 'ok') {
-                return { ok: true, output: `Click real ejecutado (UI Automation) en <${result.controlType}> "${result.name}".` }
+                return { ok: true, output: `Click real ejecutado (UI Automation) en ${describeUiTarget(target)}.` }
               }
-              if (result.status === 'not_found') {
-                return { ok: false, output: `No se encontro ningun control real de Windows con esa descripcion. Disponibles:\n${(result.candidates ?? []).join('\n') || '(ninguno)'}` }
-              }
-              if (result.status === 'ambiguous') {
-                return { ok: false, output: `Descripcion ambigua, varios controles reales matchean:\n${(result.candidates ?? []).join('\n')}` }
+              if (result.status === 'not_found' || result.status === 'ambiguous') {
+                return { ok: false, output: `No se hizo el click: el control ya no se encuentra en la ventana aprobada.` }
               }
               return {
                 ok: false,
-                output: `No se pudo resolver el click semantico real (${result.error ?? 'UI Automation no disponible'}) -- reintenta con "x"/"y" si el contenido no es semantico (ej. un canvas de dibujo).`
+                output: `No se pudo hacer el click semantico real (${result.error ?? 'UI Automation no disponible'}).`
               }
             }
             // Fallback EXPLICITO: coordenadas puras, mecanismo original sin
@@ -4260,31 +4487,38 @@ export class ToolRegistry {
           const description = args.description !== undefined ? String(args.description).trim() : undefined
           const text = String(args.text ?? '')
           if (!text) return { ok: false, output: 'Falta "text".' }
-          const approved = await ctx.hardConfirm('Escribir texto', description ? `Campo: "${description}"\nTexto: ${text}` : text)
+          if (ctx.procedureScope && !description) {
+            return { ok: false, output: 'En un procedimiento, keyboard_type va por "description" (el campo por su nombre), nunca al foco que haya.' }
+          }
+          // E5.6: mismo objetivo aprobado que mouse_click.
+          let target: UiaTarget | null = null
+          if (description) {
+            const prepared = await prepareUiTarget(description, args.window, ctx, 'type')
+            if (!prepared.ok) return { ok: false, output: prepared.output }
+            target = prepared.target
+          }
+          const approved = await ctx.hardConfirm('Escribir texto', target ? `Campo: "${description}"\nObjetivo: ${describeUiTarget(target)}\nTexto: ${text}` : text)
           if (!approved) return { ok: false, output: 'El usuario rechazo escribir el texto.' }
           ctx.computerUseBegin?.()
           try {
-            // Mecanismo PRIMARIO: UI Automation real por nombre/tipo de
-            // control -- resuelve+enfoca antes de escribir, sin depender de
-            // un mouse_click previo.
-            if (description) {
-              const result = await typeByDescription(description, text, ctx.computerUseAbortSignal)
-              if (result.status === 'not_found') {
-                return { ok: false, output: `No se encontro ningun campo real de Windows con esa descripcion. Disponibles:\n${(result.candidates ?? []).join('\n') || '(ninguno)'}` }
-              }
-              if (result.status === 'ambiguous') {
-                return { ok: false, output: `Descripcion ambigua, varios campos reales matchean:\n${(result.candidates ?? []).join('\n')}` }
+            // Mecanismo PRIMARIO: UI Automation real por nombre/tipo de control -- resuelve+enfoca antes de escribir.
+            // E5.6: sobre el objetivo aprobado; cada caracter va solo si esa ventana sigue al frente.
+            if (description && target) {
+              const result = await typeUiTarget(description, target, text, ctx.computerUseAbortSignal)
+              if (result.status === 'target_changed') return { ok: false, output: `No se escribio nada: ${describeTargetChanged(result, target)}` }
+              if (result.status === 'not_found' || result.status === 'ambiguous') {
+                return { ok: false, output: 'No se escribio nada: el campo ya no se encuentra en la ventana aprobada.' }
               }
               if (result.status === 'error') {
-                return {
-                  ok: false,
-                  output: `No se pudo resolver el campo real (${result.error ?? 'UI Automation no disponible'}) -- reintenta sin "description" si el foco ya esta en el campo correcto.`
-                }
+                return { ok: false, output: `No se pudo escribir en el campo real (${result.error ?? 'UI Automation no disponible'}).` }
+              }
+              if (result.focusLost) {
+                return { ok: false, output: `Tipeo cortado: otra ventana paso al frente -- ${result.charsTyped}/${result.totalChars} caracteres llegaron al campo aprobado; ninguno a otra ventana.` }
               }
               if (result.interrupted) {
                 return { ok: false, output: `Tipeo interrumpido a mitad de camino -- ${result.charsTyped}/${result.totalChars} caracteres reales llegaron a escribirse antes de cancelarse.` }
               }
-              return { ok: true, output: `${result.charsTyped} caracter(es) reales escritos (UI Automation) en <${result.controlType}> "${result.name}".` }
+              return { ok: true, output: `${result.charsTyped} caracter(es) reales escritos (UI Automation) en ${describeUiTarget(target)}.` }
             }
             // Fallback EXPLICITO: escribe en el foco actual, mecanismo
             // original sin cambios (nut-js).

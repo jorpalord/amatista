@@ -31,7 +31,17 @@
 // para el resto de los pedidos -- el hilo bloqueado queda abandonado hasta
 // que la llamada real eventualmente retorne o el proceso muera. Limitacion
 // real conocida, documentada, no un bug de este archivo.
+//
+// E5.6 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.5): comandos de SOLO LECTURA para los procedimientos
+// verificables (list_windows, get_value, resolve) y "objetivo aprobado" en click/type. Hallazgo real que lo motiva:
+// despues de aprobar un clic en el dialogo de Amatista, la ventana al frente es AMATISTA, asi que resolver "en la
+// ventana en primer plano" al actuar buscaba el control en Amatista. Ahora Amatista resuelve el objetivo ANTES de
+// pedir la aprobacion (`resolve`), el dialogo muestra la ventana, y click/type reciben ese objetivo (`target`): el
+// helper vuelve a resolver el control DENTRO de esa ventana, compara su identidad con la aprobada, trae esa ventana
+// al frente y recien ahi actua. Si la ventana se cerro o la reemplazo otra, si el control cambio o si no se puede
+// traer al frente, responde `target_changed` y no actua sobre ningun otro objetivo.
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -47,6 +57,32 @@ internal static class Program
 {
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    private const int SwRestore = 9;
 
     private static readonly object StdoutLock = new();
     private static readonly ConcurrentDictionary<long, CancellationTokenSource> Pending = new();
@@ -120,7 +156,12 @@ internal static class Program
         "find_element" => RunWithTimeout(id, () => HandleFindElement(id, automation, root)),
         "click" => RunWithTimeout(id, () => HandleClick(id, automation, root)),
         "hit_test" => RunWithTimeout(id, () => HandleHitTest(id, automation, root)),
+        // type corre sin RunWithTimeout (escribe de a un caracter y se cancela con "cancel"); con `target`, traer la
+        // ventana al frente espera como mucho ~1 s (Activate).
         "type" => HandleType(id, automation, root, token),
+        "list_windows" => RunWithTimeout(id, () => HandleListWindows(id, automation)),
+        "get_value" => RunWithTimeout(id, () => HandleGetValue(id, automation, root)),
+        "resolve" => RunWithTimeout(id, () => HandleResolve(id, automation, root)),
         _ => new { id, ok = false, error = $"Comando desconocido: {cmd}" }
     };
 
@@ -293,12 +334,26 @@ internal static class Program
     /// comando corre).</summary>
     private static object HandleClick(long id, UIA3Automation automation, JsonElement root)
     {
-        var scope = ResolveForegroundWindow(automation);
-        if (scope == null) return new { id, ok = false, error = "No se pudo resolver la ventana real en primer plano." };
-        var (matches, pool) = FindCandidates(scope, root);
-        if (matches.Count == 0) return new { id, ok = true, status = "not_found", candidates = DescribeList(pool) };
-        if (matches.Count > 1) return new { id, ok = true, status = "ambiguous", candidates = DescribeList(matches) };
-        var el = matches[0];
+        AutomationElement el;
+        if (root.TryGetProperty("target", out var target))
+        {
+            // E5.6: el objetivo aprobado -- se vuelve a resolver en SU ventana, se compara y se trae al frente.
+            var resolved = ResolveApprovedTarget(id, automation, root, target);
+            if (resolved.Fail != null) return resolved.Fail;
+            el = resolved.Element!;
+            var hwnd = resolved.Handle;
+            if (!Activate(hwnd)) return TargetChanged(id, "focus", "No se pudo traer al frente la ventana aprobada; no se hizo el clic.");
+            if (GetForegroundWindow() != hwnd) return TargetChanged(id, "focus", "Otra ventana paso al frente antes del clic; no se hizo el clic.");
+        }
+        else
+        {
+            var scope = ResolveForegroundWindow(automation);
+            if (scope == null) return new { id, ok = false, error = "No se pudo resolver la ventana real en primer plano." };
+            var (matches, pool) = FindCandidates(scope, root);
+            if (matches.Count == 0) return new { id, ok = true, status = "not_found", candidates = DescribeList(pool) };
+            if (matches.Count > 1) return new { id, ok = true, status = "ambiguous", candidates = DescribeList(matches) };
+            el = matches[0];
+        }
         var button = GetStr(root, "button") ?? "left";
         try
         {
@@ -379,12 +434,26 @@ internal static class Program
         var text = GetStr(root, "text");
         if (string.IsNullOrEmpty(text)) return new { id, ok = false, error = "Falta \"text\"." };
 
-        var scope = ResolveForegroundWindow(automation);
-        if (scope == null) return new { id, ok = false, error = "No se pudo resolver la ventana real en primer plano." };
-        var (matches, pool) = FindCandidates(scope, root);
-        if (matches.Count == 0) return new { id, ok = true, status = "not_found", candidates = DescribeList(pool) };
-        if (matches.Count > 1) return new { id, ok = true, status = "ambiguous", candidates = DescribeList(matches) };
-        var el = matches[0];
+        AutomationElement el;
+        var hwnd = IntPtr.Zero;
+        if (root.TryGetProperty("target", out var target))
+        {
+            // E5.6: mismo objetivo aprobado que click (ver ResolveApprovedTarget).
+            var resolved = ResolveApprovedTarget(id, automation, root, target);
+            if (resolved.Fail != null) return resolved.Fail;
+            el = resolved.Element!;
+            hwnd = resolved.Handle;
+            if (!Activate(hwnd)) return TargetChanged(id, "focus", "No se pudo traer al frente la ventana aprobada; no se escribio nada.");
+        }
+        else
+        {
+            var scope = ResolveForegroundWindow(automation);
+            if (scope == null) return new { id, ok = false, error = "No se pudo resolver la ventana real en primer plano." };
+            var (matches, pool) = FindCandidates(scope, root);
+            if (matches.Count == 0) return new { id, ok = true, status = "not_found", candidates = DescribeList(pool) };
+            if (matches.Count > 1) return new { id, ok = true, status = "ambiguous", candidates = DescribeList(matches) };
+            el = matches[0];
+        }
 
         try
         {
@@ -397,9 +466,13 @@ internal static class Program
 
         var charsTyped = 0;
         var interrupted = false;
+        var focusLost = false;
         foreach (var c in text)
         {
             if (token.IsCancellationRequested) { interrupted = true; break; }
+            // E5.6: con objetivo aprobado, cada caracter va solo si esa ventana sigue al frente -- si otra paso
+            // adelante (el usuario hizo clic en otra app), se corta ahi: nunca se escribe en otra ventana.
+            if (hwnd != IntPtr.Zero && GetForegroundWindow() != hwnd) { interrupted = true; focusLost = true; break; }
             Keyboard.Type(c);
             charsTyped++;
         }
@@ -410,12 +483,221 @@ internal static class Program
             ok = true,
             status = "ok",
             interrupted,
+            focusLost,
             charsTyped,
             totalChars = text.Length,
             automationId = SafeStr(() => el.AutomationId),
             name = SafeStr(() => el.Name),
             controlType = SafeStr(() => el.ControlType.ToString())
         };
+    }
+
+    // ---------------------------------------------------------------------------------------------------------------
+    // E5.6: ventanas, lectura de valores y objetivo aprobado.
+
+    private static long SafeHandle(AutomationElement el)
+    {
+        try { return el.Properties.NativeWindowHandle.ValueOrDefault.ToInt64(); } catch { return 0; }
+    }
+
+    private static int SafePid(AutomationElement el)
+    {
+        try { return el.Properties.ProcessId.ValueOrDefault; } catch { return 0; }
+    }
+
+    private static string ProcessNameOf(int pid)
+    {
+        if (pid <= 0) return "";
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return process.ProcessName;
+        }
+        catch { return ""; }
+    }
+
+    private static object DescribeWindow(AutomationElement win)
+    {
+        var pid = SafePid(win);
+        return new { handle = SafeHandle(win), title = SafeStr(() => win.Name), pid, processName = ProcessNameOf(pid) };
+    }
+
+    /// <summary>Ventanas de primer nivel del escritorio con titulo (las que un usuario reconoce por su nombre).</summary>
+    private static List<AutomationElement> TopWindows(UIA3Automation automation) =>
+        automation.GetDesktop().FindAllChildren()
+            .Where(w => SafeHandle(w) != 0 && !string.IsNullOrWhiteSpace(SafeStr(() => w.Name)))
+            .ToList();
+
+    /// <summary>Ventana por un fragmento de su titulo (sin distinguir mayusculas): exacta primero, si no, la que lo
+    /// contiene. Una sola, o nada: nunca se adivina entre varias.</summary>
+    private static (List<AutomationElement> Matches, List<AutomationElement> All) FindWindows(UIA3Automation automation, string fragment)
+    {
+        var all = TopWindows(automation);
+        var exact = all.Where(w => string.Equals(SafeStr(() => w.Name).Trim(), fragment.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+        if (exact.Count > 0) return (exact, all);
+        return (all.Where(w => SafeStr(() => w.Name).Contains(fragment, StringComparison.OrdinalIgnoreCase)).ToList(), all);
+    }
+
+    private static string[] DescribeWindows(IEnumerable<AutomationElement> windows) =>
+        windows.Take(20).Select(w => $"\"{SafeStr(() => w.Name)}\" ({ProcessNameOf(SafePid(w))})").ToArray();
+
+    private static object HandleListWindows(long id, UIA3Automation automation) =>
+        new { id, ok = true, status = "ok", windows = TopWindows(automation).Select(DescribeWindow).ToArray() };
+
+    /// <summary>Elemento de una ventana para leerlo: por AutomationId exacto o, si no hay, por nombre exacto (sin
+    /// distinguir mayusculas). Mas estricto que FindCandidates a proposito: una comprobacion no busca por parecido.</summary>
+    private static List<AutomationElement> FindForReading(AutomationElement window, string element)
+    {
+        var all = window.FindAllDescendants();
+        var byId = all.Where(el => string.Equals(SafeStr(() => el.AutomationId), element, StringComparison.Ordinal)).ToList();
+        if (byId.Count > 0) return byId;
+        return all.Where(el => string.Equals(SafeStr(() => el.Name), element, StringComparison.OrdinalIgnoreCase)).ToList();
+    }
+
+    private static object HandleGetValue(long id, UIA3Automation automation, JsonElement root)
+    {
+        var windowFragment = GetStr(root, "window");
+        var element = GetStr(root, "element");
+        if (string.IsNullOrWhiteSpace(windowFragment) || string.IsNullOrWhiteSpace(element))
+            return new { id, ok = false, error = "Faltan \"window\" y/o \"element\"." };
+        var (windows, all) = FindWindows(automation, windowFragment);
+        if (windows.Count == 0) return new { id, ok = true, status = "window_not_found", candidates = DescribeWindows(all) };
+        if (windows.Count > 1) return new { id, ok = true, status = "window_ambiguous", candidates = DescribeWindows(windows) };
+        var matches = FindForReading(windows[0], element);
+        if (matches.Count == 0) return new { id, ok = true, status = "not_found", candidates = DescribeList(windows[0].FindAllDescendants().Where(el => !string.IsNullOrEmpty(SafeStr(() => el.Name)))) };
+        if (matches.Count > 1) return new { id, ok = true, status = "ambiguous", candidates = DescribeList(matches) };
+        var el = matches[0];
+        bool isPassword;
+        try { isPassword = el.Properties.IsPassword.ValueOrDefault; } catch { isPassword = false; }
+        if (isPassword) return new { id, ok = true, status = "error", error = "Es un campo de contrasena: no se lee." };
+        string value;
+        string source;
+        try
+        {
+            if (el.Patterns.Value.IsSupported)
+            {
+                value = el.Patterns.Value.Pattern.Value.ValueOrDefault ?? "";
+                source = "value";
+            }
+            else if (el.Patterns.Toggle.IsSupported)
+            {
+                value = el.Patterns.Toggle.Pattern.ToggleState.ValueOrDefault.ToString();
+                source = "toggle";
+            }
+            else if (el.Patterns.SelectionItem.IsSupported)
+            {
+                value = el.Patterns.SelectionItem.Pattern.IsSelected.ValueOrDefault ? "true" : "false";
+                source = "selected";
+            }
+            else
+            {
+                value = SafeStr(() => el.Name);
+                source = "name";
+            }
+        }
+        catch (Exception ex)
+        {
+            return new { id, ok = true, status = "error", error = $"No se pudo leer el valor: {ex.Message}" };
+        }
+        return new { id, ok = true, status = "ok", value, source, window = DescribeWindow(windows[0]), element = Describe(el) };
+    }
+
+    /// <summary>Resuelve el objetivo de un clic o de un tipeo SIN actuar: en la ventana indicada por un fragmento de
+    /// su titulo (`window`) o, si no viene, en la ventana en primer plano. Devuelve la ventana (handle, titulo,
+    /// proceso) y el control: es lo que muestra la aprobacion y lo que despues recibe click/type como `target`.</summary>
+    private static object HandleResolve(long id, UIA3Automation automation, JsonElement root)
+    {
+        AutomationElement? window;
+        var windowFragment = GetStr(root, "window");
+        if (!string.IsNullOrWhiteSpace(windowFragment))
+        {
+            var (windows, all) = FindWindows(automation, windowFragment);
+            if (windows.Count == 0) return new { id, ok = true, status = "window_not_found", candidates = DescribeWindows(all) };
+            if (windows.Count > 1) return new { id, ok = true, status = "window_ambiguous", candidates = DescribeWindows(windows) };
+            window = windows[0];
+        }
+        else
+        {
+            window = ResolveForegroundWindow(automation);
+            if (window == null) return new { id, ok = false, error = "No se pudo resolver la ventana real en primer plano." };
+        }
+        var (matches, pool) = FindCandidates(window, root);
+        if (matches.Count == 0) return new { id, ok = true, status = "not_found", candidates = DescribeList(pool) };
+        if (matches.Count > 1) return new { id, ok = true, status = "ambiguous", candidates = DescribeList(matches) };
+        return new { id, ok = true, status = "ok", window = DescribeWindow(window), element = Describe(matches[0]) };
+    }
+
+    private static object TargetChanged(long id, string reason, string detail) =>
+        new { id, ok = true, status = "target_changed", reason, detail };
+
+    /// <summary>Vuelve a resolver el objetivo aprobado: la MISMA ventana (handle vivo y del mismo proceso) y, dentro de
+    /// ella, un unico control con la misma identidad (AutomationId, nombre y tipo). Cualquier diferencia es
+    /// `target_changed`: nunca se actua sobre otro objetivo.</summary>
+    private static (AutomationElement? Element, IntPtr Handle, object? Fail) ResolveApprovedTarget(long id, UIA3Automation automation, JsonElement root, JsonElement target)
+    {
+        long handleValue;
+        int pid;
+        try
+        {
+            handleValue = target.GetProperty("windowHandle").GetInt64();
+            pid = target.GetProperty("pid").GetInt32();
+        }
+        catch
+        {
+            return (null, IntPtr.Zero, new { id, ok = false, error = "\"target\" invalido: faltan windowHandle/pid." });
+        }
+        var hwnd = new IntPtr(handleValue);
+        if (!IsWindow(hwnd)) return (null, hwnd, TargetChanged(id, "window_closed", "La ventana aprobada ya no existe."));
+        GetWindowThreadProcessId(hwnd, out var actualPid);
+        if (actualPid != (uint)pid) return (null, hwnd, TargetChanged(id, "window_replaced", "La ventana aprobada fue reemplazada por la de otro proceso."));
+        AutomationElement window;
+        try { window = automation.FromHandle(hwnd); }
+        catch { return (null, hwnd, TargetChanged(id, "window_closed", "La ventana aprobada ya no responde.")); }
+        var (matches, _) = FindCandidates(window, root);
+        if (matches.Count == 0) return (null, hwnd, TargetChanged(id, "element_missing", "El control aprobado ya no esta en esa ventana."));
+        if (matches.Count > 1) return (null, hwnd, TargetChanged(id, "element_ambiguous", "Ahora hay varios controles que coinciden; no se adivina."));
+        var el = matches[0];
+        var expectedId = GetStr(target, "automationId") ?? "";
+        var expectedName = GetStr(target, "name") ?? "";
+        var expectedType = GetStr(target, "controlType") ?? "";
+        var nowId = SafeStr(() => el.AutomationId);
+        var nowName = SafeStr(() => el.Name);
+        var nowType = SafeStr(() => el.ControlType.ToString());
+        if (!string.Equals(nowId, expectedId, StringComparison.Ordinal)
+            || !string.Equals(nowName, expectedName, StringComparison.Ordinal)
+            || !string.Equals(nowType, expectedType, StringComparison.Ordinal))
+        {
+            return (null, hwnd, TargetChanged(id, "element_changed", $"El control cambio: ahora es {nowType} \"{nowName}\" (automationId={nowId})."));
+        }
+        return (el, hwnd, null);
+    }
+
+    /// <summary>Trae una ventana al frente (restaurandola si estaba minimizada). Windows limita quien puede cambiar la
+    /// ventana activa; enganchar por un instante la entrada del hilo de la ventana activa es el camino que respeta ese
+    /// limite cuando quien pide es el proceso de la app que el usuario acaba de usar. Devuelve si quedo al frente.</summary>
+    private static bool Activate(IntPtr hwnd)
+    {
+        if (GetForegroundWindow() == hwnd) return true;
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SwRestore);
+        var foreground = GetForegroundWindow();
+        var foregroundThread = foreground == IntPtr.Zero ? 0 : GetWindowThreadProcessId(foreground, out _);
+        var current = GetCurrentThreadId();
+        var attached = foregroundThread != 0 && foregroundThread != current && AttachThreadInput(current, foregroundThread, true);
+        try
+        {
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+        }
+        finally
+        {
+            if (attached) AttachThreadInput(current, foregroundThread, false);
+        }
+        for (var i = 0; i < 20; i++)
+        {
+            if (GetForegroundWindow() == hwnd) return true;
+            Thread.Sleep(50);
+        }
+        return false;
     }
 
     private static void WriteResponse(object response)

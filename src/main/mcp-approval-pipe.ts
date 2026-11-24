@@ -128,12 +128,17 @@ import {
 } from './runtime-state'
 import {
   clickAt,
-  clickByDescription,
+  clickUiTarget,
   describeCoordinateTarget,
+  describeTargetChanged,
+  describeUiLookupFailure,
+  describeUiTarget,
+  forbiddenUiTarget,
   moveMouseTo,
+  resolveUiTarget,
   takeScreenshot,
-  typeByDescription,
   typeText,
+  typeUiTarget,
   type MouseButton
 } from './computer-use-actions'
 import { clickInBrowserView, navigateBrowserView, screenshotBrowserView, typeInBrowserView } from './embedded-browser'
@@ -205,6 +210,8 @@ interface ComputerUseMouseClickRequest {
   panelId: string
   action: 'computerUseMouseClick'
   description?: string
+  /** E5.6: fragmento del titulo de la ventana del control (sin esto, la ventana al frente). */
+  window?: string
   x?: number
   y?: number
   button?: MouseButton
@@ -214,6 +221,8 @@ interface ComputerUseKeyboardTypeRequest {
   panelId: string
   action: 'computerUseKeyboardType'
   description?: string
+  /** E5.6: fragmento del titulo de la ventana del campo. */
+  window?: string
   text: string
 }
 
@@ -373,6 +382,7 @@ function parseRequest(raw: string): PipeRequest | null {
           panelId: parsed.panelId,
           action: 'computerUseMouseClick',
           description: p.description,
+          window: isNonEmptyString(p.window) ? p.window : undefined,
           x: typeof p.x === 'number' ? p.x : undefined,
           y: typeof p.y === 'number' ? p.y : undefined,
           button: p.button === 'right' ? 'right' : 'left'
@@ -381,7 +391,13 @@ function parseRequest(raw: string): PipeRequest | null {
       case 'computerUseKeyboardType': {
         const p = parsed as Partial<ComputerUseKeyboardTypeRequest>
         if (typeof p.text !== 'string' || !p.text) return null
-        return { panelId: parsed.panelId, action: 'computerUseKeyboardType', description: p.description, text: p.text }
+        return {
+          panelId: parsed.panelId,
+          action: 'computerUseKeyboardType',
+          description: p.description,
+          window: isNonEmptyString(p.window) ? p.window : undefined,
+          text: p.text
+        }
       }
       case 'browserNavigate': {
         const p = parsed as Partial<BrowserNavigateRequest>
@@ -657,25 +673,32 @@ async function handleComputerUseMouseClick(request: ComputerUseMouseClickRequest
   interrupted?: boolean
   blockedByUac?: boolean
   error?: string
+  /** E5.6: el objetivo aprobado (control, ventana y proceso). */
+  targetText?: string
 }> {
   if (!isComputerUseActiveForPanel(request.panelId)) return { ok: false, error: NOT_COMPUTER_USE_ACTIVE_ERROR }
   const button = request.button ?? 'left'
-  const detail = request.description
-    ? `Click en: "${request.description}"`
+  // E5.6: el objetivo se resuelve ANTES de pedir la aprobacion, igual que el "case" de tool-registry.ts (camino API).
+  const lookup = request.description ? await resolveUiTarget(request.description, request.window) : null
+  if (lookup && lookup.status !== 'ok') return { ok: false, error: describeUiLookupFailure(lookup, request.window, 'click', true) }
+  const target = lookup?.status === 'ok' ? lookup.target : null
+  const forbidden = target ? forbiddenUiTarget(target) : null
+  if (forbidden) return { ok: false, error: forbidden }
+  const detail = target
+    ? `Click en: "${request.description}"\nObjetivo: ${describeUiTarget(target)}`
     : `Click ${button === 'right' ? 'derecho' : 'izquierdo'} real en (${request.x}, ${request.y}).`
   const approved = await requestHardToolApproval(request.panelId, 'Click del mouse', detail)
   if (!approved) return { ok: false, error: 'El usuario rechazo el click del mouse.' }
   emitToolStatus(request.panelId, 'mouse_click', 'start')
   beginComputerUseAction(request.panelId)
   try {
-    // Mecanismo PRIMARIO: UI Automation real por nombre/tipo de control --
-    // mismo criterio real que el "case" de tool-registry.ts (camino API).
-    if (request.description) {
-      const result = await clickByDescription(request.description, button)
-      if (result.status === 'ok') return { ok: true, status: 'ok', controlType: result.controlType, name: result.name }
-      if (result.status === 'not_found') return { ok: false, status: 'not_found', candidates: result.candidates }
-      if (result.status === 'ambiguous') return { ok: false, status: 'ambiguous', candidates: result.candidates }
-      return { ok: false, error: `No se pudo resolver el click semantico real (${result.error ?? 'UI Automation no disponible'}) -- reintenta con "x"/"y" si el contenido no es semantico.` }
+    // Mecanismo PRIMARIO: UI Automation sobre el objetivo aprobado (si cambio, no actua).
+    if (request.description && target) {
+      const result = await clickUiTarget(request.description, target, button)
+      if (result.status === 'ok') return { ok: true, status: 'ok', controlType: target.controlType, name: target.name, targetText: describeUiTarget(target) }
+      if (result.status === 'target_changed') return { ok: false, error: `No se hizo el click: ${describeTargetChanged(result, target)}` }
+      if (result.status === 'not_found' || result.status === 'ambiguous') return { ok: false, error: 'No se hizo el click: el control ya no se encuentra en la ventana aprobada.' }
+      return { ok: false, error: `No se pudo hacer el click semantico real (${result.error ?? 'UI Automation no disponible'}).` }
     }
     const signal = sessionRegistry.get(request.panelId)?.turnAbortSignal?.signal
     const result = await clickAt({ x: request.x as number, y: request.y as number }, button, signal)
@@ -702,26 +725,34 @@ async function handleComputerUseKeyboardType(request: ComputerUseKeyboardTypeReq
   interrupted?: boolean
   blockedByUac?: boolean
   error?: string
+  /** E5.6: el objetivo aprobado (control, ventana y proceso). */
+  targetText?: string
 }> {
   if (!isComputerUseActiveForPanel(request.panelId)) return { ok: false, error: NOT_COMPUTER_USE_ACTIVE_ERROR }
-  const detail = request.description ? `Campo: "${request.description}"\nTexto: ${request.text}` : request.text
+  // E5.6: mismo objetivo aprobado que mouse_click.
+  const lookup = request.description ? await resolveUiTarget(request.description, request.window) : null
+  if (lookup && lookup.status !== 'ok') return { ok: false, error: describeUiLookupFailure(lookup, request.window, 'type', true) }
+  const target = lookup?.status === 'ok' ? lookup.target : null
+  const forbidden = target ? forbiddenUiTarget(target) : null
+  if (forbidden) return { ok: false, error: forbidden }
+  const detail = target ? `Campo: "${request.description}"\nObjetivo: ${describeUiTarget(target)}\nTexto: ${request.text}` : request.text
   const approved = await requestHardToolApproval(request.panelId, 'Escribir texto', detail)
   if (!approved) return { ok: false, error: 'El usuario rechazo escribir el texto.' }
   emitToolStatus(request.panelId, 'keyboard_type', 'start')
   beginComputerUseAction(request.panelId)
   try {
     const signal = sessionRegistry.get(request.panelId)?.turnAbortSignal?.signal
-    // Mecanismo PRIMARIO: UI Automation real por nombre/tipo de control --
-    // mismo criterio real que el "case" de tool-registry.ts (camino API).
-    if (request.description) {
-      const result = await typeByDescription(request.description, request.text, signal)
-      if (result.status === 'not_found') return { ok: false, status: 'not_found', candidates: result.candidates }
-      if (result.status === 'ambiguous') return { ok: false, status: 'ambiguous', candidates: result.candidates }
-      if (result.status === 'error') {
-        return { ok: false, error: `No se pudo resolver el campo real (${result.error ?? 'UI Automation no disponible'}) -- reintenta sin "description" si el foco ya esta en el campo correcto.` }
+    // Mecanismo PRIMARIO: UI Automation sobre el objetivo aprobado; cada caracter, solo con esa ventana al frente.
+    if (request.description && target) {
+      const result = await typeUiTarget(request.description, target, request.text, signal)
+      if (result.status === 'target_changed') return { ok: false, error: `No se escribio nada: ${describeTargetChanged(result, target)}` }
+      if (result.status === 'not_found' || result.status === 'ambiguous') return { ok: false, error: 'No se escribio nada: el campo ya no se encuentra en la ventana aprobada.' }
+      if (result.status === 'error') return { ok: false, error: `No se pudo escribir en el campo real (${result.error ?? 'UI Automation no disponible'}).` }
+      if (result.focusLost) {
+        return { ok: false, error: `Tipeo cortado: otra ventana paso al frente -- ${result.charsTyped}/${result.totalChars} caracteres llegaron al campo aprobado; ninguno a otra ventana.` }
       }
       if (result.interrupted) return { ok: false, interrupted: true, charsTyped: result.charsTyped, totalChars: result.totalChars }
-      return { ok: true, status: 'ok', charsTyped: result.charsTyped, totalChars: result.totalChars, controlType: result.controlType, name: result.name }
+      return { ok: true, status: 'ok', charsTyped: result.charsTyped, totalChars: result.totalChars, controlType: target.controlType, name: target.name, targetText: describeUiTarget(target) }
     }
     const result = await typeText(request.text, signal)
     if (result.blockedByUac) return { ok: false, error: 'Rechazado: el destino real es un dialogo de UAC -- prohibido sin excepcion.', blockedByUac: true }

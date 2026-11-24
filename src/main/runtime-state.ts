@@ -1185,8 +1185,10 @@ export function disablePlanMode(chatId: string): void {
 function requestToolApproval(chatId: string, title: string, detail: string, kind: ToolApprovalKind, remoteRequested: RemoteApprovalPolicy = 'reject-only'): Promise<boolean> {
   const session = getSession(chatId)
   const allowTrust = kind === 'session'
-  // E5.5: una dura o de receta nunca se aprueba desde el telefono, aunque el que pide diga otra cosa.
-  const remote: RemoteApprovalPolicy = kind === 'session' && remoteRequested === 'approve' ? 'approve' : 'reject-only'
+  // E5.5: una dura nunca se aprueba desde el telefono, aunque el que pide diga otra cosa. E5.6 (decision 3 del contrato
+  // E5, tomada por el usuario el 2026-11-23): una de receta, solo si la marca quien la pide -- la corrida de un
+  // procedimiento remoto cuyo plan solo edita archivos del workspace (tool-registry.ts, executeRecipeRun).
+  const remote: RemoteApprovalPolicy = (kind === 'session' || kind === 'recipe-run') && remoteRequested === 'approve' ? 'approve' : 'reject-only'
   if (allowTrust && session.toolTrustSession) {
     // E2.4: aprobada sola por la confianza de sesion -- queda registrado que no la decidio el humano en ese momento.
     recordApprovalDecided(chatId, { approvalId: randomUUID(), kind, title, decision: 'aprobada', origin: 'confianza', waitedMs: 0 })
@@ -1331,9 +1333,9 @@ export function requestSessionToolApproval(chatId: string, title: string, detail
  *    habrian auto-aprobado igual (requestToolApproval, mas arriba), y la corrida nunca pregunta mas que la suma
  *    de sus pasos.
  */
-export function requestRecipeRunApproval(chatId: string, title: string, detail: string): Promise<boolean> {
+export function requestRecipeRunApproval(chatId: string, title: string, detail: string, options?: ApprovalRequestOptions): Promise<boolean> {
   if (getSession(chatId).toolTrustSession) return Promise.resolve(true)
-  return requestToolApproval(chatId, title, detail, 'recipe-run')
+  return requestToolApproval(chatId, title, detail, 'recipe-run', options?.remote)
 }
 
 /**

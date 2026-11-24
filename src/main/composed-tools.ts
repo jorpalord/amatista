@@ -8,9 +8,11 @@
 // Modulo HOJA a proposito: nunca importa tool-registry.ts en runtime (solo tipos), asi que tool-registry.ts y
 // api-agent-runtime.ts pueden importarlo sin sumar ningun ciclo nuevo.
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { safeStorage } from 'electron'
 import { getAppDataSubdir } from './app-paths'
+import { safeStorageKeyOnDisk } from './safe-storage-guard'
 import type { ToolDefinition } from './tool-registry'
 
 export const COMPOSED_TOOL_PREFIX = 'composed__'
@@ -101,7 +103,55 @@ export interface ComposedRecipe {
   apply: RecipeStep[]
   createdAt: string
   approvedAt: string
+  /** E5.6: presente = es un procedimiento de Windows verificable (contrato E5 §3.5). Firmado con el resto. */
+  procedure?: ProcedureSpec
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// E5.6 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.5): procedimientos verificables de Windows.
+//
+// Una receta con `procedure`: comprueba `preconditions` antes de actuar (si no se cumplen, no hace nada), sus pasos de
+// Windows solo tocan las apps y ventanas de `scope`, y "completado" lo decide `verify` despues de actuar (reintentando
+// hasta `verifyWaitSeconds`). Las comprobaciones son declarativas y las evalua Amatista (procedure-checks.ts), nunca
+// el modelo. `remote: true` = se puede iniciar desde el telefono; solo se permite si sus acciones son ediciones de
+// archivos del workspace (decision del usuario, 2026-11-23: esa corrida tambien se puede aprobar desde el telefono).
+
+export type ProcedureCheck =
+  | { kind: 'process-running'; name: string; expect?: boolean }
+  | { kind: 'window-exists'; title: string; expect?: boolean }
+  | { kind: 'uia-value'; window: string; element: string; expect: string }
+  | { kind: 'file-exists'; path: string; expect?: boolean }
+
+export interface ProcedureScope {
+  /** Nombres de proceso de las apps que el procedimiento puede tocar (ej. "notepad"). */
+  apps: string[]
+  /** Fragmentos de titulo de las ventanas que puede tocar (opcional: sin esto, cualquier ventana de esas apps). */
+  windows?: string[]
+}
+
+export interface ProcedureSpec {
+  preconditions: ProcedureCheck[]
+  scope: ProcedureScope
+  verify: ProcedureCheck[]
+  /** Hasta cuantos segundos se reintenta `verify` (una app tarda en mostrar el cambio). */
+  verifyWaitSeconds: number
+  remote: boolean
+}
+
+export const MAX_PROCEDURE_CHECKS = 10
+export const MAX_VERIFY_WAIT_SECONDS = 60
+export const DEFAULT_VERIFY_WAIT_SECONDS = 10
+const MAX_CHECK_TEXT = 200
+const APP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._ -]{0,59}$/
+const CHECK_KINDS: ReadonlySet<string> = new Set(['process-running', 'window-exists', 'uia-value', 'file-exists'])
+
+/** Lo unico que puede hacer un procedimiento que se inicia desde el telefono: editar archivos del workspace (lo mismo
+ *  que el telefono ya puede aprobar de a una, E5.5). Ni comandos, ni nada de Windows, ni el navegador. */
+export const REMOTE_PROCEDURE_TOOLS: ReadonlySet<string> = new Set(['write_file', 'apply_patch', 'revert_file'])
+/** Pasos que actuan sobre una app de Windows por su nombre de proceso: deben estar en `scope.apps`. */
+export const APP_NAME_TOOLS: ReadonlySet<string> = new Set(['open_app', 'close_app'])
+/** Pasos que actuan sobre un control de Windows: dentro de un procedimiento, solo por descripcion (nunca coordenadas). */
+export const UI_TARGET_TOOLS: ReadonlySet<string> = new Set(['mouse_click', 'keyboard_type'])
 
 interface StoredRecipe extends ComposedRecipe {
   signature: string
@@ -376,6 +426,11 @@ function validateNestedRecipe(childName: string, args: Record<string, unknown>, 
     scope.errors.push(`${at}.tool: no existe una herramienta compuesta aprobada "${COMPOSED_TOOL_PREFIX}${childName}".`)
     return 0
   }
+  // E5.6: anidado, el plan se aplana y las comprobaciones de un procedimiento no correrian -- nunca se anida uno.
+  if (child.procedure) {
+    scope.errors.push(`${at}.tool: "${COMPOSED_TOOL_PREFIX}${childName}" es un procedimiento: no se usa dentro de otra receta (sus comprobaciones no correrian).`)
+    return 0
+  }
   // Sin reordenamiento oculto: una receta hija solo puede ser "pura" para la seccion donde se usa. Si una hija con
   // discover estuviera en el apply del padre, sus lecturas correrian ANTES de los efectos anteriores del padre.
   if (scope.phase === 'discover' && child.apply.length > 0) {
@@ -448,6 +503,8 @@ function validateRecipeInternal(raw: unknown, env: RecipeValidationEnv, chain: r
   }
   const applyScope: ValidationScope = { ...base, phase: 'apply', visible: discoverVisible }
   const worstCaseEffectCalls = validateSteps(raw.apply, applyScope, 'apply')
+  // E5.6: el procedimiento se valida con los pasos ya sanos (recorre las recetas hijas por su nombre).
+  if (raw.procedure !== undefined && errors.length === 0) validateProcedure(raw.procedure, inputNames, raw.apply, env, errors)
 
   const depth = 1 + childDepth.max
   if (depth > MAX_RECIPE_NESTING) {
@@ -461,6 +518,210 @@ function validateRecipeInternal(raw: unknown, env: RecipeValidationEnv, chain: r
   }
   if (errors.length > 0) return fail()
   return { ok: true, errors, depth, worstCaseDiscoveryCalls, worstCaseEffectCalls }
+}
+
+// ---- E5.6: validacion del procedimiento ----
+
+const CHECK_FIELDS: Record<string, readonly string[]> = {
+  'process-running': ['kind', 'name', 'expect'],
+  'window-exists': ['kind', 'title', 'expect'],
+  'uia-value': ['kind', 'window', 'element', 'expect'],
+  'file-exists': ['kind', 'path', 'expect']
+}
+
+/** Texto de una comprobacion: no vacio, sin caracteres de control, y como plantilla solo `{{input.X}}`. */
+function validateCheckText(value: unknown, inputs: ReadonlySet<string>, where: string, errors: string[], allowEmpty = false): void {
+  if (typeof value !== 'string' || (!allowEmpty && !value.trim())) {
+    errors.push(`${where}: debe ser un texto${allowEmpty ? '' : ' no vacio'}.`)
+    return
+  }
+  if (value.length > MAX_CHECK_TEXT) errors.push(`${where}: maximo ${MAX_CHECK_TEXT} caracteres.`)
+  if (/[\u0000-\u001f]/.test(value)) errors.push(`${where}: sin saltos de linea ni caracteres de control.`)
+  for (const match of value.matchAll(REF_RE)) {
+    const segments = match[1].split('.')
+    if (segments.length !== 2 || segments[0] !== 'input' || !inputs.has(segments[1])) {
+      errors.push(`${where}: "{{${match[1]}}}" -- en una comprobacion solo se usa {{input.X}} de un input declarado.`)
+    }
+  }
+  const leftover = value.replace(REF_RE, '')
+  if (leftover.includes('{{') || leftover.includes('}}')) errors.push(`${where}: llaves {{ }} desbalanceadas.`)
+}
+
+function validateCheck(raw: unknown, inputs: ReadonlySet<string>, where: string, errors: string[]): void {
+  if (!isRecord(raw) || typeof raw.kind !== 'string' || !CHECK_KINDS.has(raw.kind)) {
+    errors.push(`${where}.kind: uno de ${[...CHECK_KINDS].join(', ')}.`)
+    return
+  }
+  const allowed = CHECK_FIELDS[raw.kind]
+  for (const key of Object.keys(raw)) {
+    if (!allowed.includes(key)) errors.push(`${where}: campo desconocido "${key}" para "${raw.kind}" (campos: ${allowed.join(', ')}).`)
+  }
+  const booleanExpect = (): void => {
+    if (raw.expect !== undefined && typeof raw.expect !== 'boolean') errors.push(`${where}.expect: true o false (por defecto true).`)
+  }
+  switch (raw.kind) {
+    case 'process-running':
+      validateCheckText(raw.name, inputs, `${where}.name`, errors)
+      if (typeof raw.name === 'string' && !raw.name.includes('{{') && !APP_NAME_RE.test(raw.name)) {
+        errors.push(`${where}.name: nombre de proceso sin ".exe" ni rutas (ej. "notepad").`)
+      }
+      booleanExpect()
+      return
+    case 'window-exists':
+      validateCheckText(raw.title, inputs, `${where}.title`, errors)
+      booleanExpect()
+      return
+    case 'uia-value':
+      validateCheckText(raw.window, inputs, `${where}.window`, errors)
+      validateCheckText(raw.element, inputs, `${where}.element`, errors)
+      validateCheckText(raw.expect, inputs, `${where}.expect`, errors, true)
+      return
+    case 'file-exists':
+      validateCheckText(raw.path, inputs, `${where}.path`, errors)
+      booleanExpect()
+  }
+}
+
+function validateCheckList(raw: unknown, inputs: ReadonlySet<string>, where: string, errors: string[], minimum: number): void {
+  if (raw === undefined && minimum === 0) return
+  if (!Array.isArray(raw) || raw.length < minimum || raw.length > MAX_PROCEDURE_CHECKS) {
+    errors.push(`${where}: lista de ${minimum} a ${MAX_PROCEDURE_CHECKS} comprobaciones.`)
+    return
+  }
+  raw.forEach((check, index) => validateCheck(check, inputs, `${where}[${index}]`, errors))
+}
+
+interface ApplyCallRef { tool: string; args: Record<string, unknown>; at: string }
+
+/** Todas las llamadas que puede hacer `apply`, con las de las recetas hijas (por su nombre). La estructura ya se valido. */
+function collectApplyCalls(steps: unknown, env: RecipeValidationEnv, at: string, out: ApplyCallRef[], depth = 0): void {
+  if (!Array.isArray(steps) || depth > MAX_RECIPE_NESTING + MAX_FOREACH_DEPTH) return
+  steps.forEach((step, index) => {
+    if (!isRecord(step)) return
+    const where = `${at}[${index}]`
+    if (Array.isArray(step.steps)) collectApplyCalls(step.steps, env, `${where}.steps`, out, depth + 1)
+    if (typeof step.tool !== 'string') return
+    if (step.tool.startsWith(COMPOSED_TOOL_PREFIX)) {
+      const child = env.loadRecipe(step.tool.slice(COMPOSED_TOOL_PREFIX.length))
+      if (child) collectApplyCalls(child.apply, env, `${where} > ${child.name}`, out, depth + 1)
+      return
+    }
+    out.push({ tool: step.tool, args: isRecord(step.args) ? step.args : {}, at: where })
+  })
+}
+
+const PROCEDURE_FIELDS = ['preconditions', 'scope', 'verify', 'verifyWaitSeconds', 'remote']
+
+function validateProcedure(raw: unknown, inputs: ReadonlySet<string>, apply: unknown, env: RecipeValidationEnv, errors: string[]): void {
+  if (!isRecord(raw)) {
+    errors.push('"procedure": debe ser un objeto {preconditions, scope, verify, verifyWaitSeconds?, remote?}.')
+    return
+  }
+  for (const key of Object.keys(raw)) {
+    if (!PROCEDURE_FIELDS.includes(key)) errors.push(`procedure: campo desconocido "${key}" (campos: ${PROCEDURE_FIELDS.join(', ')}).`)
+  }
+  validateCheckList(raw.preconditions, inputs, 'procedure.preconditions', errors, 0)
+  // Sin verify no hay procedimiento: "completado" lo decide verify (contrato E5 §3.5).
+  validateCheckList(raw.verify, inputs, 'procedure.verify', errors, 1)
+  let apps: string[] = []
+  const scope = raw.scope
+  if (!isRecord(scope) || !Array.isArray(scope.apps) || scope.apps.length > 10) {
+    errors.push('procedure.scope: {apps: [nombres de proceso, hasta 10], windows?: [fragmentos de titulo, hasta 10]}.')
+  } else {
+    for (const key of Object.keys(scope)) {
+      if (key !== 'apps' && key !== 'windows') errors.push(`procedure.scope: campo desconocido "${key}".`)
+    }
+    scope.apps.forEach((app, index) => {
+      if (typeof app !== 'string' || !APP_NAME_RE.test(app)) errors.push(`procedure.scope.apps[${index}]: nombre de proceso sin ".exe" ni rutas (ej. "notepad").`)
+    })
+    apps = scope.apps.filter((app): app is string => typeof app === 'string')
+    if (scope.windows !== undefined) {
+      if (!Array.isArray(scope.windows) || scope.windows.length > 10) errors.push('procedure.scope.windows: lista de hasta 10 fragmentos de titulo.')
+      else scope.windows.forEach((title, index) => {
+        if (typeof title !== 'string' || !title.trim() || title.length > 120 || title.includes('{{') || /[\u0000-\u001f]/.test(title)) {
+          errors.push(`procedure.scope.windows[${index}]: texto literal de 1 a 120 caracteres.`)
+        }
+      })
+    }
+  }
+  const wait = raw.verifyWaitSeconds
+  if (wait !== undefined && (typeof wait !== 'number' || !Number.isInteger(wait) || wait < 0 || wait > MAX_VERIFY_WAIT_SECONDS)) {
+    errors.push(`procedure.verifyWaitSeconds: entero de 0 a ${MAX_VERIFY_WAIT_SECONDS}.`)
+  }
+  if (raw.remote !== undefined && typeof raw.remote !== 'boolean') errors.push('procedure.remote: true o false.')
+
+  const calls: ApplyCallRef[] = []
+  collectApplyCalls(apply, env, 'apply', calls)
+  const lowerApps = new Set(apps.map(app => app.toLowerCase()))
+  for (const call of calls) {
+    if (call.tool === 'mouse_move') {
+      errors.push(`${call.at}: en un procedimiento no se usa mouse_move (no tiene un objetivo que se pueda comprobar); usa mouse_click con "description".`)
+      continue
+    }
+    if (UI_TARGET_TOOLS.has(call.tool)) {
+      if (typeof call.args.description !== 'string' || !call.args.description.trim()) {
+        errors.push(`${call.at}: en un procedimiento, ${call.tool} va por "description" (el control por su nombre), nunca por coordenadas.`)
+      }
+      if ('x' in call.args || 'y' in call.args) errors.push(`${call.at}: en un procedimiento, ${call.tool} no usa coordenadas.`)
+    }
+    if ((UI_TARGET_TOOLS.has(call.tool) || APP_NAME_TOOLS.has(call.tool)) && apps.length === 0) {
+      errors.push(`${call.at}: ${call.tool} toca una app de Windows -- declara cuales en procedure.scope.apps.`)
+    }
+    if (APP_NAME_TOOLS.has(call.tool) && typeof call.args.name === 'string' && !call.args.name.includes('{{') && !lowerApps.has(call.args.name.toLowerCase())) {
+      errors.push(`${call.at}: "${call.args.name}" no esta en procedure.scope.apps (${apps.join(', ') || 'vacio'}).`)
+    }
+    if (raw.remote === true && !REMOTE_PROCEDURE_TOOLS.has(call.tool)) {
+      errors.push(`${call.at}: un procedimiento que se inicia desde el telefono solo edita archivos del workspace (${[...REMOTE_PROCEDURE_TOOLS].join(', ')}); "${call.tool}" no.`)
+    }
+  }
+}
+
+function normalizeCheck(raw: Record<string, unknown>): ProcedureCheck {
+  switch (raw.kind) {
+    case 'process-running': return { kind: 'process-running', name: String(raw.name), expect: raw.expect !== false }
+    case 'window-exists': return { kind: 'window-exists', title: String(raw.title), expect: raw.expect !== false }
+    case 'uia-value': return { kind: 'uia-value', window: String(raw.window), element: String(raw.element), expect: String(raw.expect) }
+    default: return { kind: 'file-exists', path: String(raw.path), expect: raw.expect !== false }
+  }
+}
+
+/** La forma que se guarda (y se firma) de un procedimiento ya validado: con los valores por defecto explicitos. */
+export function normalizeProcedureSpec(raw: Record<string, unknown>): ProcedureSpec {
+  const checks = (list: unknown): ProcedureCheck[] => (Array.isArray(list) ? list : []).filter(isRecord).map(normalizeCheck)
+  const scope = isRecord(raw.scope) ? raw.scope : {}
+  const windows = Array.isArray(scope.windows) ? scope.windows.map(String) : undefined
+  return {
+    preconditions: checks(raw.preconditions),
+    scope: { apps: Array.isArray(scope.apps) ? scope.apps.map(String) : [], ...(windows ? { windows } : {}) },
+    verify: checks(raw.verify),
+    verifyWaitSeconds: typeof raw.verifyWaitSeconds === 'number' ? raw.verifyWaitSeconds : DEFAULT_VERIFY_WAIT_SECONDS,
+    remote: raw.remote === true
+  }
+}
+
+/** Texto legible de una comprobacion (dialogo de creacion, resultado, telefono). */
+export function describeCheck(check: ProcedureCheck): string {
+  const not = (expect: boolean | undefined): string => (expect === false ? 'NO ' : '')
+  switch (check.kind) {
+    case 'process-running': return `${check.expect === false ? 'NO esta' : 'Esta'} corriendo el proceso "${check.name}"`
+    case 'window-exists': return `${not(check.expect)}hay una ventana con "${check.title}" en el titulo`
+    case 'uia-value': return `En la ventana "${check.window}", "${check.element}" vale "${check.expect}"`
+    case 'file-exists': return `${not(check.expect)}existe el archivo "${check.path}"`
+  }
+}
+
+function describeProcedure(spec: ProcedureSpec, lines: string[]): void {
+  lines.push('', 'Es un PROCEDIMIENTO verificable: "completado" lo deciden las comprobaciones de despues, no haber hecho los pasos.')
+  lines.push('Antes de actuar comprueba (si algo no se cumple, no hace nada):')
+  if (spec.preconditions.length === 0) lines.push('  (nada)')
+  for (const check of spec.preconditions) lines.push(`  - ${describeCheck(check)}`)
+  const windows = spec.scope.windows?.length ? `; ventanas: ${spec.scope.windows.map(title => `"${title}"`).join(', ')}` : ''
+  lines.push(`Alcance: solo toca las apps ${spec.scope.apps.length ? spec.scope.apps.join(', ') : '(ninguna)'}${windows}.`)
+  lines.push(`Despues comprueba (reintenta hasta ${spec.verifyWaitSeconds} s; si algo no se cumple, queda FALLIDO; si no se puede comprobar, PENDIENTE DE COMPROBAR):`)
+  for (const check of spec.verify) lines.push(`  - ${describeCheck(check)}`)
+  lines.push(spec.remote
+    ? 'Se puede iniciar desde el telefono: SI. Solo edita archivos del workspace, y la aprobacion de cada corrida tambien se puede dar desde el telefono.'
+    : 'Se puede iniciar desde el telefono: NO.')
 }
 
 export function validateRecipe(raw: unknown, env: RecipeValidationEnv): RecipeValidationResult {
@@ -480,7 +741,10 @@ export const RECIPE_FORMAT_GUIDE = `Formato de propose_composed_tool (inputs/dis
 - Referencias: {{input.X}}, {{steps.ID.output|ok|items|lines}}, {{VAR.campo}} dentro de un foreach. En apply, iterando los registros de un foreach de discover: {{r.item.path}}, {{r.leido.output}}.
 - Items de list_dir: {type, name, path}; search_files: {path, line, text}; git_status: {status, path}. read_file expone lines y chars.
 - Condicion (if en un paso, where en un foreach): {"field":"{{f.name}}","op":"eq|neq|contains|startsWith|endsWith|gt|lt","value":"literal"}.
-- Maximo ${MAX_FOREACH_DEPTH} foreach anidados, ${MAX_FOREACH_ITERATIONS} iteraciones por foreach, ${MAX_EFFECT_CALLS} acciones y ${MAX_DISCOVERY_CALLS} lecturas por corrida, ${MAX_RECIPE_NESTING} niveles de recetas anidadas.`
+- Maximo ${MAX_FOREACH_DEPTH} foreach anidados, ${MAX_FOREACH_ITERATIONS} iteraciones por foreach, ${MAX_EFFECT_CALLS} acciones y ${MAX_DISCOVERY_CALLS} lecturas por corrida, ${MAX_RECIPE_NESTING} niveles de recetas anidadas.
+- Procedimiento verificable de Windows (opcional, "procedure"): {"preconditions":[...],"scope":{"apps":["notepad"],"windows":["Bloc de notas"]},"verify":[...],"verifyWaitSeconds":10,"remote":false}.
+  Comprobaciones (preconditions antes de actuar, verify despues; verify decide "completado"): {"kind":"process-running","name":"notepad"}, {"kind":"window-exists","title":"Bloc de notas"}, {"kind":"uia-value","window":"Bloc de notas","element":"Nombre","expect":"valor"}, {"kind":"file-exists","path":"salida.txt"}; "expect":false para lo contrario. Solo {{input.X}} como plantilla.
+  En un procedimiento: mouse_click/keyboard_type van por "description" (y "window"), nunca coordenadas; open_app/close_app y los controles solo de las apps de scope.apps; remote:true solo si apply edita archivos (write_file, apply_patch, revert_file).`
 
 /** Acepta inputs/discover/apply como JSON en string (protocolo de texto de DeepSeek PWA, o el schema nativo, que
  *  los declara como string) o ya parseados. */
@@ -497,6 +761,19 @@ export function normalizeProposal(args: Record<string, unknown>): { ok: true; re
     } else {
       recipe[key] = value === undefined ? [] : value
     }
+  }
+  // E5.6: `procedure` es opcional; presente = procedimiento verificable.
+  const procedure = args.procedure
+  if (typeof procedure === 'string') {
+    if (procedure.trim()) {
+      try {
+        recipe.procedure = JSON.parse(procedure)
+      } catch (error) {
+        return { ok: false, error: `"procedure" no es JSON valido: ${error instanceof Error ? error.message : String(error)}` }
+      }
+    }
+  } else if (procedure !== undefined && procedure !== null) {
+    recipe.procedure = procedure
   }
   return { ok: true, recipe }
 }
@@ -764,21 +1041,98 @@ export class RecipeRunGrant {
 
 const RECIPES_SUBDIR = ['.amatista', 'composed-tools']
 
+// E5.6 (decision 5 del contrato E5, tomada por el usuario el 2026-11-23): la clave se guarda CIFRADA con safeStorage
+// (DPAPI del usuario de Windows) en `composed-tools.key.enc`. La de antes (`composed-tools.key`, hex en texto plano) se
+// migra: es la MISMA clave, asi que las recetas ya aprobadas siguen valiendo. La copia en texto plano se borra recien
+// cuando la clave maestra de safeStorage ya esta en disco (E1.8: en el primer arranque de un perfil nuevo tarda unos
+// 10 s; si la app muriera antes, lo cifrado no se podria leer). Si la clave cifrada no se puede descifrar (otro usuario
+// de Windows u otra maquina), ninguna receta se verifica (falla cerrada); proponer una nueva aparta la ilegible (nunca
+// la borra) y crea otra. Sin cifrado disponible (fuera de Windows), el comportamiento de antes.
+const LEGACY_KEY_FILE = 'composed-tools.key'
+const ENCRYPTED_KEY_FILE = 'composed-tools.key.enc'
+export const UNREADABLE_KEY_MESSAGE =
+  'La clave que firma las herramientas compuestas no se pudo descifrar (otro usuario de Windows u otra maquina): ' +
+  'ninguna receta se verifica ni corre. Proponer una herramienta nueva crea otra clave; las anteriores hay que borrarlas y volver a proponerlas.'
+
 let cachedKey: Buffer | null = null
-function signingKey(): Buffer {
-  if (cachedKey) return cachedKey
-  const keyPath = path.join(getAppDataSubdir('config'), 'composed-tools.key')
-  if (existsSync(keyPath)) {
-    cachedKey = Buffer.from(readFileSync(keyPath, 'utf8').trim(), 'hex')
-  } else {
-    cachedKey = randomBytes(32)
-    writeFileSync(keyPath, cachedKey.toString('hex'), { encoding: 'utf8', mode: 0o600 })
-  }
-  return cachedKey
+
+function keyPaths(): { legacy: string; encrypted: string } {
+  const dir = getAppDataSubdir('config')
+  return { legacy: path.join(dir, LEGACY_KEY_FILE), encrypted: path.join(dir, ENCRYPTED_KEY_FILE) }
 }
 
-function signRecipe(recipe: ComposedRecipe): string {
-  return createHmac('sha256', signingKey()).update(canonicalJson(recipe)).digest('hex')
+/** Se puede cifrar de forma duradera: hay cifrado y la clave maestra ya esta en disco (o no se puede saber). */
+function canEncryptDurably(): boolean {
+  return safeStorage.isEncryptionAvailable() && safeStorageKeyOnDisk() !== false
+}
+
+function readEncryptedKey(file: string): Buffer | null {
+  try {
+    const key = Buffer.from(safeStorage.decryptString(readFileSync(file)).trim(), 'hex')
+    return key.length === 32 ? key : null
+  } catch {
+    return null
+  }
+}
+
+/** Escribe la clave cifrada y comprueba que se lee igual antes de darla por buena. */
+function writeEncryptedKey(file: string, key: Buffer): boolean {
+  const tmp = `${file}.tmp-${process.pid}`
+  writeFileSync(tmp, safeStorage.encryptString(key.toString('hex')), { mode: 0o600 })
+  const readBack = readEncryptedKey(tmp)
+  if (!readBack || !readBack.equals(key)) {
+    try { unlinkSync(tmp) } catch { /* nada que limpiar */ }
+    return false
+  }
+  renameSync(tmp, file)
+  return true
+}
+
+function removeLegacyKey(file: string): void {
+  try { unlinkSync(file) } catch { /* ya no estaba */ }
+}
+
+/** La clave de firma; null = hay una clave cifrada que no se puede descifrar. `create`: al guardar una receta, una
+ *  clave ilegible se aparta y se crea otra (al cargar nunca). */
+function signingKey(options: { create: boolean } = { create: false }): Buffer | null {
+  if (cachedKey) return cachedKey
+  const { legacy, encrypted } = keyPaths()
+  if (existsSync(encrypted)) {
+    const key = readEncryptedKey(encrypted)
+    if (key) {
+      // Una migracion anterior que no pudo borrar la copia en texto plano: se borra ahora si es la misma clave.
+      if (existsSync(legacy) && canEncryptDurably()) {
+        const plain = Buffer.from(readFileSync(legacy, 'utf8').trim(), 'hex')
+        if (plain.equals(key)) removeLegacyKey(legacy)
+      }
+      cachedKey = key
+      return key
+    }
+    if (!options.create) return null
+    renameSync(encrypted, `${encrypted}.ilegible-${Date.now()}`)
+  }
+  if (existsSync(legacy)) {
+    const key = Buffer.from(readFileSync(legacy, 'utf8').trim(), 'hex')
+    if (canEncryptDurably() && writeEncryptedKey(encrypted, key)) removeLegacyKey(legacy)
+    cachedKey = key
+    return key
+  }
+  const key = randomBytes(32)
+  if (!(canEncryptDurably() && writeEncryptedKey(encrypted, key))) {
+    // Sin cifrado duradero todavia: como antes (se migra en la proxima carga).
+    writeFileSync(legacy, key.toString('hex'), { encoding: 'utf8', mode: 0o600 })
+  }
+  cachedKey = key
+  return key
+}
+
+/** Solo pruebas: olvida la clave en memoria (para volver a leerla del disco). */
+export function resetRecipeSigningKeyCacheForTests(): void {
+  cachedKey = null
+}
+
+function signRecipe(recipe: ComposedRecipe, key: Buffer): string {
+  return createHmac('sha256', key).update(canonicalJson(recipe)).digest('hex')
 }
 
 function recipeFromStored(stored: Record<string, unknown>): ComposedRecipe {
@@ -790,7 +1144,9 @@ function recipeFromStored(stored: Record<string, unknown>): ComposedRecipe {
     discover: stored.discover as RecipeStep[],
     apply: stored.apply as RecipeStep[],
     createdAt: stored.createdAt as string,
-    approvedAt: stored.approvedAt as string
+    approvedAt: stored.approvedAt as string,
+    // E5.6: el procedimiento entra en lo firmado -- cambiarlo a mano (por ejemplo, marcarlo remoto) invalida la firma.
+    ...(stored.procedure !== undefined ? { procedure: stored.procedure as ProcedureSpec } : {})
   }
 }
 
@@ -820,7 +1176,9 @@ export function loadStoredRecipe(workspace: string, name: string): { ok: true; r
     return { ok: false, error: `La herramienta compuesta "${name}" no tiene una firma de aprobacion valida.` }
   }
   const recipe = recipeFromStored(parsed)
-  const expected = Buffer.from(signRecipe(recipe), 'hex')
+  const key = signingKey()
+  if (!key) return { ok: false, error: UNREADABLE_KEY_MESSAGE }
+  const expected = Buffer.from(signRecipe(recipe, key), 'hex')
   const actual = Buffer.from(parsed.signature, 'hex')
   if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
     return { ok: false, error: `La herramienta compuesta "${name}" fue modificada fuera del flujo de aprobacion -- no se ejecuta. Borrala y volve a proponerla.` }
@@ -832,7 +1190,9 @@ export function saveRecipe(workspace: string, recipe: ComposedRecipe): string {
   const file = recipePath(workspace, recipe.name)
   if (!file) throw new Error(`Nombre de herramienta compuesta invalido: ${recipe.name}`)
   mkdirSync(path.dirname(file), { recursive: true })
-  const stored: StoredRecipe = { ...recipe, signature: signRecipe(recipe) }
+  const key = signingKey({ create: true })
+  if (!key) throw new Error(UNREADABLE_KEY_MESSAGE)
+  const stored: StoredRecipe = { ...recipe, signature: signRecipe(recipe, key) }
   const tmp = `${file}.tmp-${process.pid}`
   writeFileSync(tmp, `${JSON.stringify(stored, null, 2)}\n`, 'utf8')
   renameSync(tmp, file)
@@ -858,8 +1218,9 @@ export function listComposedToolDefinitions(workspace: string | undefined): Tool
   return listStoredRecipes(workspace).map(recipe => ({
     name: `${COMPOSED_TOOL_PREFIX}${recipe.name}`,
     description:
-      `Herramienta compuesta (receta aprobada por el usuario): ${recipe.description} ` +
-      'Primero lee (solo lectura) y despues, si hay acciones con efectos, pide UNA aprobacion con el alcance real antes de cambiar nada.',
+      `${recipe.procedure ? 'Procedimiento verificable (aprobado por el usuario)' : 'Herramienta compuesta (receta aprobada por el usuario)'}: ${recipe.description} ` +
+      'Primero lee (solo lectura) y despues, si hay acciones con efectos, pide UNA aprobacion con el alcance real antes de cambiar nada.' +
+      (recipe.procedure ? ' Comprueba sus precondiciones antes de actuar y su resultado despues: "completado" solo si las comprobaciones se cumplen.' : ''),
     parameters: {
       type: 'object',
       properties: Object.fromEntries(recipe.inputs.map(input => [input.name, { type: 'string', description: input.description }])),
@@ -919,7 +1280,7 @@ function describeSteps(steps: RecipeStep[], indent: string, numbering: string, l
   })
 }
 
-export function describeRecipeForCreation(recipe: Pick<ComposedRecipe, 'name' | 'description' | 'inputs' | 'discover' | 'apply'>, validation: RecipeValidationResult): string {
+export function describeRecipeForCreation(recipe: Pick<ComposedRecipe, 'name' | 'description' | 'inputs' | 'discover' | 'apply' | 'procedure'>, validation: RecipeValidationResult): string {
   const lines: string[] = [
     `Herramienta nueva: ${COMPOSED_TOOL_PREFIX}${recipe.name}`,
     `Para que sirve: ${recipe.description}`,
@@ -932,6 +1293,7 @@ export function describeRecipeForCreation(recipe: Pick<ComposedRecipe, 'name' | 
   lines.push('', 'Despues, con UNA aprobacion tuya por corrida (mostrando el alcance real, archivo por archivo):')
   if (recipe.apply.length) describeSteps(recipe.apply, '  ', '', lines)
   else lines.push('  (nada -- esta herramienta solo lee)')
+  if (recipe.procedure) describeProcedure(recipe.procedure, lines)
   lines.push(
     '',
     `Peor caso por corrida: hasta ${validation.worstCaseDiscoveryCalls} lecturas y ${validation.worstCaseEffectCalls} acciones con efectos.`,

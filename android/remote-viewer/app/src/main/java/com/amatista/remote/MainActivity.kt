@@ -175,12 +175,14 @@ private fun PairedApp() {
     var openChat by remember { mutableStateOf<String?>(null) }
     var tasksOpen by remember { mutableStateOf(false) }
     var openTask by remember { mutableStateOf<String?>(null) }
+    var proceduresOpen by remember { mutableStateOf(false) }
     val chat = openChat
     val task = openTask
     when {
         task != null -> TaskScreen(task, onBack = { openTask = null })
         tasksOpen -> TasksScreen(onOpen = { openTask = it }, onBack = { tasksOpen = false })
-        chat != null -> ChatScreen(chat, onBack = { openChat = null })
+        chat != null && proceduresOpen -> ProceduresScreen(chat, onBack = { proceduresOpen = false })
+        chat != null -> ChatScreen(chat, onBack = { openChat = null }, onProcedures = { proceduresOpen = true })
         else -> ChatListScreen(onOpen = { openChat = it }, onTasks = { tasksOpen = true })
     }
 }
@@ -194,7 +196,7 @@ private fun ControlCard() {
     Column(Modifier.fillMaxWidth().padding(top = 8.dp).background(Color(0xFF2B2420), RoundedCornerShape(10.dp)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         when {
             info.hasControl -> {
-                Text("Control activo: podés mandar mensajes a un chat conectado, detener turnos, aceptar tareas y responder aprobaciones desde acá.", color = Color(0xFFE8B9A4))
+                Text("Control activo: podés mandar mensajes a un chat conectado, detener turnos, aceptar tareas, responder aprobaciones e iniciar procedimientos desde acá.", color = Color(0xFFE8B9A4))
                 Text("Vence el ${info.controlExpiresAt?.take(10) ?: "?"} si no se usa · firma: ${info.keyProtection ?: "?"}", color = Color(0xFF9E9E9E), fontSize = 12.sp)
             }
             !info.controlEnabled -> Text(
@@ -215,7 +217,7 @@ private fun ControlCard() {
                     TextButton(onClick = { RemoteSession.resetControlError() }) { Text("Volver a intentar") }
                 }
                 ControlPhase.Idle -> {
-                    Text("Con control podés mandar mensajes a un chat conectado en la PC, detener un turno en curso, aceptar una tarea que revisaste y responder aprobaciones (aprobar solo las blandas; rechazar cualquiera). Se confirma en la PC con 6 dígitos y cada pedido va firmado con una clave que no sale del teléfono.", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+                    Text("Con control podés mandar mensajes a un chat conectado en la PC, detener un turno en curso, aceptar una tarea que revisaste, responder aprobaciones (aprobar solo las blandas; rechazar cualquiera) e iniciar los procedimientos que la PC marcó como remotos. Se confirma en la PC con 6 dígitos y cada pedido va firmado con una clave que no sale del teléfono.", color = Color(0xFF9E9E9E), fontSize = 12.sp)
                     OutlinedButton(onClick = { RemoteSession.requestControl() }, modifier = Modifier.fillMaxWidth()) { Text("Pedir control") }
                 }
             }
@@ -464,7 +466,7 @@ private fun ChatListScreen(onOpen: (String) -> Unit, onTasks: () -> Unit) {
 }
 
 @Composable
-private fun ChatScreen(chatId: String, onBack: () -> Unit) {
+private fun ChatScreen(chatId: String, onBack: () -> Unit, onProcedures: () -> Unit) {
     BackHandler(onBack = onBack)
     val chats by RemoteSession.chats.collectAsState()
     val messages by RemoteSession.messages.collectAsState()
@@ -489,7 +491,9 @@ private fun ChatScreen(chatId: String, onBack: () -> Unit) {
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             TextButton(onClick = onBack) { Text("← Chats") }
-            Text(chat?.title ?: chatId, style = MaterialTheme.typography.titleMedium)
+            Text(chat?.title ?: chatId, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+            // E5.6: los procedimientos remotos de este chat (solo con control).
+            if (me?.hasControl == true) TextButton(onClick = onProcedures) { Text("Procedimientos") }
         }
         LinkBadge()
         flags[chatId]?.let { Text(it, color = Color(0xFFFF8A80), fontSize = 12.sp) }
@@ -564,6 +568,120 @@ private fun ChatScreen(chatId: String, onBack: () -> Unit) {
             }
         }
     }
+}
+
+// ------------------------------------------------------------------------------------------------ E5.6: procedimientos
+/** Los procedimientos remotos de un chat: que comprueban antes y despues, que hacen, sus datos e Iniciar; las aprobaciones
+ *  del chat (la corrida de uno que solo edita archivos se aprueba desde aca) y los ultimos resultados, que decide la
+ *  comprobacion de despues, nunca haber hecho los pasos. */
+@Composable
+private fun ProceduresScreen(chatId: String, onBack: () -> Unit) {
+    BackHandler(onBack = onBack)
+    val chats by RemoteSession.chats.collectAsState()
+    val procedures by RemoteSession.procedures.collectAsState()
+    val requests by RemoteSession.procedureRequests.collectAsState()
+    val pendingApprovals by RemoteSession.pendingApprovals.collectAsState()
+    val answering by RemoteSession.answering.collectAsState()
+    val activity by RemoteSession.activity.collectAsState()
+    val notices by RemoteSession.notices.collectAsState()
+    val chat = chats.firstOrNull { it.id == chatId }
+    val state = procedures[chatId]
+    val request = requests[chatId]
+    val busy = activity[chatId] != null || state?.runningRunId != null
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(chatId) { RemoteSession.refreshProceduresAsync(chatId); RemoteSession.refreshApprovalsAsync(chatId) }
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp)) {
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            TextButton(onClick = onBack) { Text("← Chat") }
+            Text("Procedimientos", style = MaterialTheme.typography.titleMedium)
+        }
+        Text(chat?.title ?: chatId, color = Color(0xFF9E9E9E), fontSize = 12.sp)
+        LinkBadge()
+        pendingApprovals[chatId].orEmpty().take(2).forEach { ApprovalCard(chatId, it, it.id in answering) }
+        if (busy) {
+            Text("Trabajando en la PC…", color = Color(0xFFC5935F), fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+            OutlinedButton(onClick = { RemoteSession.cancelTurn(chatId) }, modifier = Modifier.fillMaxWidth()) { Text("Detener en la PC") }
+        }
+        notices[chatId]?.let { Text(it, color = Color(0xFFE8B9A4), fontSize = 13.sp) }
+        if (request?.unknown == true) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            TextButton(onClick = { RemoteSession.retryProcedure(chatId) }) { Text("Reintentar «${request.name}»") }
+            TextButton(onClick = { RemoteSession.discardProcedureRequest(chatId) }) { Text("Descartar") }
+        }
+        LazyColumn(Modifier.weight(1f).padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            when {
+                state == null -> item { Text("Cargando…", color = Color(0xFF9E9E9E)) }
+                !state.connected -> item { Text("Este chat no está conectado en la PC: para iniciar un procedimiento, conectalo allá.", color = Color(0xFF9E9E9E)) }
+                state.procedures.isEmpty() -> item {
+                    Text("Este proyecto no tiene procedimientos que se puedan iniciar desde el teléfono. Se crean en la PC y se marcan como remotos al aprobarlos.", color = Color(0xFF9E9E9E))
+                }
+            }
+            if (state != null && state.connected) items(state.procedures, key = { "p-" + it.name }) { procedure ->
+                ProcedureCard(chatId, procedure, last = state.runs.firstOrNull { it.name == procedure.name }, enabled = !busy && request?.sending != true,
+                    onStart = { focusManager.clearFocus(); keyboard?.hide() })
+            }
+            if (state != null && state.runs.isNotEmpty()) {
+                item { Text("Últimos resultados", fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 6.dp)) }
+                items(state.runs, key = { "r-" + it.runId + it.endedAt }) { run -> ProcedureRunCard(run) }
+            }
+            item { TextButton(onClick = { RemoteSession.refreshProceduresAsync(chatId) }) { Text("Actualizar") } }
+        }
+    }
+}
+
+@Composable
+private fun ProcedureCard(chatId: String, procedure: ProcedureView, last: ProcedureRunInfo?, enabled: Boolean, onStart: () -> Unit) {
+    var open by rememberSaveable(chatId, procedure.name) { mutableStateOf(false) }
+    val values = remember(chatId, procedure.name) { mutableStateOf(procedure.inputs.associate { it.first to "" }) }
+    Column(Modifier.fillMaxWidth().background(Color(0xFF242A30), RoundedCornerShape(10.dp)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(procedure.name, fontWeight = FontWeight.SemiBold)
+        if (procedure.description.isNotBlank()) Text(procedure.description, fontSize = 13.sp)
+        Text("Queda completado si: ${procedure.verify.joinToString("; ")}", color = Color(0xFFA5D6A7), fontSize = 12.sp)
+        // El ultimo resultado, al lado del boton: lo decidio la comprobacion de despues.
+        last?.let { Text("Último: ${RemoteSession.procedureStatusLabel(it.status)} — ${it.reason}", color = statusColor(it.status), fontSize = 12.sp) }
+        Text(if (open) "Ocultar detalle ▾" else "Ver detalle ▸", color = Color(0xFFB0B0B0), fontSize = 12.sp, modifier = Modifier.clickable { open = !open })
+        if (open) {
+            if (procedure.preconditions.isNotEmpty()) Text("Antes comprueba: ${procedure.preconditions.joinToString("; ")}", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+            Text(if (procedure.actions.isEmpty()) "No hace nada: solo comprueba." else "Hace: ${procedure.actions.joinToString("; ")}", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+            Text("Espera el resultado hasta ${procedure.verifyWaitSeconds} s.", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+        }
+        procedure.inputs.forEach { (name, description) ->
+            OutlinedTextField(
+                value = values.value[name].orEmpty(),
+                onValueChange = { text -> values.value = values.value + (name to text.take(1000)) },
+                label = { Text(description.ifBlank { name }) },
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 3
+            )
+        }
+        Button(
+            enabled = enabled && procedure.inputs.all { values.value[it.first].orEmpty().isNotBlank() },
+            onClick = { onStart(); RemoteSession.startProcedure(chatId, procedure.name, values.value) }
+        ) { Text("Iniciar en la PC") }
+    }
+}
+
+@Composable
+private fun ProcedureRunCard(run: ProcedureRunInfo) {
+    var open by rememberSaveable(run.runId + run.endedAt) { mutableStateOf(false) }
+    val color = statusColor(run.status)
+    Column(Modifier.fillMaxWidth().background(Color(0xFF242424), RoundedCornerShape(10.dp)).padding(10.dp).clickable { open = !open },
+        verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text("${run.name} · ${RemoteSession.procedureStatusLabel(run.status)}", color = color, fontWeight = FontWeight.SemiBold)
+        Text(run.reason, fontSize = 12.sp)
+        Text("${run.endedAt.take(16).replace('T', ' ')} · acciones ${run.actionsDone}/${run.actionsTotal}${if (run.checks.isEmpty()) "" else if (open) " ▾" else " ▸"}", color = Color(0xFF9E9E9E), fontSize = 12.sp)
+        if (open) run.checks.forEach { check ->
+            val mark = when (check.outcome) { "ok" -> "✓"; "fail" -> "✗"; else -> "?" }
+            Text("$mark ${if (check.phase == "pre") "Antes" else "Después"}: ${check.label} — ${check.detail}", fontSize = 12.sp, color = Color(0xFFD0D0D0))
+        }
+    }
+}
+
+private fun statusColor(status: String): Color = when (status) {
+    "completado" -> Color(0xFF81C784)
+    "fallido" -> Color(0xFFFF8A80)
+    "pendiente_de_comprobar" -> Color(0xFFFFD54F)
+    else -> Color(0xFF9E9E9E)
 }
 
 @Composable

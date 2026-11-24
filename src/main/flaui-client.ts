@@ -64,10 +64,22 @@ import { app } from 'electron'
  *  de Familia A (mismo principio que mcpLspServerScriptPath()).
  */
 function resolveHelperExePath(): string | null {
+  // E5.6: AMATISTA_FLAUI_HELPER -- opt-in para pruebas (mismo patron que AMATISTA_MAIN_BACKSTOP_MS): otro ejecutable
+  // con el mismo protocolo, o un .cjs/.js que corre con el Node de este proceso (un helper falso con ventanas
+  // simuladas). Sin la variable, el camino de siempre.
+  const override = process.env.AMATISTA_FLAUI_HELPER?.trim()
+  if (override) return existsSync(override) ? override : null
   const candidate = app.isPackaged
     ? path.join(process.resourcesPath, 'flaui-helper', 'FlaUIHelper.exe')
     : path.join(app.getAppPath(), 'resources', 'flaui-helper', 'publish', 'FlaUIHelper.exe')
   return existsSync(candidate) ? candidate : null
+}
+
+function spawnHelper(exePath: string): ChildProcessWithoutNullStreams {
+  if (/\.(c|m)?js$/i.test(exePath)) {
+    return spawn(process.execPath, [exePath, '--stdio'], { windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } })
+  }
+  return spawn(exePath, ['--stdio'], { windowsHide: true })
 }
 
 export interface UiaCriteria {
@@ -101,6 +113,8 @@ export type UiaClickResult =
 export interface UiaTypeResult {
   status: 'ok' | 'not_found' | 'ambiguous' | 'error'
   interrupted?: boolean
+  /** E5.6: con objetivo aprobado, se corto porque otra ventana paso al frente. */
+  focusLost?: boolean
   charsTyped?: number
   totalChars?: number
   automationId?: string
@@ -108,6 +122,74 @@ export interface UiaTypeResult {
   controlType?: string
   candidates?: string[]
   error?: string
+}
+
+/** E5.6: una ventana de primer nivel (handle, titulo, proceso). */
+export interface UiaWindowInfo {
+  handle: number
+  title: string
+  pid: number
+  processName: string
+}
+
+/** E5.6: el objetivo resuelto ANTES de aprobar -- lo que muestra el dialogo y lo que click/type reciben despues. */
+export interface UiaTarget {
+  window: UiaWindowInfo
+  automationId: string
+  name: string
+  controlType: string
+}
+
+// Un miembro por estado (no un solo miembro con la union de estados): asi TypeScript descarta cada uno al compararlo.
+type LookupFailure =
+  | { status: 'not_found'; candidates: string[] }
+  | { status: 'ambiguous'; candidates: string[] }
+  | { status: 'window_not_found'; candidates: string[] }
+  | { status: 'window_ambiguous'; candidates: string[] }
+  | { status: 'error'; error: string }
+
+export type UiaResolveResult = { status: 'ok'; target: UiaTarget } | LookupFailure
+export type UiaValueResult = { status: 'ok'; value: string; source: string; window: UiaWindowInfo } | LookupFailure
+/** E5.6: el objetivo aprobado ya no es el mismo (o no se pudo traer al frente): no se actuo. */
+export interface UiaTargetChanged {
+  status: 'target_changed'
+  reason: 'window_closed' | 'window_replaced' | 'element_missing' | 'element_ambiguous' | 'element_changed' | 'focus'
+  detail: string
+}
+
+function toWindowInfo(raw: unknown): UiaWindowInfo {
+  const record = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {}
+  return {
+    handle: Number(record.handle ?? 0),
+    title: String(record.title ?? ''),
+    pid: Number(record.pid ?? 0),
+    processName: String(record.processName ?? '')
+  }
+}
+
+function lookupFailure(res: Record<string, unknown>): LookupFailure | null {
+  if (res.ok === false) return { status: 'error', error: String(res.error ?? 'Fallo desconocido.') }
+  if (res.status === 'not_found' || res.status === 'ambiguous' || res.status === 'window_not_found' || res.status === 'window_ambiguous') {
+    return { status: res.status, candidates: (res.candidates as string[] | undefined) ?? [] } as LookupFailure
+  }
+  if (res.status === 'error') return { status: 'error', error: String(res.error ?? 'Fallo desconocido.') }
+  return null
+}
+
+function targetChanged(res: Record<string, unknown>): UiaTargetChanged | null {
+  if (res.status !== 'target_changed') return null
+  return { status: 'target_changed', reason: String(res.reason ?? 'element_changed') as UiaTargetChanged['reason'], detail: String(res.detail ?? '') }
+}
+
+/** Lo que el helper recibe como `target`: la ventana aprobada y la identidad del control. */
+function targetPayload(target: UiaTarget): Record<string, unknown> {
+  return {
+    windowHandle: target.window.handle,
+    pid: target.window.pid,
+    automationId: target.automationId,
+    name: target.name,
+    controlType: target.controlType
+  }
 }
 
 export interface UiaHitTestResult {
@@ -162,7 +244,7 @@ class FlaUiClient {
       )
     }
 
-    const child = spawn(exePath, ['--stdio'], { windowsHide: true })
+    const child = spawnHelper(exePath)
     this.process = child
 
     const stdout = createInterface({ input: child.stdout })
@@ -280,8 +362,10 @@ class FlaUiClient {
    *  haya movido/redimensionado entre que el modelo decidio el target
    *  semantico y este comando corre -- confirmado real en la investigacion y
    *  reverificado contra el codigo de produccion real. */
-  async click(criteria: UiaCriteria, button: 'left' | 'right' = 'left'): Promise<UiaClickResult> {
-    const res = await this.send('click', { ...criteria, button } as Record<string, unknown>)
+  async click(criteria: UiaCriteria, button: 'left' | 'right' = 'left', target?: UiaTarget): Promise<UiaClickResult | UiaTargetChanged> {
+    const res = await this.send('click', { ...criteria, button, ...(target ? { target: targetPayload(target) } : {}) } as Record<string, unknown>)
+    const changed = targetChanged(res)
+    if (changed) return changed
     if (res.ok === false) return { status: 'error', error: String(res.error ?? 'Fallo desconocido.') }
     if (res.status === 'not_found' || res.status === 'ambiguous') {
       return { status: res.status, candidates: (res.candidates as string[] | undefined) ?? [] }
@@ -303,7 +387,7 @@ class FlaUiClient {
    *  `cancel` real hacia el helper (ver cancel() arriba) -- el helper
    *  interrumpe el loop en el proximo caracter, nunca a mitad de uno ya en
    *  curso (un caracter no tiene "a mitad de camino" util que cancelar). */
-  async type(criteria: UiaCriteria, text: string, signal?: AbortSignal): Promise<UiaTypeResult> {
+  async type(criteria: UiaCriteria, text: string, signal?: AbortSignal, target?: UiaTarget): Promise<UiaTypeResult | UiaTargetChanged> {
     await this.ensureStarted()
     const id = this.nextId++
     const responsePromise = new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -312,7 +396,7 @@ class FlaUiClient {
         return
       }
       this.pending.set(id, { resolve, reject })
-      const line = JSON.stringify({ id, cmd: 'type', ...criteria, text })
+      const line = JSON.stringify({ id, cmd: 'type', ...criteria, text, ...(target ? { target: targetPayload(target) } : {}) })
       this.process.stdin.write(Buffer.from(`${line}\n`, 'utf8'))
     })
 
@@ -320,10 +404,13 @@ class FlaUiClient {
     signal?.addEventListener('abort', onAbort)
     try {
       const res = await responsePromise
+      const changed = targetChanged(res)
+      if (changed) return changed
       if (res.ok === false) return { status: 'error', error: String(res.error ?? 'Fallo desconocido.') }
       return {
         status: (res.status as UiaTypeResult['status']) ?? 'ok',
         interrupted: Boolean(res.interrupted),
+        focusLost: Boolean(res.focusLost),
         charsTyped: typeof res.charsTyped === 'number' ? res.charsTyped : undefined,
         totalChars: typeof res.totalChars === 'number' ? res.totalChars : undefined,
         automationId: res.automationId !== undefined ? String(res.automationId) : undefined,
@@ -354,6 +441,38 @@ class FlaUiClient {
       y: typeof res.y === 'number' ? res.y : undefined,
       width: typeof res.width === 'number' ? res.width : undefined,
       height: typeof res.height === 'number' ? res.height : undefined
+    }
+  }
+
+  /** E5.6: ventanas de primer nivel con titulo (solo lectura). */
+  async listWindows(): Promise<{ status: 'ok'; windows: UiaWindowInfo[] } | { status: 'error'; error: string }> {
+    const res = await this.send('list_windows', {})
+    if (res.ok === false || res.status !== 'ok') return { status: 'error', error: String(res.error ?? 'Fallo desconocido.') }
+    return { status: 'ok', windows: ((res.windows as unknown[] | undefined) ?? []).map(toWindowInfo) }
+  }
+
+  /** E5.6: el valor de un control de una ventana (solo lectura; nunca un campo de contrasena). */
+  async getValue(window: string, element: string): Promise<UiaValueResult> {
+    const res = await this.send('get_value', { window, element })
+    const failure = lookupFailure(res)
+    if (failure) return failure
+    return { status: 'ok', value: String(res.value ?? ''), source: String(res.source ?? ''), window: toWindowInfo(res.window) }
+  }
+
+  /** E5.6: resuelve el objetivo SIN actuar (en `window` o en la ventana en primer plano). */
+  async resolve(criteria: UiaCriteria, window?: string): Promise<UiaResolveResult> {
+    const res = await this.send('resolve', { ...criteria, ...(window ? { window } : {}) } as Record<string, unknown>)
+    const failure = lookupFailure(res)
+    if (failure) return failure
+    const element = res.element && typeof res.element === 'object' ? res.element as Record<string, unknown> : {}
+    return {
+      status: 'ok',
+      target: {
+        window: toWindowInfo(res.window),
+        automationId: String(element.automationId ?? ''),
+        name: String(element.name ?? ''),
+        controlType: String(element.controlType ?? '')
+      }
     }
   }
 

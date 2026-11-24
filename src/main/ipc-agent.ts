@@ -91,7 +91,8 @@ import { runtimeAttachmentView } from './attachments'
 // abajo (mismo motivo que sendToWindowByTitle, ver el comentario ahi).
 import type { ParallelSubtaskAssignment } from './parallel-orchestrator'
 import type { ExecuteContext } from './tool-registry'
-import { listComposedToolDefinitions } from './composed-tools'
+import { COMPOSED_TOOL_PREFIX, listComposedToolDefinitions } from './composed-tools'
+import { PROCEDURE_STATUS_LABEL, type ProcedureRunRecord } from './procedure-checks'
 import type { ChatAttachment, ConversationMessage, EngineIdentity, RunError, RunLifecycle, SandboxMode, TodoList } from '../shared/types'
 import { classifyCodexTurnError, classifyDeepSeekVerdict, RunFailure, runErrorExcerpt, runErrorFrom } from './run-error'
 import { appendRunEvent, beginRun, endRun, setRunUsage, setRunWorkspaceSnapshot } from './run-store'
@@ -256,7 +257,7 @@ export function buildSessionToolContext(chatId: string, session: SessionRuntimeS
     },
     exitPlanMode: () => disablePlanMode(chatId),
     refresh: () => buildSessionToolContext(chatId, session),
-    confirmRecipeRun: (title, detail) => requestRecipeRunApproval(chatId, title, detail),
+    confirmRecipeRun: (title, detail, options) => requestRecipeRunApproval(chatId, title, detail, options),
     turnAbortSignal: session.turnAbortSignal?.signal
   }
 }
@@ -569,6 +570,91 @@ export function startTurnFromMain(chatId: string, payload: RunTurnPayload): Star
   if (session.turnInFlight) return { ok: false, error: 'busy' }
   const settled = runTurnForWindow(chatId, payload)
   return { ok: true, runId: session.currentRunId ?? '', settled }
+}
+
+/**
+ * E5.6 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.3 y §3.5): corre un procedimiento desde main, SIN
+ * modelo, en el chat de una sesion conectada -- lo inicia el telefono. Mismo ciclo de vida de ocupacion que un turno
+ * (turnInFlight, una ejecucion con id, `run/started` con source 'phone' para que el panel de la PC lo trate como propio
+ * y muestre Detener, y la cancelacion con runId de E5.2) y las MISMAS aprobaciones de siempre, en ese chat: el
+ * procedimiento corre por toolRegistry.execute con el contexto de la sesion, igual que lo correria el modelo. Los
+ * guards son sincronicos: un rechazo es un resultado. En el chat quedan dos avisos: que empezo y como termino.
+ */
+export type StartProcedureResult =
+  | { ok: true; runId: string; settled: Promise<ProcedureRunRecord | null> }
+  | { ok: false; error: 'not_connected' | 'busy' | 'no_workspace' }
+
+export function startProcedureFromMain(chatId: string, name: string, inputs: Record<string, string>, origin: { deviceName: string }): StartProcedureResult {
+  const session = sessionRegistry.get(chatId)
+  if (!session?.activeRuntime) return { ok: false, error: 'not_connected' }
+  if (session.turnInFlight) return { ok: false, error: 'busy' }
+  if (!session.activeWorkspace) return { ok: false, error: 'no_workspace' }
+  session.turnInFlight = true
+  let markTurnSettled!: () => void
+  session.turnSettled = new Promise<void>(resolve => { markTurnSettled = resolve })
+  session.currentRunDiscarded = false
+  session.turnStartedAt = Date.now()
+  const abort = new AbortController()
+  session.turnAbortSignal = abort
+  // Detener en la PC y la cancelacion con runId del telefono (cancelSessionTurn) llegan por aca.
+  session.cancelCurrentTurn = () => abort.abort()
+  const providerId = session.provider?.id ?? ''
+  const modelId = session.model?.id ?? ''
+  const run = beginRun(chatId, engineIdentityOf(session, { text: '', providerId, modelId, sandbox: session.sandbox }), resolveTaskForRun(chatId))
+  session.currentRunId = run.runId
+  session.currentTurnSteps = []
+  session.currentToolRunning = null
+  appendRunEvent(run, 'procedure_started', { name, origin: 'phone', deviceName: origin.deviceName })
+  sendSessionEvent(chatId, {
+    kind: 'notification',
+    method: 'run/started',
+    params: { runId: run.runId, startedAt: run.startedAt, runtime: session.activeRuntime, providerId, modelId, ...(run.taskId ? { taskId: run.taskId } : {}), source: 'phone', procedure: name }
+  })
+  const notice = (text: string): void => {
+    const id = persistSystemNotice(chatId, text)
+    sendToChatWindow(chatId, 'chat:incomingMessage', { id, chatId, role: 'system', text })
+  }
+  const inputText = Object.entries(inputs).map(([key, value]) => `${key}=${value}`).join(', ')
+  notice(`📱 «${origin.deviceName}» inicio el procedimiento «${name}»${inputText ? ` (${inputText})` : ''}.`)
+  const settled = (async (): Promise<ProcedureRunRecord | null> => {
+    let lifecycle: RunLifecycle = 'fallido'
+    let failure: string | undefined
+    let record: ProcedureRunRecord | null = null
+    let closing = ''
+    try {
+      const result = await toolRegistry.execute(`${COMPOSED_TOOL_PREFIX}${name}`, inputs, buildSessionToolContext(chatId, session))
+      record = result.procedure ?? null
+      if (record) {
+        lifecycle = record.status === 'cancelado' ? 'cancelado' : 'terminado'
+        const checks = record.checks.map(check => `${check.outcome === 'ok' ? '✓' : check.outcome === 'fail' ? '✗' : '?'} ${check.label}`)
+        closing = `📱 Procedimiento «${name}»: ${PROCEDURE_STATUS_LABEL[record.status]} -- ${record.reason}.${checks.length ? `\n${checks.join('\n')}` : ''}`
+      } else {
+        failure = result.output.length > 1000 ? `${result.output.slice(0, 999)}…` : result.output
+        closing = `📱 Procedimiento «${name}»: no se pudo correr -- ${failure}`
+      }
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error)
+      closing = `📱 Procedimiento «${name}»: error -- ${failure}`
+      appendRunEvent(run, 'error', { message: failure.length > 1000 ? `${failure.slice(0, 999)}…` : failure })
+    } finally {
+      notice(closing)
+      const endedAt = endRun(run, lifecycle, failure)
+      if (run.taskId) {
+        try { refreshTaskEvidence(run.taskId) } catch (error) { console.error('[amatista] estado de evidencia de la tarea', error) }
+      }
+      session.currentRunId = null
+      sendSessionEvent(chatId, { kind: 'notification', method: 'run/finished', params: { runId: run.runId, endedAt, lifecycle, ...(failure ? { failure } : {}) } })
+      session.turnInFlight = false
+      session.turnStartedAt = null
+      session.cancelCurrentTurn = null
+      session.turnAbortSignal = null
+      broadcastBackgroundActivity()
+      session.turnSettled = null
+      markTurnSettled()
+    }
+    return record
+  })()
+  return { ok: true, runId: run.runId, settled }
 }
 
 /** E1.3: identidad del motor de una ejecucion, tomada de la sesion (lo conectado), no del panel. */
@@ -1656,7 +1742,7 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
         },
         refresh: () => buildApiToolContext(),
         // Aprobacion unica de una corrida de receta: sin checkbox de "confiar" (ver runtime-state.ts).
-        confirmRecipeRun: (title, detail) => requestRecipeRunApproval(chatId, title, detail),
+        confirmRecipeRun: (title, detail, options) => requestRecipeRunApproval(chatId, title, detail, options),
         turnAbortSignal: session.turnAbortSignal?.signal
       })
 

@@ -1,18 +1,19 @@
-# Prueba con un teléfono físico (E5.1, y lo nuevo de E5.2 a E5.5)
+# Prueba con un teléfono físico (E5.1, y lo nuevo de E5.2 a E5.6)
 
-Fecha: 2026-11-22 (Partes C, D y E: 2026-11-23). Es la prueba que el emulador no puede hacer. La hacés vos, con tu teléfono Android (8.0 o más nuevo) y tu PC en la **misma red Wi-Fi**.
+Fecha: 2026-11-22 (Partes C a F: 2026-11-23). Es la prueba que el emulador no puede hacer. La hacés vos, con tu teléfono Android (8.0 o más nuevo) y tu PC en la **misma red Wi-Fi**.
 
 - **Parte A (E5.1):** valida el acceso remoto de solo lectura. Sirve tu Amatista instalada de siempre.
 - **Parte B (E5.2):** el control desde el teléfono. Necesita la versión de la rama `experiment/amatista-cubic`, porque todavía no está en `master`.
 - **Parte C (E5.3):** mandar mensajes desde el teléfono. La misma versión de la rama.
 - **Parte D (E5.4):** revisar una tarea desde el teléfono y aceptarla. La misma versión de la rama.
 - **Parte E (E5.5):** responder aprobaciones desde el teléfono. La misma versión de la rama.
+- **Parte F (E5.6):** iniciar procedimientos desde el teléfono. La misma versión de la rama.
 
 Anotá para cada punto "OK" o lo que viste. Si algo falla, una captura del teléfono ayuda.
 
 ## Antes de empezar: instalar la app en el teléfono
 
-El APK de depuración (versión `0.5.0-e55`) está en:
+El APK de depuración (versión `0.6.0-e56`) está en:
 
 `D:\APLICACIONES\universal-agent-studio-v0.4.4\amatista-cubic\android\remote-viewer\app\build\outputs\apk\debug\app-debug.apk`
 
@@ -24,7 +25,7 @@ Dos formas de instalarlo:
 & "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" install -r "D:\APLICACIONES\universal-agent-studio-v0.4.4\amatista-cubic\android\remote-viewer\app\build\outputs\apk\debug\app-debug.apk"
 ```
 
-Si ya tenías una versión anterior (`0.1.0-f0`, `0.2.0-e52`, `0.3.0-e53` o `0.4.0-e54`), se actualiza y conserva el emparejamiento.
+Si ya tenías una versión anterior (`0.1.0-f0`, `0.2.0-e52`, `0.3.0-e53`, `0.4.0-e54` o `0.5.0-e55`), se actualiza y conserva el emparejamiento.
 
 ## Parte A — E5.1: el acceso remoto de solo lectura en un teléfono real
 
@@ -97,6 +98,19 @@ Con el mismo perfil de prueba y el teléfono **con control** (B3), en un chat co
 | E5 | **La responde la PC.** Con una aprobación pendiente en los dos, respondela en la PC. | En el teléfono la tarjeta desaparece sola. |
 | E6 | **Corte justo al responder.** Tocá **Aprobar** y apagá el Wi-Fi enseguida; prendelo a los 10 s. | Queda respondida **una sola vez**. Si tocás de nuevo, el teléfono dice que ya estaba respondida. |
 
+## Parte F — E5.6: iniciar procedimientos desde el teléfono
+
+Con el mismo perfil de prueba y el teléfono **con control** (B3). Un procedimiento se crea en la PC: en un chat con un modelo por API, pedile *"creá un procedimiento remoto que escriba nota.txt con el texto que le pase y que compruebe que el archivo existe"*. La PC muestra el diálogo duro "Nuevo procedimiento: composed__…": tiene que decir las comprobaciones y "Se puede iniciar desde el teléfono: SI". Aprobalo.
+
+| # | Qué hacer | Qué tiene que pasar |
+|---|---|---|
+| F1 | **Verlo.** En el teléfono, en ese chat: **Procedimientos**. | Aparece con "Queda completado si: existe el archivo …" y un campo para el texto. Una receta común o un procedimiento que no es remoto **no** aparecen. Ninguna ruta de tu PC. |
+| F2 | **Iniciarlo.** Escribí un texto y tocá **Iniciar en la PC**. | En la PC, el chat se pone a trabajar (con **Detener**) y pide "Correr herramienta: …". En el teléfono, la misma aprobación con **Aprobar** (es un procedimiento remoto que solo edita archivos). |
+| F3 | **Aprobar desde el teléfono.** | El diálogo de la PC se cierra solo, el archivo se escribe y el resultado dice **Completado**. En la PC, el chat muestra "📱 «…» inició el procedimiento «…»" y cómo terminó, y la línea "📱 … inició el procedimiento …". |
+| F4 | **Una comprobación que no se cumple.** Borrá a mano el archivo en la PC antes de que termine, o pedile al modelo uno que compruebe otro archivo. | El resultado dice **Fallido** ("una comprobación de después no se cumple"), aunque la acción se hizo. |
+| F5 | **Corte justo al iniciar.** Tocá **Iniciar en la PC** y apagá el Wi-Fi enseguida; prendelo a los 10 s. | Aparece **Reintentar «…»**. Al tocarlo, si ya había llegado, dice "La PC ya lo tenía: no se inició dos veces" y en la PC hay **un solo** aviso de inicio. |
+| F6 | **Detener.** Iniciá uno que tarde en comprobar y tocá **Detener en la PC**. | Si las acciones ya se hicieron, queda **Pendiente de comprobar**, nunca "Completado". |
+
 Al terminar, podés borrar la carpeta del perfil de prueba (`D:\AMATISTA-prueba-telefono`).
 
 ## Qué se prueba acá y no en el emulador
@@ -110,3 +124,4 @@ Al terminar, podés borrar la carpeta del perfil de prueba (`D:\AMATISTA-prueba-
 - **Revisar las salidas de tus propias comprobaciones** (D3): en el emulador se revisaron salidas preparadas, con rutas y secretos sembrados. Si en tu salida ves una ruta de tu PC o algo que parece una clave, anotalo con una captura.
 - **Aceptar con un corte de Wi-Fi real** (D6). En el emulador, "la respuesta se perdió" con un modo de depuración.
 - **Responder aprobaciones de un modelo real** (E1 a E6): en el emulador las pidió un modelo falso con herramientas reales. Una aprobación de **Codex** no se probó con Codex de verdad.
+- **Un procedimiento que creó un modelo real** (F1 a F6): en el emulador los procedimientos los sembró la prueba, firmados como los firma la app.

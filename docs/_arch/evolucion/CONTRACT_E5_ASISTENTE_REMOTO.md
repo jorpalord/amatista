@@ -1,7 +1,7 @@
 # CONTRACT — Etapa 5: asistente operativo de Windows y control remoto
 
 > **Estado:** diseño, sin implementar. Base: Amatista 0.16.0, `master` @ `6a06a35`.
-> **Actualizado (2026-11-23):** `E5.0` hecho (2026-11-11). `E5.2` (2026-11-22), `E5.3`, `E5.4` y `E5.5` (2026-11-23) hechos en la rama `experiment/amatista-cubic` (detalle en `docs/_arch/CONTRACT.md` → "E5.2" a "E5.5"). `E5.1` la hace el usuario con `docs/_experiments/remote-control/PRUEBA_TELEFONO_FISICO.md`. `E5.6`, sin implementar. Decisiones 1 y 2 de §5: tomadas (2026-11-23).
+> **Actualizado (2026-11-23):** `E5.0` hecho (2026-11-11). `E5.2` (2026-11-22), `E5.3`, `E5.4`, `E5.5` y `E5.6` (2026-11-23) hechos en la rama `experiment/amatista-cubic` (detalle en `docs/_arch/CONTRACT.md` → "E5.2" a "E5.6"). `E5.1` la hace el usuario con `docs/_experiments/remote-control/PRUEBA_TELEFONO_FISICO.md`. Decisiones 1, 2, 3 y 5 de §5: tomadas (2026-11-23); la 4 (pánico remoto) sigue abierta.
 > **Ruta:** [`RUTA_EVOLUCION_AMATISTA.md`](../RUTA_EVOLUCION_AMATISTA.md), etapa 5. **Plan:** [`PLAN.md`](PLAN.md).
 > **Depende de:** etapas 1 y 2, y la validación física del acceso remoto. Amplía el experimento F0 ([`docs/_experiments/remote-control/CONTRACT.md`](../../_experiments/remote-control/CONTRACT.md)), que sigue vigente para todo lo que no se cambie acá.
 
@@ -64,7 +64,7 @@ Que el teléfono controle **la misma tarea** que la PC, con permisos trazables, 
 | `GET /api/v1/chats/:chatId/approvals` | pendientes con tipo | `{id, kind, title, detail, remoteAnswerable}`. **Hecho en E5.5**: `{id, source, kind, title, detail, canApprove, onlyAtPc}`, solo con `control` (el de lectura sigue viendo solo el título por el stream); el detalle sin rutas locales ni secretos |
 | `POST /api/v1/chats/:chatId/approvals/:id {approved}` | resolver | Solo `kind: 'session'` (y `'recipe-run'` si se decide). **Nunca** `trust`. `hard` → 403 `local_presence_required`. **Hecho en E5.5**: aprobar solo una `session` de la lista blanca (`tool-registry.ts`, `REMOTE_APPROVABLE`) o un cambio de archivos de Codex; rechazar, cualquiera (decisión 11); `recipe-run`, solo rechazar |
 | `POST /api/v1/tasks/:id/accept` | `acceptTask(…, 'phone')` | Solo con scope `control` y firma válida. **Hecho en E5.4**: además acepta solo la versión que el teléfono revisó (`lastChangeAt` y estado; si cambió, 409) y, sin comprobar, solo con `confirmIncomplete`; repetirlo no acepta dos veces |
-| `POST /api/v1/procedures/:name/run {inputs, clientRequestId}` | §3.5 | Solo procedimientos marcados como remotos |
+| `POST /api/v1/procedures/:name/run {inputs, clientRequestId}` | §3.5 | Solo procedimientos marcados como remotos. **Hecho en E5.6, por chat:** `GET /api/v1/chats/:chatId/procedures` (los remotos y válidos del workspace del chat, sin rutas ni secretos, y los últimos resultados) y `POST /api/v1/chats/:chatId/procedures/:name/run {inputs, clientRequestId}` con firma. Por chat porque los procedimientos viven en el workspace y sus aprobaciones son del chat; corre en main, sin modelo, en un chat conectado y libre |
 
 - Cada ruta tiene su propio límite de cuerpo y un límite de frecuencia por dispositivo.
 - Todo pedido de control queda en la auditoría: dispositivo, ruta, chat, id y tipo de aprobación, resultado, `clientRequestId`. Nunca tokens, códigos ni secretos.
@@ -108,6 +108,11 @@ type ProcedureCheck =
 - **Si cambia la ventana, el foco o el elemento** entre la resolución y la acción, se vuelve a resolver; si no coincide, el paso falla (no se actúa sobre otro objetivo).
 - **"Completado" lo decide `verify`.** Si `verify` falla o no se puede ejecutar, el procedimiento queda `pendiente_de_comprobar` o `fallido`, nunca completado.
 - **Remoto:** un procedimiento con pasos de Familia A o B requiere la aprobación dura **en la PC** en cada paso, así que iniciarlo desde el teléfono solo tiene sentido si alguien está frente a la PC. Solo se marcan `remote: true` los procedimientos sin pasos duros.
+- **Hecho en E5.6** (`docs/_arch/CONTRACT.md` → "E5.6"):
+  - **Forma:** la receta lleva `procedure: {preconditions, scope, verify, verifyWaitSeconds, remote}`, firmado con el resto.
+  - **Comprobaciones:** las evalúa Amatista (`procedure-checks.ts`): tasklist, y el helper con dos comandos nuevos de solo lectura, `list_windows` y `get_value`. No entran en `discover`, que sigue siendo de archivos: así el explorador no gana lecturas de Windows.
+  - **Remoto:** `remote: true` solo si `apply` edita archivos del workspace.
+  - **Objetivo aprobado:** se resuelve antes de pedir la aprobación y se vuelve a resolver en su ventana al actuar. Es la "nueva resolución" del criterio, y vale para todo `mouse_click`/`keyboard_type` con descripción. Lo motivó un hallazgo: al aprobar, la ventana al frente es Amatista.
 
 ### 3.6 Garantías que no se debilitan
 
@@ -132,15 +137,15 @@ type ProcedureCheck =
 | E5.3 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-23) Enviar mensajes y responder consultas. "Responder consultas" = mandar un mensaje al mismo chat: el agente pregunta en el texto de su respuesta; los pedidos de Codex (`serverRequest`) son aprobaciones y quedan para E5.5 | Reconexión del teléfono no repite el envío (idempotencia por `clientRequestId`) |
 | E5.4 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-23) Revisar cambios, comprobaciones y resultados desde el teléfono. Incluye aceptar la tarea: la ruta de §3.3 no tenía un incremento asignado y aceptar cierra la revisión. Correr comprobaciones desde el teléfono no entra | Sin rutas locales ni contenido sensible en las respuestas |
 | E5.5 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-23) Aprobaciones blandas remotas. Lista blanca marcada donde se pide la aprobación; todo lo demás, solo rechazar. Codex: cambiar archivos se aprueba con `accept`, nunca `acceptForSession`; comandos, solo rechazar | Una aprobación dura devuelve 403; nunca se activa la confianza |
-| E5.6 | Procedimientos de Windows verificables y su inicio remoto | Procedimiento cuyo `verify` falla queda sin completar; cambio de ventana provoca una nueva resolución |
+| E5.6 | (**hecho**, rama `experiment/amatista-cubic`, 2026-11-23) Procedimientos de Windows verificables y su inicio remoto. Con las decisiones 3 y 5: la corrida de un procedimiento remoto que solo edita archivos se aprueba desde el teléfono, y la clave de las recetas va con `safeStorage` | Procedimiento cuyo `verify` falla queda sin completar; cambio de ventana provoca una nueva resolución |
 
 ## 5. Decisiones abiertas
 
 1. **`run_command` desde el teléfono:** el código lo trata como aprobación blanda (`tool-registry.ts:424-440`), el diseño del acceso Android lo agrupa con las duras (`docs/_arch/verify_android_access_design.md:137`). ¿Blanda o dura para el teléfono? Recomendación: dura (no se aprueba remotamente). **Decidido (2026-11-23): dura para el teléfono**; también `terminal_exec`, la Familia B entera y los comandos de Codex.
 2. **Rechazar una aprobación dura desde el teléfono:** ¿permitido (dirección segura) o solo en la PC? Recomendación: permitido. **Decidido (2026-11-23): permitido**; lo mismo para las recetas, que solo se rechazan desde el teléfono (recomendación del punto 3).
-3. **Aprobaciones de recetas (`recipe-run`) desde el teléfono:** ¿sí o no? Recomendación: no en el primer paso.
+3. **Aprobaciones de recetas (`recipe-run`) desde el teléfono:** ¿sí o no? Recomendación: no en el primer paso. **Decidido (2026-11-23, para E5.6): sí, solo la corrida de un procedimiento remoto cuyo plan edita archivos del workspace** (lo mismo que el teléfono ya aprueba de a una). El resto de las corridas, solo rechazar.
 4. **"Pánico remoto"** (cancelar todo y desarmar Familia A desde el teléfono): ¿se agrega? Va en la dirección segura. Recomendación: sí.
-5. **Clave de las recetas:** ¿protegerla con `safeStorage` antes de permitir iniciar procedimientos desde el teléfono? Recomendación: sí.
+5. **Clave de las recetas:** ¿protegerla con `safeStorage` antes de permitir iniciar procedimientos desde el teléfono? Recomendación: sí. **Decidido (2026-11-23): sí** (hecho en E5.6; la de texto plano se migra sin invalidar las recetas).
 
 ## 6. Fuera de alcance
 

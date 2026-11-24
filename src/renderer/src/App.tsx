@@ -6448,7 +6448,7 @@ export default function App() {
             {remoteStatus.pendingControlGrants.map(request => (
               <div key={request.grantId} className="remote-pairing-request remote-control-request">
                 <strong>¿Dar control a «{request.deviceName}»?</strong>
-                <span>Podrá mandar mensajes a un chat conectado, detener turnos, aceptar tareas y responder aprobaciones blandas desde el teléfono. Nunca aprueba acciones duras, comandos ni herramientas del sistema, y nunca activa «confiar en la sesión».</span>
+                <span>Podrá mandar mensajes a un chat conectado, detener turnos, aceptar tareas, responder aprobaciones blandas e iniciar los procedimientos marcados como remotos desde el teléfono. Nunca aprueba acciones duras, comandos ni herramientas del sistema, y nunca activa «confiar en la sesión».</span>
                 <span>Confirmá solo si el teléfono muestra este mismo código:</span>
                 <span className="remote-sas">{request.sas.slice(0, 3)} {request.sas.slice(3)}</span>
                 <span className="remote-control-key">Clave de firma: {request.keyProtection} (según el teléfono)</span>
@@ -7631,7 +7631,9 @@ export default function App() {
                               rechaza) y, si no está comprobada, después de confirmarlo, como acá. Y puede
                               <strong> responder aprobaciones</strong>: aprobar solo las blandas (editar archivos del proyecto,
                               buscar o leer en la web, generar una imagen, aprobar un plan, repartir trabajo entre chats) y
-                              rechazar cualquiera.<br /><br />
+                              rechazar cualquiera. Y puede <strong>iniciar procedimientos</strong> que aprobaste acá como
+                              remotos: solo editan archivos del proyecto y comprueban el estado de Windows; su corrida se
+                              puede aprobar desde el teléfono.<br /><br />
                               <strong>Nunca</strong> aprueba acciones duras (escritorio, navegador, apagar o bloquear la PC),
                               comandos, herramientas del sistema ni de servidores MCP, nunca activa «confiar en la sesión» y
                               nunca arma el control de escritorio ni el navegador.<br /><br />

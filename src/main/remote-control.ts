@@ -19,12 +19,20 @@
 // E5.3: mandar un mensaje a un chat ya conectado y libre. Proveedor, modelo, sandbox, esfuerzo e historial salen de la
 // sesion y de lo guardado: el telefono solo manda el texto. Idempotente por `clientRequestId` (una reconexion que
 // repite el pedido devuelve la misma ejecucion y no manda nada de nuevo).
+//
+// E5.6: procedimientos de Windows verificables. El telefono lista los procedimientos REMOTOS del workspace del chat
+// (firmados, validos y marcados `remote`) con sus comprobaciones, los ultimos resultados, y puede iniciar uno: corre en
+// main sin modelo (startProcedureFromMain), con las aprobaciones de siempre en ese chat. Idempotente por
+// `clientRequestId`, igual que un mensaje.
 import { createHash, createPublicKey, verify as verifySignature } from 'node:crypto'
 import path from 'node:path'
 import { getChatSessionMeta, getChatTitle, loadChatMessages } from './chat-store'
-import { startTurnFromMain } from './ipc-agent'
+import { startProcedureFromMain, startTurnFromMain } from './ipc-agent'
 import { findSentRequest, hasControl, recordSentRequest, type PublicRemoteDevice } from './remote-devices'
-import { answerServerRequest, cancelSessionTurn, findResolvedApproval, resolveToolApproval, sendSessionEvent, sessionRegistry } from './runtime-state'
+import { answerServerRequest, cancelSessionTurn, findResolvedApproval, resolveToolApproval, sendSessionEvent, sessionRegistry, toolRegistry } from './runtime-state'
+import { COMPOSED_TOOL_PREFIX, describeCall, describeCheck, listStoredRecipes, loadStoredRecipe, type ComposedRecipe, type RecipeStep } from './composed-tools'
+import type { ProcedureRunRecord } from './procedure-checks'
+import { listRunEvents, listRunsForChat } from './run-store'
 import { scrubDeep, sanitizeRemotePath, sanitizeRemoteText } from './remote-sanitize'
 import { acceptTask, getTaskDetail, listTasks } from './task-store'
 import { persistSystemNotice } from './turn-output'
@@ -379,7 +387,7 @@ const MAX_APPROVAL_DETAIL = 6000
 
 const WHY_PC_ONLY: Record<string, string> = {
   hard: 'Acción dura (escritorio, navegador, apagar o bloquear la PC): se aprueba solo en la PC.',
-  'recipe-run': 'Corrida de una receta: se aprueba solo en la PC.',
+  'recipe-run': 'Corrida de una receta (o de un procedimiento que hace algo mas que editar archivos): se aprueba solo en la PC.',
   session: 'Comandos, herramientas del sistema y de servidores MCP: se aprueban solo en la PC.',
   codex: 'Comandos y otros pedidos de Codex: se aprueban solo en la PC.'
 }
@@ -470,4 +478,178 @@ export function answerApprovalFromRemote(
     return { ok: false, status: 409, error: 'already_resolved' }
   }
   return { ok: true, approved, duplicate: false, title: view.title, kind: view.kind }
+}
+
+// ---- E5.6: procedimientos de Windows verificables ----
+// El telefono ve solo los procedimientos remotos (firmados, validos hoy y marcados `remote`), con sus comprobaciones y
+// los pasos en texto legible; nunca el JSON. Todo pasa por remote-sanitize.ts contra el workspace del chat.
+const MAX_PROCEDURE_INPUT = 1000
+const MAX_PROCEDURE_RUNS = 10
+const RUNS_SCANNED = 60
+const INPUT_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,40}$/
+
+export interface RemoteProcedureView {
+  name: string
+  description: string
+  inputs: Array<{ name: string; description: string }>
+  preconditions: string[]
+  verify: string[]
+  /** Los pasos de `apply` en texto (con sus plantillas, antes de correr). */
+  actions: string[]
+  verifyWaitSeconds: number
+}
+
+export interface RemoteProcedureRunView {
+  /** Id de la EJECUCION (el mismo que devuelve iniciar, y el que acepta cancelar). */
+  runId: string
+  name: string
+  status: string
+  reason: string
+  startedAt: string
+  endedAt: string
+  actionsDone: number
+  actionsTotal: number
+  checks: Array<{ phase: string; label: string; outcome: string; detail: string }>
+}
+
+function describeApplySteps(steps: readonly RecipeStep[], lines: string[], prefix = ''): void {
+  for (const step of steps) {
+    if (step.foreach) {
+      lines.push(`${prefix}Para cada elemento de ${step.foreach.in} (hasta ${step.foreach.maxIterations}):`)
+      describeApplySteps(step.steps ?? [], lines, `${prefix}  `)
+      continue
+    }
+    const tool = step.tool ?? ''
+    lines.push(`${prefix}${tool.startsWith(COMPOSED_TOOL_PREFIX) ? `Corre ${tool}` : describeCall(tool, step.args ?? {})}`)
+  }
+}
+
+function projectProcedureView(recipe: ComposedRecipe, roots: string[]): RemoteProcedureView {
+  const spec = recipe.procedure!
+  const clean = (text: string): string => sanitizeRemoteText(text, roots)
+  const actions: string[] = []
+  describeApplySteps(recipe.apply, actions)
+  return {
+    name: recipe.name,
+    description: clean(recipe.description),
+    inputs: recipe.inputs.map(input => ({ name: input.name, description: clean(input.description) })),
+    preconditions: spec.preconditions.map(check => clean(describeCheck(check))),
+    verify: spec.verify.map(check => clean(describeCheck(check))),
+    actions: actions.slice(0, 20).map(clean),
+    verifyWaitSeconds: spec.verifyWaitSeconds
+  }
+}
+
+/** Los ultimos resultados de procedimientos del chat, del mas nuevo al mas viejo (de lo guardado: sobreviven a un
+ *  reinicio). El id es el de la ejecucion. */
+function recentProcedureRuns(chatId: string, roots: string[]): RemoteProcedureRunView[] {
+  const clean = (text: string): string => sanitizeRemoteText(text, roots)
+  const out: RemoteProcedureRunView[] = []
+  for (const run of listRunsForChat(chatId).slice(-RUNS_SCANNED).reverse()) {
+    for (const event of listRunEvents(run.id).filter(item => item.kind === 'procedure_result').reverse()) {
+      const record = event.payload as unknown as ProcedureRunRecord
+      out.push({
+        runId: run.id,
+        name: String(record.name ?? ''),
+        status: String(record.status ?? ''),
+        reason: clean(String(record.reason ?? '')),
+        startedAt: String(record.startedAt ?? ''),
+        endedAt: String(record.endedAt ?? ''),
+        actionsDone: Number(record.actionsDone ?? 0),
+        actionsTotal: Number(record.actionsTotal ?? 0),
+        checks: (Array.isArray(record.checks) ? record.checks : []).map(check => ({
+          phase: String(check.phase),
+          label: clean(String(check.label)),
+          outcome: String(check.outcome),
+          detail: clean(String(check.detail))
+        }))
+      })
+      if (out.length >= MAX_PROCEDURE_RUNS) return out
+    }
+  }
+  return out
+}
+
+/** Lo que ve el telefono en un chat: si esta conectado, la ejecucion en curso (si hay), los procedimientos remotos y
+ *  los ultimos resultados. null si el chat no existe. */
+export function listProceduresForRemote(chatId: string): Record<string, unknown> | null {
+  if (!getChatSessionMeta(chatId)) return null
+  const session = sessionRegistry.get(chatId)
+  const workspace = session?.activeWorkspace ?? null
+  const roots = workspace ? [workspace] : []
+  const procedures = workspace
+    ? listStoredRecipes(workspace)
+      .filter(recipe => recipe.procedure?.remote === true && toolRegistry.isRecipeValid(workspace, recipe))
+      .map(recipe => projectProcedureView(recipe, roots))
+    : []
+  return scrubDeep({
+    connected: Boolean(session?.activeRuntime),
+    running: session?.turnInFlight && session.currentRunId ? { runId: session.currentRunId } : null,
+    procedures,
+    runs: recentProcedureRuns(chatId, roots)
+  }, roots) as Record<string, unknown>
+}
+
+export type RemoteProcedureError =
+  | 'bad_request_id'
+  | 'bad_inputs'
+  | 'not_found'
+  | 'not_remote'
+  | 'invalid_procedure'
+  | 'not_connected'
+  | 'no_workspace'
+  | 'busy'
+  | 'request_id_conflict'
+export type RemoteProcedureStartResult =
+  | { ok: true; runId: string; duplicate: boolean }
+  | { ok: false; status: 400 | 403 | 404 | 409; error: RemoteProcedureError }
+
+function canonicalInputs(inputs: Record<string, string>): string {
+  return JSON.stringify(Object.keys(inputs).sort().map(key => [key, inputs[key]]))
+}
+
+/** Iniciar un procedimiento desde el telefono. Mismo orden que un mensaje (E5.3): primero el id (un repetido devuelve
+ *  lo que ya paso), despues el chat, la sesion y el procedimiento. Solo uno REMOTO, valido hoy, con exactamente sus
+ *  inputs. Entre comprobar e iniciar no hay ningun await. */
+export function startProcedureFromRemote(
+  device: Pick<PublicRemoteDevice, 'deviceId' | 'name'>,
+  chatId: string,
+  name: string,
+  body: { inputs?: unknown; clientRequestId?: unknown },
+  now = Date.now()
+): RemoteProcedureStartResult {
+  const clientRequestId = body.clientRequestId
+  if (typeof clientRequestId !== 'string' || !CLIENT_REQUEST_ID.test(clientRequestId)) return { ok: false, status: 400, error: 'bad_request_id' }
+  const rawInputs = body.inputs === undefined ? {} : body.inputs
+  if (typeof rawInputs !== 'object' || rawInputs === null || Array.isArray(rawInputs)) return { ok: false, status: 400, error: 'bad_inputs' }
+  const inputs: Record<string, string> = {}
+  for (const [key, value] of Object.entries(rawInputs)) {
+    if (!INPUT_NAME.test(key) || typeof value !== 'string' || value.length > MAX_PROCEDURE_INPUT) return { ok: false, status: 400, error: 'bad_inputs' }
+    inputs[key] = value
+  }
+  const fingerprint = sha256Hex(`procedure\n${chatId}\n${name}\n${canonicalInputs(inputs)}`)
+  const previous = findSentRequest(device.deviceId, clientRequestId, now)
+  if (previous) {
+    if (previous.fingerprint !== fingerprint) return { ok: false, status: 409, error: 'request_id_conflict' }
+    return { ok: true, runId: previous.runId, duplicate: true }
+  }
+  if (!getChatSessionMeta(chatId)) return { ok: false, status: 404, error: 'not_found' }
+  const session = sessionRegistry.get(chatId)
+  if (!session?.activeRuntime) return { ok: false, status: 409, error: 'not_connected' }
+  const workspace = session.activeWorkspace
+  if (!workspace) return { ok: false, status: 409, error: 'no_workspace' }
+  const loaded = loadStoredRecipe(workspace, name)
+  if (!loaded.ok) return { ok: false, status: 404, error: 'not_found' }
+  if (loaded.recipe.procedure?.remote !== true) return { ok: false, status: 403, error: 'not_remote' }
+  if (!toolRegistry.isRecipeValid(workspace, loaded.recipe)) return { ok: false, status: 409, error: 'invalid_procedure' }
+  const declared = loaded.recipe.inputs.map(input => input.name)
+  if (Object.keys(inputs).length !== declared.length || declared.some(input => inputs[input] === undefined)) {
+    return { ok: false, status: 400, error: 'bad_inputs' }
+  }
+  if (session.turnInFlight) return { ok: false, status: 409, error: 'busy' }
+  const started = startProcedureFromMain(chatId, name, inputs, { deviceName: device.name })
+  if (!started.ok) return { ok: false, status: 409, error: started.error }
+  recordSentRequest({ deviceId: device.deviceId, clientRequestId, chatId, runId: started.runId, fingerprint }, now)
+  started.settled.catch(error => console.error('[amatista] procedimiento desde el telefono', error))
+  return { ok: true, runId: started.runId, duplicate: false }
 }

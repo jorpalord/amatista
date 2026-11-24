@@ -50,7 +50,7 @@
 // interrumpa a mitad de una secuencia, no solo entre tool calls completas.
 import { desktopCapturer, screen } from 'electron'
 import { execFile } from 'node:child_process'
-import { flaUiClient } from './flaui-client'
+import { flaUiClient, type UiaResolveResult, type UiaTarget, type UiaTargetChanged } from './flaui-client'
 
 const POWERSHELL_TIMEOUT_MS = 15_000
 
@@ -274,44 +274,106 @@ export interface UiaActionResult {
 
 export interface UiaTypeActionResult extends UiaActionResult {
   interrupted?: boolean
+  /** E5.6: se corto porque otra ventana paso al frente (nunca se escribe en otra ventana). */
+  focusLost?: boolean
   charsTyped?: number
   totalChars?: number
 }
 
-/**
- * click(criteria) real por nombre/tipo de control real de Windows --
- * mecanismo PRIMARIO de mouse_click cuando el modelo pasa "description" en
- * vez de "x"/"y" (tool-registry.ts/mcp-approval-pipe.ts). Resolucion +
- * click en el MISMO round-trip del lado del helper (flaui-client.ts,
- * HandleClick() real en Program.cs) -- nunca expone coordenadas de este
- * lado. Si el helper no esta disponible (instalacion sin el binario, o
- * proceso que nunca pudo arrancar), la promesa de flaUiClient.click()
- * rechaza -- se traduce aca a `status:'error'` en vez de dejar una
- * excepcion sin capturar, para que el "case" de la tool pueda dar una
- * respuesta clara (reintentar con "x"/"y") sin tener que saber de este
- * detalle.
- */
-export async function clickByDescription(description: string, button: MouseButton): Promise<UiaActionResult> {
+// ---------------------------------------------------------------------------------------------------------------
+// E5.6 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.5): objetivo aprobado.
+//
+// Antes: el clic o el tipeo por "description" resolvia el control en la ventana en primer plano DESPUES de aprobar.
+// Hallazgo: al aprobar en el dialogo de Amatista, la ventana al frente pasa a ser Amatista, asi que la busqueda
+// corria sobre Amatista y no sobre la app que se queria tocar. Ahora:
+//  1. `resolveUiTarget` resuelve el objetivo ANTES de pedir la aprobacion (en la ventana `window`, por titulo, o en
+//     la que este al frente), sin actuar; si no hay uno unico, no se pregunta nada.
+//  2. La aprobacion muestra el control Y la ventana (describeUiTarget).
+//  3. `clickUiTarget`/`typeUiTarget` le pasan ese objetivo al helper: vuelve a resolverlo dentro de ESA ventana,
+//     compara su identidad, la trae al frente y recien ahi actua. Si cambio (ventana cerrada o reemplazada, control
+//     distinto, no se pudo traer al frente), `target_changed`: nunca se actua sobre otro objetivo.
+
+export type UiTargetLookup = UiaResolveResult
+
+/** Resuelve el objetivo de un clic o tipeo por su descripcion, sin actuar. Nunca lanza. */
+export async function resolveUiTarget(description: string, window?: string): Promise<UiTargetLookup> {
   try {
-    const result = await flaUiClient.click({ name: description }, button)
-    return result
+    return await flaUiClient.resolve({ name: description }, window?.trim() || undefined)
+  } catch (error) {
+    return { status: 'error', error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** Texto para el modelo cuando no hay un objetivo unico (no se pide ninguna aprobacion). `fallbackHint`: sugerir
+ *  coordenadas o el foco actual (nunca dentro de un procedimiento). Mismo texto en el camino API y en el de los CLI. */
+export function describeUiLookupFailure(
+  lookup: Exclude<UiTargetLookup, { status: 'ok' }>,
+  window: string | undefined,
+  action: 'click' | 'type',
+  fallbackHint: boolean
+): string {
+  const [noun, nouns] = action === 'click' ? ['control', 'controles'] : ['campo', 'campos']
+  switch (lookup.status) {
+    case 'window_not_found':
+      return `No hay ninguna ventana con "${window}" en el titulo. Ventanas abiertas:\n${lookup.candidates.join('\n') || '(ninguna)'}`
+    case 'window_ambiguous':
+      return `Varias ventanas tienen "${window}" en el titulo; usa un fragmento mas preciso:\n${lookup.candidates.join('\n')}`
+    case 'not_found': {
+      const where = window ? ` en la ventana "${window}"` : ' en la ventana al frente'
+      return `No se encontro ningun ${noun} real de Windows con esa descripcion${where}. Disponibles:\n${lookup.candidates.join('\n') || '(ninguno)'}`
+    }
+    case 'ambiguous':
+      return `Descripcion ambigua, varios ${nouns} reales coinciden:\n${lookup.candidates.join('\n')}`
+    case 'error':
+      if (!fallbackHint) return `No se pudo resolver el ${noun} real (${lookup.error}).`
+      return action === 'click'
+        ? `No se pudo resolver el click semantico real (${lookup.error}) -- reintenta con "x"/"y" si el contenido no es semantico (ej. un canvas de dibujo).`
+        : `No se pudo resolver el campo real (${lookup.error}) -- reintenta sin "description" si el foco ya esta en el campo correcto.`
+  }
+}
+
+/** Texto del objetivo para la aprobacion y los resultados: control, ventana y proceso. */
+export function describeUiTarget(target: UiaTarget): string {
+  const process = target.window.processName ? ` (${target.window.processName})` : ''
+  return `<${target.controlType || 'control'}> "${target.name}" en la ventana "${target.window.title}"${process}`
+}
+
+/** Por que un objetivo resuelto NO se puede tocar, o null si se puede: nunca una ventana de Amatista (el clic
+ *  apuntaria a la propia app, que es lo que queda al frente al aprobar) ni el dialogo de UAC. */
+export function forbiddenUiTarget(target: UiaTarget): string | null {
+  if (target.window.pid === process.pid) {
+    return 'La ventana al frente es la de Amatista: indica la ventana de la aplicacion con "window" (un fragmento de su titulo).'
+  }
+  if (target.window.processName.toLowerCase() === 'consent') {
+    return 'Rechazado: el destino real es un dialogo de elevacion de permisos de Windows (UAC) -- prohibido sin excepcion.'
+  }
+  return null
+}
+
+/** Texto de un objetivo que cambio entre la aprobacion y la accion. */
+export function describeTargetChanged(changed: UiaTargetChanged, target: UiaTarget): string {
+  return `${changed.detail} El objetivo aprobado era ${describeUiTarget(target)}; no se actuo sobre ningun otro.`
+}
+
+/**
+ * click(criteria) por nombre de control, sobre el objetivo APROBADO (ver arriba). Si el helper no esta disponible,
+ * `status:'error'` en vez de una excepcion, para que el "case" de la tool responda claro.
+ */
+export async function clickUiTarget(description: string, target: UiaTarget, button: MouseButton): Promise<UiaActionResult | UiaTargetChanged> {
+  try {
+    return await flaUiClient.click({ name: description }, button, target)
   } catch (error) {
     return { status: 'error', error: error instanceof Error ? error.message : String(error) }
   }
 }
 
 /**
- * type(criteria, text) real por nombre/tipo de control real de Windows --
- * mecanismo PRIMARIO de keyboard_type cuando el modelo pasa "description".
- * `signal` opcional -- reenviado tal cual a flaUiClient.type(), que manda
- * un "cancel" real hacia el helper si se aborta a mitad de camino (mismo
- * principio de micro-pasos que typeText() de mas abajo, pero troceado del
- * lado del helper en vez de en este proceso -- ver Program.cs, HandleType()).
+ * type(criteria, text) por nombre de control, sobre el objetivo APROBADO. `signal`: si se aborta a mitad de camino,
+ * el cliente manda un "cancel" al helper; el helper ademas corta si otra ventana pasa al frente (`focusLost`).
  */
-export async function typeByDescription(description: string, text: string, signal?: AbortSignal): Promise<UiaTypeActionResult> {
+export async function typeUiTarget(description: string, target: UiaTarget, text: string, signal?: AbortSignal): Promise<UiaTypeActionResult | UiaTargetChanged> {
   try {
-    const result = await flaUiClient.type({ name: description }, text, signal)
-    return result as UiaTypeActionResult
+    return await flaUiClient.type({ name: description }, text, signal, target) as UiaTypeActionResult | UiaTargetChanged
   } catch (error) {
     return { status: 'error', error: error instanceof Error ? error.message : String(error) }
   }

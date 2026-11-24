@@ -747,6 +747,8 @@ if (panelId && computerUseActive) {
     interrupted?: boolean
     blockedByUac?: boolean
     error?: string
+    /** E5.6: el objetivo aprobado (control, ventana y proceso). */
+    targetText?: string
   }
   interface ComputerUseKeyboardTypeResponse {
     ok: boolean
@@ -759,6 +761,7 @@ if (panelId && computerUseActive) {
     interrupted?: boolean
     blockedByUac?: boolean
     error?: string
+    targetText?: string
   }
 
   function formatCandidates(candidates?: string[]): string {
@@ -813,13 +816,14 @@ if (panelId && computerUseActive) {
       'dialogo de UAC, el click se rechaza de raiz sin ejecutarse (prohibicion absoluta).',
     {
       description: z.string().optional().describe('Nombre/texto visible real del control de Windows a clickear. Excluyente con x/y, preferido.'),
+      window: z.string().optional().describe('Fragmento del titulo de la ventana donde esta el control (recomendado: sin esto, la ventana al frente). Solo con "description".'),
       x: z.number().optional().describe('Coordenada X absoluta (pixeles). Solo contenido no-semantico -- requiere screenshot reciente.'),
       y: z.number().optional().describe('Coordenada Y absoluta (pixeles). Idem x.'),
       button: z.enum(['left', 'right']).optional().describe('Boton del mouse. Default "left".')
     },
-    async ({ description, x, y, button }) => {
-      const result = await callApprovalPipe<ComputerUseMouseClickResponse>({ panelId, action: 'computerUseMouseClick', description, x, y, button })
-      if (result.status === 'ok') return textResult(`Click real ejecutado (UI Automation) en <${result.controlType}> "${result.name}".`)
+    async ({ description, window, x, y, button }) => {
+      const result = await callApprovalPipe<ComputerUseMouseClickResponse>({ panelId, action: 'computerUseMouseClick', description, window, x, y, button })
+      if (result.status === 'ok') return textResult(`Click real ejecutado (UI Automation) en ${result.targetText ?? `<${result.controlType}> "${result.name}"`}.`)
       if (result.status === 'not_found') return textResult(`No se encontro ningun control real con esa descripcion. Disponibles:\n${formatCandidates(result.candidates)}`, true)
       if (result.status === 'ambiguous') return textResult(`Descripcion ambigua, varios controles reales matchean:\n${formatCandidates(result.candidates)}`, true)
       if (result.blockedByUac) return textResult('Rechazado: el destino real es un dialogo de UAC -- prohibido sin excepcion.', true)
@@ -844,10 +848,11 @@ if (panelId && computerUseActive) {
       'mismo. Si el destino real es un dialogo de UAC, el tipeo se rechaza de raiz.',
     {
       description: z.string().optional().describe('Nombre/etiqueta real del campo de Windows donde escribir. Sin esto, escribe en el foco actual.'),
+      window: z.string().optional().describe('Fragmento del titulo de la ventana donde esta el campo (recomendado: sin esto, la ventana al frente). Solo con "description".'),
       text: z.string().describe('Texto a escribir, tal cual (sin contraseñas/credenciales -- ver restriccion de arriba).')
     },
-    async ({ description, text }) => {
-      const result = await callApprovalPipe<ComputerUseKeyboardTypeResponse>({ panelId, action: 'computerUseKeyboardType', description, text })
+    async ({ description, window, text }) => {
+      const result = await callApprovalPipe<ComputerUseKeyboardTypeResponse>({ panelId, action: 'computerUseKeyboardType', description, window, text })
       if (result.status === 'not_found') return textResult(`No se encontro ningun campo real con esa descripcion. Disponibles:\n${formatCandidates(result.candidates)}`, true)
       if (result.status === 'ambiguous') return textResult(`Descripcion ambigua, varios campos reales matchean:\n${formatCandidates(result.candidates)}`, true)
       if (result.blockedByUac) return textResult('Rechazado: el destino real es un dialogo de UAC -- prohibido sin excepcion.', true)
@@ -856,7 +861,7 @@ if (panelId && computerUseActive) {
       }
       if (!result.ok) return textResult(result.error ?? 'No se pudo escribir el texto.', true)
       return description
-        ? textResult(`${result.charsTyped} caracter(es) reales escritos (UI Automation) en <${result.controlType}> "${result.name}".`)
+        ? textResult(`${result.charsTyped} caracter(es) reales escritos (UI Automation) en ${result.targetText ?? `<${result.controlType}> "${result.name}"`}.`)
         : textResult(`${result.charsTyped} caracter(es) reales escritos.`)
     }
   )

@@ -25,8 +25,9 @@ import {
   withdrawRemoteControl, type PublicRemoteDevice
 } from './remote-devices'
 import {
-  acceptTaskFromRemote, answerApprovalFromRemote, cancelRunFromRemote, chatTitleForRemote, clearRecentRemoteActions, listApprovalsForRemote, listRecentRemoteActions, listTasksForRemote,
-  recordRemoteAction, sendMessageFromRemote, takeRate, taskDetailForRemote, taskTitleForRemote, verifyControlRequest, type RateClass
+  acceptTaskFromRemote, answerApprovalFromRemote, cancelRunFromRemote, chatTitleForRemote, clearRecentRemoteActions, listApprovalsForRemote, listProceduresForRemote,
+  listRecentRemoteActions, listTasksForRemote, recordRemoteAction, sendMessageFromRemote, startProcedureFromRemote, takeRate, taskDetailForRemote, taskTitleForRemote,
+  verifyControlRequest, type RateClass
 } from './remote-control'
 import {
   activitySnapshot, addObserver, closeObserversForDevice, connectedDeviceIds, currentRemoteSeq, observerCount, projectForRemote,
@@ -47,6 +48,8 @@ const MAX_CANCEL_BODY = 512
 const MAX_MESSAGE_BODY = 32_768
 /** E5.4: aceptar lleva la version que el telefono reviso (lastChangeAt y estado). */
 const MAX_ACCEPT_BODY = 1024
+/** E5.6: iniciar un procedimiento lleva sus inputs (hasta 10, de hasta 1000 caracteres cada uno). */
+const MAX_PROCEDURE_BODY = 16_384
 const HEARTBEAT_MS = 25_000
 
 interface Running { server: https.Server; bindAddress: string; port: number; bootId: string; pin: string; identityPersistent: boolean; identityReplaced: boolean }
@@ -269,7 +272,9 @@ export const REMOTE_ROUTES = [
   // E5.4
   'POST /api/v1/tasks/:taskId/accept',
   // E5.5
-  'GET /api/v1/chats/:chatId/approvals', 'POST /api/v1/chats/:chatId/approvals/:approvalId'
+  'GET /api/v1/chats/:chatId/approvals', 'POST /api/v1/chats/:chatId/approvals/:approvalId',
+  // E5.6
+  'GET /api/v1/chats/:chatId/procedures', 'POST /api/v1/chats/:chatId/procedures/:name/run'
 ] as const
 
 async function handleRequest(state: Running, req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -319,8 +324,11 @@ const TASK_ACCEPT_ROUTE = /^\/api\/v1\/tasks\/(task_[A-Za-z0-9-]{1,80})\/accept$
 const CHAT_ACTION_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/(cancel|messages)$/
 const CHAT_APPROVALS_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/approvals$/
 const CHAT_APPROVAL_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/approvals\/([A-Za-z0-9_-]{1,80})$/
+/** E5.6: el nombre de un procedimiento es el de su receta (snake_case, composed-tools.ts NAME_RE). */
+const CHAT_PROCEDURES_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/procedures$/
+const CHAT_PROCEDURE_RUN_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/procedures\/([a-z][a-z0-9_]{1,40})\/run$/
 const GRANT_ID = /^[0-9a-f-]{36}$/
-type V1Route = 'me' | 'tasks' | 'task' | 'control-request' | 'control-status' | 'cancel' | 'message' | 'accept' | 'approvals' | 'approval'
+type V1Route = 'me' | 'tasks' | 'task' | 'control-request' | 'control-status' | 'cancel' | 'message' | 'accept' | 'approvals' | 'approval' | 'procedures' | 'procedure-run'
 
 const decodeChatId = (raw: string): string | null => {
   try { const value = decodeURIComponent(raw); return CHAT_ID.test(value) ? value : null } catch { return null }
@@ -334,6 +342,9 @@ function matchV1(method: string, pathname: string): { route: V1Route; param: str
     const approvals = CHAT_APPROVALS_ROUTE.exec(pathname)
     const chatId = approvals ? decodeChatId(approvals[1]) : null
     if (chatId) return { route: 'approvals', param: chatId }
+    const procedures = CHAT_PROCEDURES_ROUTE.exec(pathname)
+    const proceduresChat = procedures ? decodeChatId(procedures[1]) : null
+    if (proceduresChat) return { route: 'procedures', param: proceduresChat }
   }
   if (method === 'POST' && pathname === '/api/v1/control/request') return { route: 'control-request', param: '' }
   if (method === 'GET' && pathname === '/api/v1/control/status') return { route: 'control-status', param: '' }
@@ -343,6 +354,9 @@ function matchV1(method: string, pathname: string): { route: V1Route; param: str
     const approval = CHAT_APPROVAL_ROUTE.exec(pathname)
     const approvalChat = approval ? decodeChatId(approval[1]) : null
     if (approval && approvalChat) return { route: 'approval', param: approvalChat, param2: approval[2] }
+    const procedureRun = CHAT_PROCEDURE_RUN_ROUTE.exec(pathname)
+    const procedureChat = procedureRun ? decodeChatId(procedureRun[1]) : null
+    if (procedureRun && procedureChat) return { route: 'procedure-run', param: procedureChat, param2: procedureRun[2] }
     const action = CHAT_ACTION_ROUTE.exec(pathname)
     if (action) {
       let chatId = ''
@@ -352,7 +366,7 @@ function matchV1(method: string, pathname: string): { route: V1Route; param: str
   }
   return null
 }
-const RATE_CLASS: Record<V1Route, RateClass> = { me: 'read', tasks: 'read', task: 'read', 'control-status': 'read', 'control-request': 'control-request', cancel: 'control', message: 'control', accept: 'control', approvals: 'read', approval: 'control' }
+const RATE_CLASS: Record<V1Route, RateClass> = { me: 'read', tasks: 'read', task: 'read', 'control-status': 'read', 'control-request': 'control-request', cancel: 'control', message: 'control', accept: 'control', approvals: 'read', approval: 'control', procedures: 'read', 'procedure-run': 'control' }
 const header = (req: IncomingMessage, name: string): string | undefined => {
   const value = req.headers[name]
   return typeof value === 'string' ? value : undefined
@@ -415,11 +429,21 @@ async function handleV1(req: IncomingMessage, res: ServerResponse, url: URL, rem
       const approvals = listApprovalsForRemote(match.param)
       return approvals ? sendJson(res, 200, { approvals }) : sendJson(res, 404, { error: 'not_found' })
     }
+    case 'procedures': {
+      // E5.6: los procedimientos y sus resultados solo los ve un telefono con control. Es una lectura: sin firma.
+      if (!hasControl(device)) return sendJson(res, 403, { error: 'scope_required' })
+      const view = listProceduresForRemote(match.param)
+      return view ? sendJson(res, 200, view) : sendJson(res, 404, { error: 'not_found' })
+    }
     case 'cancel':
     case 'message':
     case 'accept':
-    case 'approval': {
-      const raw = await readBody(req, match.route === 'cancel' || match.route === 'approval' ? MAX_CANCEL_BODY : match.route === 'accept' ? MAX_ACCEPT_BODY : MAX_MESSAGE_BODY)
+    case 'approval':
+    case 'procedure-run': {
+      const maxBody = match.route === 'cancel' || match.route === 'approval'
+        ? MAX_CANCEL_BODY
+        : match.route === 'accept' ? MAX_ACCEPT_BODY : match.route === 'procedure-run' ? MAX_PROCEDURE_BODY : MAX_MESSAGE_BODY
+      const raw = await readBody(req, maxBody)
       if (raw === null) return sendJson(res, 413, { error: 'too_large' })
       const check = verifyControlRequest(
         device,
@@ -434,6 +458,7 @@ async function handleV1(req: IncomingMessage, res: ServerResponse, url: URL, rem
       if (match.route === 'message') return handleRemoteMessage(res, device, match.param, raw)
       if (match.route === 'accept') return handleRemoteAccept(res, device, match.param, raw)
       if (match.route === 'approval') return handleRemoteApproval(res, device, match.param, match.param2 ?? '', raw)
+      if (match.route === 'procedure-run') return handleRemoteProcedureRun(res, device, match.param, match.param2 ?? '', raw)
       let body: { runId?: unknown } = {}
       try { body = JSON.parse(raw) as typeof body } catch { return sendJson(res, 400, { error: 'bad_json' }) }
       const chatId = match.param
@@ -490,6 +515,28 @@ function handleRemoteApproval(res: ServerResponse, device: PublicRemoteDevice, c
     emitStatus()
   }
   return sendJson(res, 200, { approved: result.approved, duplicate: result.duplicate })
+}
+
+/** E5.6: iniciar un procedimiento (la firma ya se comprobo). Los valores de los inputs no van a la auditoria: solo
+ *  sus nombres. */
+function handleRemoteProcedureRun(res: ServerResponse, device: PublicRemoteDevice, chatId: string, name: string, raw: string): void {
+  let body: { inputs?: unknown; clientRequestId?: unknown } = {}
+  try { body = JSON.parse(raw) as typeof body } catch { return sendJson(res, 400, { error: 'bad_json' }) }
+  if (typeof body !== 'object' || body === null) return sendJson(res, 400, { error: 'bad_json' })
+  const result = startProcedureFromRemote(device, chatId, name, body)
+  const inputNames = body.inputs && typeof body.inputs === 'object' && !Array.isArray(body.inputs) ? Object.keys(body.inputs).slice(0, 10) : []
+  audit('remote-procedure', {
+    deviceId: device.deviceId, chatId, procedure: name, inputs: inputNames.join(','),
+    clientRequestId: typeof body.clientRequestId === 'string' ? body.clientRequestId.slice(0, 80) : undefined,
+    ...(result.ok ? { runId: result.runId } : {}),
+    result: result.ok ? (result.duplicate ? 'duplicate' : 'started') : result.error
+  })
+  if (!result.ok) return sendJson(res, result.status, { error: result.error })
+  if (!result.duplicate) {
+    recordRemoteAction(device.name, `inició el procedimiento «${name}» en «${chatTitleForRemote(chatId)}»`)
+    emitStatus()
+  }
+  return sendJson(res, 200, { runId: result.runId, duplicate: result.duplicate })
 }
 
 /** E5.4: aceptar una tarea (la firma ya se comprobo). */
