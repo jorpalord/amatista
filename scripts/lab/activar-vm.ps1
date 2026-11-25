@@ -57,21 +57,8 @@ try {
   $conRed = $false
   Write-Paso 'Red quitada (nic1=none).'
 
-  # 4. Snapshot limpio nuevo (estado guardado, como en crear-vm.ps1).
-  Invoke-VBox -Argumentos @('startvm', $Lab.Vm, '--type=headless') | Out-Null
-  Wait-Invitado -TimeoutSeg 900 -IntervaloSeg 10 | Out-Null
-  $limite = (Get-Date).AddMinutes(10)
-  function Test-Sesion { $n = (Get-PropiedadInvitado '/VirtualBox/GuestInfo/OS/LoggedInUsers') -as [int]; return ($null -ne $n -and $n -ge 1) }
-  while ((Get-Date) -lt $limite -and -not (Test-Sesion)) { Start-Sleep -Seconds 5 }
-  if (-not (Test-Sesion)) { throw 'El usuario lab no inicio sesion.' }
-  Write-Paso 'Sesion iniciada. Esperando 120 s antes del snapshot...'
-  Start-Sleep -Seconds 120
-  Invoke-VBox -Argumentos @('controlvm', $Lab.Vm, 'savestate') | Out-Null
-  $anterior = $Lab.Snapshot + '-anterior'
-  Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'edit', $Lab.Snapshot, "--name=$anterior") | Out-Null
-  Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'take', $Lab.Snapshot, "--description=L0 $($sello): Windows activado, sin red, sesion de lab iniciada (estado guardado)") | Out-Null
-  Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'delete', $anterior) | Out-Null
-  Write-Paso "Snapshot '$($Lab.Snapshot)' rehecho con Windows activado."
+  # 4. Snapshot limpio nuevo (estado guardado).
+  Update-SnapshotLimpio -Descripcion "L0 $($sello): Windows activado, sin red, sesion de lab iniciada (estado guardado)"
 } finally {
   if ($conRed) {
     # Pase lo que pase, la VM no queda con red.

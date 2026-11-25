@@ -61,6 +61,10 @@ $ver = Invoke-Invitado -Programa 'C:\Windows\System32\cmd.exe' -Argumentos @('/c
 Test-Punto 'Windows 11 de evaluacion (26300) dentro de la VM' ($ver.Code -eq 0 -and $ver.Out -match '26300') $ver.Out.Trim()
 $carpetas = Invoke-Invitado -Programa 'C:\Windows\System32\cmd.exe' -Argumentos @('/c', 'if exist C:\lab\in if exist C:\lab\out echo si') -PermitirFalla
 Test-Punto 'C:\lab\in y C:\lab\out en la VM' ($carpetas.Out -match 'si')
+# L2: las herramientas del analisis estatico, con sus rutas en versiones.json.
+$comprobar = "`$v = Get-Content 'C:\lab\herramientas\versiones.json' -Raw | ConvertFrom-Json; `$f = @(`$v.rutas.PSObject.Properties | Where-Object { -not (Test-Path -LiteralPath `$_.Value) } | ForEach-Object { `$_.Name }); '{0}/{1} {2}' -f (@(`$v.rutas.PSObject.Properties).Count - `$f.Count), @(`$v.rutas.PSObject.Properties).Count, (`$f -join ',')"
+$herr = Invoke-Invitado -Programa 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Argumentos @('-NoProfile', '-Command', $comprobar) -PermitirFalla
+Test-Punto 'las 6 herramientas del analisis estatico (L2) en la VM' ($herr.Code -eq 0 -and $herr.Out.Trim() -match '^6/6') $herr.Out.Trim()
 $red = Invoke-Invitado -Programa 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Argumentos @('-NoProfile', '-Command', '@(Get-NetAdapter -ErrorAction SilentlyContinue).Count') -PermitirFalla
 Test-Punto 'la VM no ve ningun adaptador de red' ($red.Code -eq 0 -and $red.Out.Trim() -eq '0') ("adaptadores=" + $red.Out.Trim())
 # Justo despues de retomar la VM, WMI puede tardar en responder: hasta 6 intentos.

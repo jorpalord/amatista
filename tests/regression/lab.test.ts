@@ -161,8 +161,15 @@ function runAgent(dir: string): { informe: Record<string, unknown>; muestra: str
   // El agente REAL, con sus rutas de la VM cambiadas por carpetas de prueba.
   const inDir = path.join(dir, 'in')
   const outDir = path.join(dir, 'out')
+  // Las herramientas: una carpeta que no existe (en la PC no se instalan; el agente las marca como ausentes).
+  // Un versiones.json con BOM, como el que escribe herramientas-vm.ps1 en la VM, apuntando a ejecutables que no existen.
+  const toolsDir = path.join(dir, 'sin-herramientas')
+  fs.mkdirSync(toolsDir, { recursive: true })
+  const rutas = Object.fromEntries(['capa', 'floss', 'diec', 'lessmsi', '7z', 'sigcheck'].map(k => [k, path.join(toolsDir, `${k}.exe`)]))
+  fs.writeFileSync(path.join(toolsDir, 'versiones.json'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify({ rutas, versiones: { capa: 'capa.exe 10.0.0' } }))]))
   const script = LAB_AGENT_PS1.replace("'C:\\lab\\in'", `'${inDir}'`).replace("'C:\\lab\\out'", `'${outDir}'`)
-  assert.notEqual(script, LAB_AGENT_PS1, 'se reemplazaron las rutas')
+    .replace("'C:\\lab\\herramientas'", `'${toolsDir}'`)
+  assert.ok(!script.includes("'C:\\lab\\"), 'se reemplazaron todas las rutas de la VM')
   const agent = path.join(dir, 'agente.ps1')
   fs.writeFileSync(agent, script, 'utf8')
   const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', agent], { encoding: 'utf8', timeout: 60_000 })
@@ -209,4 +216,129 @@ test('agente de la VM (PowerShell 5.1): descifra lo que cifra main, verifica el 
   assert.equal(muestra.verificada, false)
   assert.ok((rejected.informe.notas as string[]).some(nota => /HMAC/.test(nota)), JSON.stringify(rejected.informe.notas))
   assert.equal(fs.existsSync(rejected.muestra), false, 'un archivo alterado no se descifra')
+})
+
+function staticSection(): Record<string, unknown> {
+  return {
+    herramientas: [{ nombre: 'capa', version: 'capa.exe 10.0.0', ok: true, ms: 91000, error: null }, { nombre: 'floss', version: '', ok: false, ms: 600000, error: 'se paso el tope de 600 s' }],
+    tipo: { formato: 'PE64', detecciones: ['Linker: Microsoft Linker (14.38)', 'Compiler: Microsoft Visual C/C++'] },
+    firma: { estado: 'Signed', editor: 'Microsoft Windows', empresa: 'Microsoft Corporation', producto: 'Windows', version: '10.0', descripcion: 'Notepad', nombreOriginal: 'NOTEPAD.EXE' },
+    pe: {
+      maquina: 'x64', subsistema: 'ventanas (GUI)', compilado: '2026-09-12T21:39:00.0000000+00:00', dll: false, dotnet: false,
+      secciones: [{ nombre: '.text', tamanoVirtual: 157666, tamanoCrudo: 159744, entropia: 6.48312, ejecutable: true }],
+      importaciones: [{ dll: 'KERNEL32.dll', funciones: ['CreateFileW', '#12'] }]
+    },
+    capacidades: [{ nombre: 'create process on Windows', espacio: 'host-interaction/process/create', attack: ['T1106 Native API (Execution)'] }],
+    cadenas: { total: 1234, destacadas: [{ tipo: 'url', texto: 'http://ejemplo.invalid/a' }, { tipo: 'registro', texto: 'Software\\Microsoft\\Windows\\CurrentVersion\\Run' }], decodificadas: ['clave'] },
+    contenido: null
+  }
+}
+
+test('L2, seccion estatico: el esquema y sus topes; lo que falta es null; numeros, fechas y tipos se comprueban', () => {
+  const ok = validateLabReport({ ...goodReport(), estatico: staticSection() }, SHA)
+  assert.ok(ok.ok, ok.ok ? '' : ok.error)
+  const s = ok.report.estatico!
+  assert.equal(s.pe!.secciones[0].entropia, 6.483, 'entropia redondeada')
+  assert.equal(s.herramientas[1].error, 'se paso el tope de 600 s')
+  assert.equal(s.contenido, null)
+  const many = staticSection()
+  many.capacidades = Array(400).fill({ nombre: 'x'.repeat(900), espacio: 'e', attack: Array(30).fill('T1') })
+  ;(many.pe as Record<string, unknown>).importaciones = Array(90).fill({ dll: 'a.dll', funciones: Array(90).fill('f') })
+  const capped = validateLabReport({ ...goodReport(), estatico: many }, SHA)
+  assert.ok(capped.ok)
+  assert.equal(capped.report.estatico!.capacidades!.length, 150)
+  assert.equal(capped.report.estatico!.capacidades![0].nombre.length, 200)
+  assert.equal(capped.report.estatico!.capacidades![0].attack.length, 10)
+  assert.equal(capped.report.estatico!.pe!.importaciones.length, 40)
+  assert.equal(capped.report.estatico!.pe!.importaciones[0].funciones.length, 40)
+  const bad: Array<[string, (s: Record<string, unknown>) => void]> = [
+    ['tipo de cadena desconocido', s => { (s.cadenas as Record<string, unknown>).destacadas = [{ tipo: 'script', texto: 'x' }] }],
+    ['entropia fuera de rango', s => { ((s.pe as Record<string, unknown>).secciones as Array<Record<string, unknown>>)[0].entropia = 9 }],
+    ['fecha de compilacion invalida', s => { (s.pe as Record<string, unknown>).compilado = 'ayer' }],
+    ['ok no booleano', s => { (s.herramientas as Array<Record<string, unknown>>)[0].ok = 'si' }],
+    ['tamano negativo', s => { s.contenido = [{ ruta: 'a', tamano: -1 }] }],
+    ['capacidades no es lista', s => { s.capacidades = 'muchas' }]
+  ]
+  for (const [nombre, romper] of bad) {
+    const s2 = staticSection()
+    romper(s2)
+    assert.equal(validateLabReport({ ...goodReport(), estatico: s2 }, SHA).ok, false, nombre)
+  }
+  assert.equal(validateLabReport({ ...goodReport(), dinamico: { x: 1 } }, SHA).ok, false, 'dinamico todavia no')
+})
+
+async function agentOnHost(source: string, label: string): Promise<{ informe: Record<string, unknown>; sha: string }> {
+  const qdir = path.join(temp, `q-${label}`)
+  const sample = await importSample(source, { dir: qdir, protector: fakeProtector })
+  const keys = sampleKeys(sample.sha256, { dir: qdir, protector: fakeProtector })
+  const dir = path.join(temp, `agente-${label}`)
+  fs.mkdirSync(path.join(dir, 'in'), { recursive: true })
+  fs.writeFileSync(path.join(dir, 'in', 'orden.json'), JSON.stringify({ sha256: sample.sha256, nombre: sample.name, enc: keys.enc.toString('hex'), mac: keys.mac.toString('hex') }))
+  fs.copyFileSync(samplePath(sample.sha256, qdir), path.join(dir, 'in', 'muestra.amlab'))
+  return { informe: runAgent(dir).informe, sha: sample.sha256 }
+}
+
+test('L2, agente sin herramientas (en la PC): lee el PE de un binario nativo x64 y de uno .NET; cada herramienta ausente queda marcada', async () => {
+  const notepad = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'notepad.exe')
+  const native = await agentOnHost(notepad, 'nativo')
+  const parsed = validateLabReport(native.informe, native.sha)
+  assert.ok(parsed.ok, parsed.ok ? '' : parsed.error)
+  const pe = parsed.report.estatico!.pe!
+  assert.equal(pe.maquina, 'x64')
+  assert.equal(pe.dotnet, false)
+  assert.equal(pe.dll, false)
+  assert.ok(pe.secciones.some(s => s.nombre === '.text' && s.ejecutable && s.entropia > 4 && s.entropia <= 8), JSON.stringify(pe.secciones))
+  assert.ok(pe.importaciones.length > 3 && pe.importaciones.every(i => /\.dll$/i.test(i.dll)), JSON.stringify(pe.importaciones.map(i => i.dll)))
+  assert.ok(pe.importaciones.some(i => i.funciones.some(f => /^[A-Za-z_][A-Za-z0-9_]+$/.test(f))), 'nombres de funciones leidos')
+  const tools = parsed.report.estatico!.herramientas
+  assert.ok(tools.some(t => t.nombre === 'lector PE (agente)' && t.ok))
+  assert.ok(tools.filter(t => t.nombre !== 'lector PE (agente)').every(t => !t.ok && /no esta en la VM/.test(t.error ?? '')), JSON.stringify(tools))
+  assert.equal(tools.find(t => t.nombre === 'capa')?.version, 'capa.exe 10.0.0', 'versiones.json con BOM se lee')
+  assert.ok(!parsed.report.notas.some(n => /error en/.test(n)), JSON.stringify(parsed.report.notas))
+
+  const csc = path.join(process.env.WINDIR || 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe')
+  const src = path.join(temp, 'Dotnet.cs')
+  fs.writeFileSync(src, 'public static class P { public static int Main() { return 0; } }')
+  const exe = path.join(temp, 'dotnet-prueba.exe')
+  const built = spawnSync(csc, ['/nologo', '/target:exe', `/out:${exe}`, src], { encoding: 'utf8' })
+  assert.equal(built.status, 0, built.stdout)
+  const dotnet = await agentOnHost(exe, 'dotnet')
+  const parsedNet = validateLabReport(dotnet.informe, dotnet.sha)
+  assert.ok(parsedNet.ok, parsedNet.ok ? '' : parsedNet.error)
+  assert.equal(parsedNet.report.estatico!.pe!.dotnet, true)
+  assert.deepEqual(parsedNet.report.estatico!.pe!.importaciones.map(i => i.dll.toLowerCase()), ['mscoree.dll'])
+  assert.deepEqual(parsedNet.report.estatico!.pe!.importaciones[0].funciones, ['_CorExeMain'])
+  assert.equal(parsedNet.report.estatico!.pe!.maquina, 'x86', 'AnyCPU se marca como x86 en la cabecera')
+})
+
+test('L2, cadenas destacadas (Get-TipoCadena del agente real): cada tipo; sin el ruido medido (versiones de manifiesto, espacios de nombres XML)', () => {
+  // La funcion y sus patrones, sacados del texto del agente tal cual.
+  const start = LAB_AGENT_PS1.indexOf('$patrones = [ordered]@{')
+  const end = LAB_AGENT_PS1.indexOf('if ($verificada -and $destino) {')
+  assert.ok(start > 0 && end > start)
+  const cases: Array<[string, string | null]> = [
+    ['http://descargas.ejemplo.invalid/actualizar.bin', 'url'],
+    ['conectar a 203.0.113.77 por el puerto 443', 'ip'],
+    ['Software\\Microsoft\\Windows\\CurrentVersion\\Run', 'registro'],
+    ['powershell -NoProfile -WindowStyle Hidden', 'comando'],
+    ['C:\\Users\\Public\\ejemplo\\tarea.exe', 'ruta'],
+    ['%APPDATA%\\x', 'ruta'],
+    ['    version="5.1.0.0"', null],
+    ['  <assemblyIdentity version="1.0.0.0" name="MyApplication.app"/>', null],
+    ['<windowsSettings xmlns:ws2="http://schemas.microsoft.com/SMI/2016/WindowsSettings">', null],
+    ['xmlns="http://www.w3.org/2000/svg" y ademas https://malo.ejemplo.invalid/x', 'url'],
+    ['GetProcAddress', null],
+    ['texto comun sin nada', null]
+  ]
+  const dir = path.join(temp, 'tipo-cadena')
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'casos.json'), JSON.stringify(cases.map(([texto]) => texto)), 'utf8')
+  const script = LAB_AGENT_PS1.slice(start, end) +
+    `\n$casos = Get-Content -LiteralPath '${path.join(dir, 'casos.json')}' -Raw -Encoding UTF8 | ConvertFrom-Json\n` +
+    "$salida = @(foreach ($c in $casos) { $t = Get-TipoCadena $c; if ($t) { $t } else { '-' } })\n" +
+    "[Console]::Out.Write(($salida -join ','))\n"
+  fs.writeFileSync(path.join(dir, 'tipo.ps1'), '\uFEFF' + script, 'utf8')
+  const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'tipo.ps1')], { encoding: 'utf8', timeout: 60_000 })
+  assert.equal(run.status, 0, run.stderr)
+  assert.deepEqual(run.stdout.trim().split(','), cases.map(([, tipo]) => tipo ?? '-'))
 })

@@ -172,6 +172,67 @@ function Stop-VmLimpia([int]$TimeoutSeg = 300) {
   }
 }
 
+<# Con la VM apagada: la arranca sin ventana, espera el inicio de sesion automatico y reemplaza el snapshot "limpio"
+   por uno nuevo con el estado guardado (con NEM el snapshot en vivo tira a Windows; ver L0.md). #>
+function Update-SnapshotLimpio([Parameter(Mandatory)][string]$Descripcion, [int]$EsperaSeg = 120, [int]$Intentos = 3) {
+  for ($intento = 1; $intento -le $Intentos; $intento++) {
+    Invoke-VBox -Argumentos @('startvm', $Lab.Vm, '--type=headless') | Out-Null
+    Wait-Invitado -TimeoutSeg 900 -IntervaloSeg 10 | Out-Null
+    $limite = (Get-Date).AddMinutes(10)
+    function Test-Sesion { $n = (Get-PropiedadInvitado '/VirtualBox/GuestInfo/OS/LoggedInUsers') -as [int]; return ($null -ne $n -and $n -ge 1) }
+    while ((Get-Date) -lt $limite -and -not (Test-Sesion)) { Start-Sleep -Seconds 5 }
+    if (-not (Test-Sesion)) { throw 'El usuario lab no inicio sesion.' }
+    Write-Paso "Sesion iniciada. Esperando $EsperaSeg s antes del snapshot..."
+    Start-Sleep -Seconds $EsperaSeg
+    Invoke-VBox -Argumentos @('controlvm', $Lab.Vm, 'savestate') | Out-Null
+    $anterior = $Lab.Snapshot + '-anterior'
+    Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'edit', $Lab.Snapshot, "--name=$anterior") | Out-Null
+    Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'take', $Lab.Snapshot, "--description=$Descripcion") | Out-Null
+    Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'delete', $anterior) | Out-Null
+    # Un estado guardado puede quedar con guestcontrol roto despues de la primera restauracion (medido en L2: la
+    # primera vez anda, las siguientes rechazan toda sesion). Se comprueba con dos restauraciones; si falla, se
+    # descarta el estado guardado, se arranca en frio y se toma de nuevo.
+    if (Test-SnapshotLimpio -Ciclos 2) {
+      Write-Paso "Snapshot '$($Lab.Snapshot)' rehecho y comprobado (intento $intento): $Descripcion"
+      return
+    }
+    Write-Paso "El snapshot no paso la comprobacion (intento $intento): se descarta el estado guardado y se toma de nuevo."
+    if ((Get-VmEstado) -notin 'poweroff', 'aborted', 'saved') { Invoke-VBox -Argumentos @('controlvm', $Lab.Vm, 'poweroff') -PermitirFalla | Out-Null; Wait-VmApagada -TimeoutSeg 60 }
+    Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'restore', $Lab.Snapshot) | Out-Null
+    Invoke-VBox -Argumentos @('discardstate', $Lab.Vm) | Out-Null
+  }
+  throw "El snapshot '$($Lab.Snapshot)' no paso la comprobacion en $Intentos intentos."
+}
+
+<# Restaura el snapshot limpio $Ciclos veces y comprueba que guestcontrol responda cada vez (tope 90 s). Lo deja
+   restaurado (estado guardado). #>
+function Test-SnapshotLimpio([int]$Ciclos = 2) {
+  for ($c = 1; $c -le $Ciclos; $c++) {
+    if ((Get-VmEstado) -notin 'poweroff', 'aborted', 'saved') { Invoke-VBox -Argumentos @('controlvm', $Lab.Vm, 'poweroff') -PermitirFalla | Out-Null; Wait-VmApagada -TimeoutSeg 60 }
+    Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'restore', $Lab.Snapshot) | Out-Null
+    Invoke-VBox -Argumentos @('startvm', $Lab.Vm, '--type=headless') | Out-Null
+    $limite = (Get-Date).AddSeconds(90)
+    $ok = $false
+    while ((Get-Date) -lt $limite) {
+      $r = Invoke-Invitado -Programa 'C:\Windows\System32\cmd.exe' -Argumentos @('/c', 'ver') -TimeoutMs 20000 -PermitirFalla
+      if ($r.Code -eq 0) { $ok = $true; break }
+      Start-Sleep -Milliseconds 500
+    }
+    if (-not $ok) { Write-Paso "Comprobacion del snapshot: guestcontrol no respondio en la restauracion $c."; return $false }
+  }
+  if ((Get-VmEstado) -notin 'poweroff', 'aborted', 'saved') { Invoke-VBox -Argumentos @('controlvm', $Lab.Vm, 'poweroff') -PermitirFalla | Out-Null; Wait-VmApagada -TimeoutSeg 60 }
+  Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'restore', $Lab.Snapshot) | Out-Null
+  return $true
+}
+
+<# Vuelve al snapshot limpio y arranca la VM sin ventana, lista para guestcontrol. #>
+function Start-DesdeLimpio {
+  if ((Get-VmEstado) -notin 'poweroff', 'aborted', 'saved') { Invoke-VBox -Argumentos @('controlvm', $Lab.Vm, 'poweroff') -PermitirFalla | Out-Null; Wait-VmApagada -TimeoutSeg 60 }
+  Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'restore', $Lab.Snapshot) | Out-Null
+  Invoke-VBox -Argumentos @('startvm', $Lab.Vm, '--type=headless') | Out-Null
+  Wait-Invitado -TimeoutSeg 300 -IntervaloSeg 2 | Out-Null
+}
+
 function Wait-VmApagada([int]$TimeoutSeg = 300) {
   $limite = (Get-Date).AddSeconds($TimeoutSeg)
   while ((Get-Date) -lt $limite) {

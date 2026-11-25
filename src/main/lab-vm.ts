@@ -39,6 +39,9 @@ const labPath = (...parts: string[]): string => path.join(LAB_CONFIG.root, ...pa
 
 class LabTimeoutError extends Error {}
 
+/** Cuanto se espera que la VM responda a guestcontrol despues de arrancarla (retoma en unos 3 s; ver L2.md). */
+export const GUEST_READY_MS = 90_000
+
 interface RunResult {
   code: number
   stdout: string
@@ -217,19 +220,28 @@ export async function runLabCycle(sha256: string, options: CycleOptions = {}): P
     const keys = sampleKeys(sha256, options.quarantine)
     const name = listSamples(options.quarantine).find(sample => sample.sha256 === sha256)!.name
 
-    // 1. Desde el snapshot limpio.
-    if (!(await restoreClean())) throw new Error('la VM no pudo volver al snapshot limpio antes de empezar')
-    await vbox(['startvm', LAB_CONFIG.vm, '--type=headless'], Math.min(left(), 120_000))
-    // 2. Esperar que responda (Guest Additions y el usuario lab).
-    for (;;) {
-      const probe = await guestRun('C:\\Windows\\System32\\cmd.exe', ['/c', 'ver'], Math.min(left(), 30_000), true).catch(error => {
-        if (error instanceof LabTimeoutError && deadline - Date.now() <= 0) throw error
-        return null
-      })
-      if (probe && probe.code === 0 && /\d+\.\d+\.\d+/.test(probe.stdout)) break
-      left()
-      await sleep(1000)
+    // 1 y 2. Desde el snapshot limpio, hasta que responda (Guest Additions y el usuario lab). Un estado guardado puede
+    // dejar guestcontrol rechazando toda sesion (medido en L2); si no responde en GUEST_READY_MS se apaga, se vuelve al
+    // snapshot y se arranca otra vez, una sola vez.
+    let ready = false
+    for (let attempt = 1; attempt <= 2 && !ready; attempt++) {
+      if (!(await restoreClean())) throw new Error('la VM no pudo volver al snapshot limpio antes de empezar')
+      await vbox(['startvm', LAB_CONFIG.vm, '--type=headless'], Math.min(left(), 120_000))
+      const readyBy = Date.now() + GUEST_READY_MS
+      while (Date.now() < readyBy) {
+        const probe = await guestRun('C:\\Windows\\System32\\cmd.exe', ['/c', 'ver'], Math.min(left(), 30_000), true).catch(error => {
+          if (error instanceof LabTimeoutError && deadline - Date.now() <= 0) throw error
+          return null
+        })
+        if (probe && probe.code === 0 && /\d+\.\d+\.\d+/.test(probe.stdout)) {
+          ready = true
+          break
+        }
+        left()
+        await sleep(1000)
+      }
     }
+    if (!ready) throw new Error(`la VM no respondio a guestcontrol en ${GUEST_READY_MS / 1000} s, ni al arrancarla otra vez`)
     // 3. Entra: el agente, la orden (con las claves) y la muestra CIFRADA.
     mkdirSync(runDir, { recursive: true })
     const agent = path.join(runDir, LAB_AGENT_FILE)
