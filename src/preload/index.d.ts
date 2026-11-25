@@ -28,6 +28,7 @@ import type {
 } from '../shared/types'
 import type { QMemoryItem, QMemoryKind } from '../shared/q-assistant'
 import type { VoiceSummaryResult } from '../shared/voice-conversation'
+import type { LabCycleResult, LabSample, LabStatus } from '../shared/lab'
 
 type QMemoryResult<T> = { ok: true; value: T } | { ok: false; error: string }
 
@@ -345,6 +346,12 @@ interface UniversalAgentApi {
   voiceScreenLocked(): Promise<boolean>
   /** VZ5: con "oye Q" prendido, la ventana minimizada no frena sus temporizadores (true); apagado, si (false). */
   voiceWakeBackground(active: boolean): Promise<boolean>
+  /** Banco de pruebas, L1: la VM del laboratorio. */
+  labStatus(): Promise<LabStatus>
+  labSamples(): Promise<LabSample[]>
+  labImportSample(): Promise<{ ok: true; sample: LabSample } | { ok: false; error?: string; cancelled?: boolean }>
+  labRemoveSample(sha256: string): Promise<{ ok: boolean }>
+  labRun(sha256: string): Promise<LabCycleResult>
   onVoiceScreenLock(callback: (event: { locked: boolean }) => void): () => void
   onVoiceInstallProgress(callback: (progress: VoiceInstallProgress | null) => void): () => void
   voiceTranscribe(wav: Uint8Array, partial: boolean): Promise<VoiceTranscribeResult>

@@ -23,6 +23,7 @@ import { registerModel3DProtocolScheme } from './model-3d-reader'
 import { waitForProcessTreeKills } from './process-tree'
 import { registerRemoteAccessIpc } from './ipc-remote-access'
 import { installMediaPermissionGuard, registerVoiceIpc, stopVoice, watchScreenLock } from './ipc-voice'
+import { registerLabIpc } from './ipc-lab'
 import { registerWakeProtocolScheme, serveWakeModel } from './voice-wake'
 import { registerQIpc } from './ipc-q'
 import { stopRemoteAccess } from './remote-server'
@@ -80,6 +81,8 @@ registerGeminiCatalogIpc()
 // arranca solo: esta apagado en cada inicio y se enciende a mano desde Configuracion, con consentimiento previo.
 registerRemoteAccessIpc()
 registerVoiceIpc()
+// Banco de pruebas, L1: el ciclo de la VM del laboratorio (solo la ventana principal).
+registerLabIpc()
 registerQIpc()
 
 app.whenReady().then(() => {

@@ -1,6 +1,6 @@
 # Banco de pruebas — plan
 
-> **Estado:** decisiones de §3 tomadas por el usuario (2026-11-25, las ocho recomendadas). **L0 hecho:** [L0.md](L0.md). Sigue L1. Fecha: 2026-11-25. Base propuesta: rama `experiment/amatista-cubic` @ `a3f5621` (Amatista 0.19.0).
+> **Estado:** decisiones de §3 tomadas por el usuario (2026-11-25, las ocho recomendadas). **L0 y L1 hechos:** [L0.md](L0.md) · [L1.md](L1.md). Sigue L2. Fecha: 2026-11-25. Base propuesta: rama `experiment/amatista-cubic` @ `a3f5621` (Amatista 0.19.0).
 > **Pedido del usuario (2026-11-25):** "un entorno seguro dentro de Amatista, como un banco de prueba para instalar aplicaciones y hacer ingeniería inversa".
 
 ## 1. Qué es y qué no es

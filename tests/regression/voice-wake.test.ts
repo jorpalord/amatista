@@ -155,10 +155,12 @@ test('instalar: descarga verificada, .tar.gz con la carpeta y sus subcarpetas, r
 
 test('instalar: un archivo distinto (hash), mas grande, o sin la forma de un modelo se descarta y no queda nada', async () => {
   const zip = fakeModelZip()
+  // Un solo zip por caso: zipSync guarda la hora (resolucion de 2 s), y armarlo de nuevo puede dar otros bytes.
+  const shapeless = fakeModelZip(false)
   const cases: Array<{ name: string; body: Buffer; model: (url: string) => typeof VOSK_MODEL; error: RegExp }> = [
     { name: 'hash', body: zip, model: url => ({ ...VOSK_MODEL, url, sha256: 'f'.repeat(64), sizeBytes: zip.length }), error: /no coincide con el archivo esperado/ },
     { name: 'tamano', body: zip, model: url => ({ ...VOSK_MODEL, url, sha256: sha256(zip), sizeBytes: zip.length - 10 }), error: /más grande que lo esperado/ },
-    { name: 'forma', body: fakeModelZip(false), model: url => ({ ...VOSK_MODEL, url, sha256: sha256(fakeModelZip(false)), sizeBytes: fakeModelZip(false).length }), error: /no tiene la forma esperada/ }
+    { name: 'forma', body: shapeless, model: url => ({ ...VOSK_MODEL, url, sha256: sha256(shapeless), sizeBytes: shapeless.length }), error: /no tiene la forma esperada/ }
   ]
   for (const item of cases) {
     const server = await serve(item.body)

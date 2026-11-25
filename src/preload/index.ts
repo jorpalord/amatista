@@ -26,6 +26,7 @@ import type {
 } from '../shared/types'
 import type { QMemoryItem, QMemoryKind } from '../shared/q-assistant'
 import type { VoiceSummaryResult } from '../shared/voice-conversation'
+import type { LabCycleResult, LabSample, LabStatus } from '../shared/lab'
 
 type QMemoryResult<T> = { ok: true; value: T } | { ok: false; error: string }
 
@@ -463,6 +464,12 @@ const api = {
   voiceWakeUninstall: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('voice:wakeUninstall'),
   voiceScreenLocked: (): Promise<boolean> => ipcRenderer.invoke('voice:screenLocked'),
   voiceWakeBackground: (active: boolean): Promise<boolean> => ipcRenderer.invoke('voice:wakeBackground', active),
+  // Banco de pruebas, L1: la VM del laboratorio. La muestra se elige en un dialogo de main; aca solo viajan ids.
+  labStatus: (): Promise<LabStatus> => ipcRenderer.invoke('lab:status'),
+  labSamples: (): Promise<LabSample[]> => ipcRenderer.invoke('lab:samples'),
+  labImportSample: (): Promise<{ ok: true; sample: LabSample } | { ok: false; error?: string; cancelled?: boolean }> => ipcRenderer.invoke('lab:importSample'),
+  labRemoveSample: (sha256: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('lab:removeSample', sha256),
+  labRun: (sha256: string): Promise<LabCycleResult> => ipcRenderer.invoke('lab:run', sha256),
   onVoiceScreenLock: (callback: (event: { locked: boolean }) => void) => {
     const listener = (_event: IpcRendererEvent, data: { locked: boolean }) => callback(data)
     ipcRenderer.on('voice:screenLock', listener)
