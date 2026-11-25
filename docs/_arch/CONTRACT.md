@@ -7691,6 +7691,69 @@ Capturas: [aprobar el reparto](evolucion/assets/e31-1-aprobar-reparto.png) · [l
 
 Archivos: `src/main/parallel-orchestrator.ts`, `src/main/runtime-state.ts`, `src/main/ipc-agent.ts`, `src/main/tool-registry.ts`, `src/main/mcp-approval-pipe.ts`, `src/main/mcp-lsp-server.ts`, `src/main/chat-store.ts`, `src/shared/types.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`; pruebas: `subtask-sessions.test.ts` y `_support/fake-subtask-model.ts` (nuevos), `parallel-ask-identity.test.ts` y `parallel-ask-pipe.test.ts` (reescritas), `parallel-ask-cancel-cascade.test.ts` (borrada).
 
+## E3.2 — El plan de `parallel_ask`: guardado en main, aprobado entero y atado a su hash (rama experiment/amatista-cubic)
+
+Bloque 3 del plan (`docs/_arch/evolucion/PLAN.md`), contrato E3 §3.1. Pedido del usuario: "seguí con E3.2". Decisiones que tomó al empezar (aceptó las recomendaciones): las dependencias se ejecutan ya (adelanta el centro de E3.3); el modelo de cada nodo lo elige el humano con un selector en el diálogo (decisión 5 de E3 §6); la aprobación de un plan nunca la cubre "confiar" (§7: nada de orquestación sin aprobación humana).
+
+**Contrato:**
+- **Entrada de la herramienta** (la misma por API y por el servidor MCP de los CLI): `subtasks: string[]` (independientes) **o** `nodes: [{ id?, title?, instructions, dependsOn?, role? }]`. `role`: `analisis` | `implementacion` (por defecto) | `revision`.
+- **Validación** (`parallel-plan.ts`, `normalizePlanInput`): uno de los dos campos; 1 a 12 nodos (`MAX_PLAN_NODES`); ids `^[A-Za-z0-9_-]{1,32}$`, únicos (los que faltan: `n1`, `n2`… sin chocar); instrucciones no vacías y de hasta 20 000 caracteres; título hasta 80 (si falta, las instrucciones recortadas a 50); dependencias que existen y no propias; **sin ciclos** (`nodesInCycles`, Kahn: el error nombra los nodos que no se pudieron ordenar); `integracion` se rechaza hasta E3.5.
+- **Tipos:** `SubtaskNode` = lo validado + `index`, `target: PlanTarget` (`providerId`, `modelId`) y `sandbox`. `ParallelPlan` = `planId`, `originChatId`, `workspace`, `nodes`. En `shared/types.ts`: `PlanNodeRole`, `PlanTarget`, `PlanModelOption`, `PlanNodeView`, `PlanApprovalView`; `ToolApprovalKind` suma `'plan'`; `ToolApprovalRequest.plan?`.
+- **Permisos de cada nodo** (`nodeSandbox`): análisis y revisión, `read-only`; implementación, el del origen pero nunca `danger-full-access`.
+- **Modelos ofrecidos** (`planModelOptions`): proveedores y modelos habilitados, sin locales sin soporte, sin modelos de imágenes, sin Codex (sus aprobaciones `serverRequest` todavía no llegan al panel de origen) ni DeepSeek PWA (necesita su vista). La propuesta de cada nodo es el modelo del origen (si no está, el primero).
+- **Guardado:** tabla `parallel_plans` (`plan_id` PK, `origin_chat_id`, `status`, `plan_json`, `content_hash`, `created_at`, `decided_at`, `finished_at`, `outcome_json`; índice por origen y fecha), creada al usarla. Estados `borrador` → `aprobado` | `rechazado` → `ejecutando` → `terminado` | `cancelado`; `vencido`. `transitionPlan(planId, from, to)` cambia solo si está en `from`.
+- **Hash** (`planContentHash`): sha256 del JSON canónico `{ v: 1, planId, originChatId, workspace, nodes: [{ id, index, title, instructions, dependsOn, role, sandbox, target }] }`.
+- **Flujo** (`parallel-orchestrator.ts`):
+  - `draftParallelPlan(originChatId, input)` → `{ ok, planId, nodes }`: comprueba el origen (no Q, conectado, ni Codex ni DeepSeek PWA), valida y guarda el borrador.
+  - `approveParallelPlan(originChatId, planId)` → `{ approved, contentHash }` | `{ approved: false, error? }`: solo un borrador del mismo chat. Pide `requestPlanApproval` (tipo `plan`: sin "confiar" aunque la confianza esté activa; el teléfono la puede aprobar tal como se muestra). Con los `planTargets` elegidos arma el plan final; un modelo fuera de las opciones o un nodo desconocido lo rechaza entero. Guarda el plan final y su hash.
+  - `runApprovedPlan(originChatId, planId, signal)` → `{ ok, outcomes, output }` | `{ ok: false, error }`. Solo si el plan:
+    - está `aprobado`, es del mismo chat y se aprobó hace menos de 10 minutos (`APPROVED_PLAN_TTL_MS`);
+    - recalculado da el hash guardado;
+    - tiene el origen en la misma carpeta y con permisos que dan los mismos de cada nodo (`PLAN_IDENTITY_CHANGED`);
+    - tiene cada modelo todavía disponible.
+    
+    Si no, no corre ninguno. Pasa a `ejecutando` antes de arrancar.
+- **Dependencias** (`runPlanGraph`): cada nodo espera las promesas de los suyos (sin sondeo). Recibe sus respuestas al final del pedido, bajo "Respuestas de las sub-tareas de las que depende esta", hasta 4000 caracteres cada una. Si uno falla o se cancela, sus dependientes salen `blocked: true` ("Bloqueada: depende de Sub-tarea N, que no terminó bien. No se ejecutó."), sin chat. El tope de 4 y la cancelación en cascada son los de E3.1.
+- **Resultado:** `ParallelAskOutcome` suma `nodeId`, `title` y `blocked`. El texto de la herramienta es `## Sub-tarea N (id) -- resuelta | FALLO | BLOQUEADA (modelo) · chat «…»`.
+- **Respuesta del panel:** `agent:toolApproval:respond` acepta `planTargets?: Record<nodeId, PlanTarget>` (`planTargetsFrom` descarta cualquier otra forma). `resolveToolApproval(..., origin, planTargets)` lo entrega solo a una aprobación de tipo `plan`. Preload: `respondToolApproval(id, approved, trust?, planTargets?)`.
+- **Pipe de los CLI** (cierra H2):
+  - `planParallelAsk {subtasks?|nodes?}` → `{ ok, planId, nodes }`;
+  - `approveParallelPlan {planId}` → `{ approved, error? }`, con el diálogo armado por main desde el plan guardado;
+  - `runParallelAsk {planId}` → `{ ok, output }`; sin `planId` el pedido es inválido (las `assignments` de antes no se leen);
+  - un `confirm` con `toolName: 'parallel_ask'` se rechaza.
+- **Interfaz** (`App.tsx`, `PlanApprovalDialog`): una tarjeta por sub-tarea (título; rol · permisos · "depende de N"; selector de modelo; instrucciones), sin "confiar". Aprobar manda los modelos elegidos. Las demás aprobaciones siguen con su diálogo.
+- **Teléfono:** ve la aprobación con `kind: 'plan'`, el título y el detalle (cada nodo con su modelo). Puede aprobarla tal como se muestra o rechazarla.
+
+### Verificación
+
+| # | Punto | Resultado |
+|---|---|---|
+| 1 | Pruebas | `parallel-plan.test.ts` (7, nueva): <br>• validación (las dos formas, ids propios y asignados, cada rechazo); <br>• ciclos por Kahn (directo, largo y lo que cuelga de un ciclo; un diamante no es ciclo); <br>• el hash (estable; cambiar cualquiera de 11 campos lo cambia); <br>• las transiciones condicionales. <br>`subtask-sessions.test.ts` (13): el plan y su diálogo (tipo `plan`, sin confiar, rol, permisos, dependencias, opciones de modelo sin el apagado, el de imágenes, Codex ni DeepSeek PWA). Además: <br>• rechazarlo no corre; <br>• **el modelo elegido corre** y queda en el hash; <br>• un modelo fuera de las opciones o un nodo desconocido lo rechaza; <br>• "confiar" no lo cubre; <br>• **dependencias** (espera y recibe las respuestas; una falla bloquea a sus dependientes y los independientes terminan); <br>• lo de E3.1 sobre el plan; <br>• el camino API real (aprobar, rechazar, cambio de permisos). <br>`parallel-ask-identity.test.ts` (11, reescrita): cada comprobación antes de correr por separado (estado, dueño, hash, carpeta, permisos, origen, modelo deshabilitado, vencimiento), el borrador y los permisos por rol. <br>`parallel-ask-pipe.test.ts` (6, reescrita): solo `planId`; el proceso MCP no puede correr nada sin aprobar, de otro chat ni dos veces; un `confirm` no aprueba. <br>`remote-approvals.test.ts`: el teléfono aprueba un plan tal como se muestra. <br>**34 mutaciones de las reglas, todas detectadas** |
+| 2 | App real | **15/15** (`.tmp-claude/e32-e2e`): Amatista real (storage aislado, sin acceso a cuentas, dos modelos falsos). Detalle abajo |
+| 3 | No-regresión | E2E de E5.5 **19/19** con el APK real en un emulador sin ventana. Kits del cubo: VZ3 18/18, VZ2 36/36, VZ1 34/34, Q1 31/31, Q2 20/20. Typecheck y build limpios. Suite 928/928 en 3 de 3 corridas. El kit de E3.1 queda reemplazado por el de E3.2, que también cubre lo de E3.1: la cola en el origen, la barra lateral, los chats hijos y el rechazo |
+
+**Prueba en la app real:**
+- **El plan:** el modelo del chat de origen pide 3 nodos: dos escriben una nota cada uno; el tercero las revisa y depende de los dos.
+- **El diálogo:** título y dónde y cómo corre, sin "confiar". Cada nodo muestra su rol, sus permisos ("revisión · solo lectura · depende de 1, 2") y un selector con los dos modelos de prueba (el del origen elegido).
+- **Elegir un modelo:** el humano elige "Modelo falso B" para la nota B y aprueba.
+- **Las escrituras:** llegan al origen en cola, mientras la revisión todavía no arrancó.
+- **La revisión:** corre después, con las respuestas de las dos notas. Su intento de escribir se rechazó solo ("Modo de solo lectura activo"), sin diálogo, y el archivo no existe.
+- **El modelo elegido corre:** la nota B corrió con el modelo B y la A con el del origen. El resultado lo muestra por nodo.
+- **Rechazar otro plan:** no corre nada.
+- Ningún log con Codex ni Claude. Al terminar, 0 procesos.
+- **Del kit:** la primera corrida falló en una comprobación mal planteada. Suponía que un nodo de solo lectura no recibe `write_file`, pero en Amatista el solo lectura se aplica al ejecutar. Se cambió por una de comportamiento.
+
+Capturas: [el diálogo del plan con el selector de modelo](evolucion/assets/e32-1-plan-con-selector.png) · [el resultado por nodo y los chats hijos](evolucion/assets/e32-3-resultado.png).
+
+**No verificado:**
+- **Un modelo real** armando planes con dependencias y roles: cómo los usa y si da el contexto que hace falta.
+- **Un CLI real como origen**, por el pipe nuevo: se probó el pipe con un origen por API.
+- **Codex como nodo:** no se ofrece. Sus aprobaciones todavía no llegan al panel de origen.
+- **El teléfono físico** aprobando un plan.
+- **Editar en el diálogo algo más que el modelo** (instrucciones, rol, dependencias): no se puede. Para cambiarlo, se rechaza y se vuelve a pedir.
+
+Archivos: `src/main/parallel-plan.ts` (nuevo), `src/main/parallel-orchestrator.ts`, `src/main/runtime-state.ts`, `src/main/ipc-agent.ts`, `src/main/tool-registry.ts`, `src/main/mcp-approval-pipe.ts`, `src/main/mcp-lsp-server.ts`, `src/main/remote-control.ts`, `src/shared/types.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`; pruebas: `parallel-plan.test.ts` (nueva), `subtask-sessions.test.ts`, `parallel-ask-identity.test.ts` y `parallel-ask-pipe.test.ts` (reescritas), `remote-approvals.test.ts` y `q-memory.test.ts` (ajustadas), `_support/fake-subtask-model.ts`.
+
 ## Espacio cúbico (rama experiment/amatista-cubic)
 
 Rama experimental `experiment/amatista-cubic`, creada desde `master` en `d3b49c7` (con `dc6f369`, 0.17.0, integrado en `4ed62d5`). Diseño vigente: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` (decisiones D1–D7 en §1, incrementos en §5, aceptación en §6); el contrato del experimento es `docs/_experiments/cubic-interface/CONTRACT.md`. Cada subsección fija las interfaces y las invariantes de una etapa; **el detalle de cada verificación está en el doc de su etapa** (`docs/_experiments/cubic-interface/<ETAPA>.md`). Lo abierto de la rama está en PENDING.md ("Espacio cúbico").

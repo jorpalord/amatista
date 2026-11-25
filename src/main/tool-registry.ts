@@ -89,7 +89,7 @@ import type { UsageBreakdown } from './api-agent-runtime'
 // ipc-agent.ts) cerraria un ciclo real (runtime-state.ts -> tool-registry.ts
 // -> parallel-orchestrator.ts -> ipc-agent.ts -> runtime-state.ts) -- un
 // import de solo-tipos nunca genera esa arista en tiempo de ejecucion.
-import type { ParallelAskOutcome, ParallelSubtaskAssignment } from './parallel-orchestrator'
+import type { ApprovePlanResult, DraftPlanResult, RunPlanResult } from './parallel-orchestrator'
 import type { ApprovalRequestOptions, ChatAttachment, ModelProfile, ProviderProfile, SandboxMode, TodoItem, TodoList } from '../shared/types'
 import { executeQTool, type QWorkshopAccess } from './q-assistant'
 import { Q_TOOL_NAME_SET, type QToolName } from '../shared/q-assistant'
@@ -165,6 +165,20 @@ export type ConfirmFn = (title: string, detail: string, options?: ApprovalReques
  *  terminal_exec (decision 10: duras para el telefono), las herramientas de sistema de la Familia B, las de servidores
  *  MCP, las del pipe de los CLI -- el telefono solo lo puede rechazar. */
 const REMOTE_APPROVABLE: ApprovalRequestOptions = { remote: 'approve' }
+
+/** E3.2: descripcion de parallel_ask (el servidor MCP de los CLI la repite, mcp-lsp-server.ts). */
+const PARALLEL_ASK_DESCRIPTION =
+  'Reparte trabajo en sub-tareas (hasta 12) que corren EN PARALELO, cada una en un chat NUEVO, hijo de este, en ' +
+  'segundo plano (no usa ni ocupa los paneles del usuario), en tu misma carpeta y nunca en "Acceso completo". Corren ' +
+  'hasta 4 a la vez. Te devuelve UN UNICO resultado con la respuesta de cada sub-tarea y el chat donde quedo. Cada ' +
+  'chat hijo empieza VACIO: escribi cada sub-tarea completa, con todo el contexto que necesite. Dos formas: ' +
+  '"subtasks" (textos independientes entre si) o "nodes" (con id, dependencias y rol): un nodo con "dependsOn" ' +
+  'arranca cuando terminaron bien los que nombra y recibe sus respuestas; si uno falla, los que dependen de el no ' +
+  'corren (sin ciclos). Rol "analisis" o "revision" = solo lectura; "implementacion" (por defecto) escribe pidiendo ' +
+  'aprobacion. Que no se pisen entre si (no editar el mismo archivo a la vez). Requiere SIEMPRE la aprobacion del ' +
+  'usuario: el dialogo muestra el plan entero y el usuario ELIGE EL MODELO de cada sub-tarea antes de disparar nada. ' +
+  'Las aprobaciones que pida cada sub-tarea se le muestran en ESTE panel. Una sub-tarea que falla nunca aborta a las ' +
+  'independientes. Cancelar este turno cancela las que esten corriendo.'
 
 export interface ExecuteContext {
   workspace: string
@@ -332,9 +346,11 @@ export interface ExecuteContext {
    * sesion (el ORIGEN del reparto, nunca elegible como destino). Mismo
    * criterio de opcionalidad que el resto de esta interfaz.
    */
-  planParallelAsk?: (subtasks: string[]) => Promise<
-    { ok: true; assignments: ParallelSubtaskAssignment[]; approvalTitle: string; approvalDetail: string } | { ok: false; error: string }
-  >
+  /** E3.2: valida lo que pidio el modelo y guarda el borrador del plan (parallel-orchestrator.ts, draftParallelPlan). */
+  planParallelAsk?: (input: { subtasks?: unknown; nodes?: unknown }) => Promise<DraftPlanResult>
+
+  /** E3.2: pide la aprobacion del plan en el panel de origen (el humano elige el modelo de cada nodo; sin "confiar"). */
+  approveParallelPlan?: (planId: string) => Promise<ApprovePlanResult>
 
   /**
    * Orquestador paralelo: EJECUCION real -- llamada DESPUES de que
@@ -345,8 +361,8 @@ export interface ExecuteContext {
    * parallel-orchestrator.ts). Promise.allSettled real por dentro: una
    * sub-tarea que falla nunca aborta a las demas.
    */
-  /** E3.1: devuelve tambien el texto del resultado (formatParallelAskOutput, el mismo que usa el pipe de los CLI). */
-  runParallelAsk?: (assignments: ParallelSubtaskAssignment[]) => Promise<{ outcomes: ParallelAskOutcome[]; output: string; error?: string }>
+  /** E3.2: corre el plan APROBADO, solo por su id (devuelve el texto del resultado, el mismo que usa el pipe de los CLI). */
+  runParallelAsk?: (planId: string) => Promise<RunPlanResult>
 
   /**
    * UI Paso 1: SOLO para la tool list_windows. Closure inyectada por
@@ -1266,27 +1282,33 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: 'parallel_ask',
     description:
-      'Reparte N sub-tareas INDEPENDIENTES (hasta 12) y las corre EN PARALELO, cada una en un chat NUEVO, hijo de ' +
-      'este, en segundo plano (no usa ni ocupa los paneles del usuario): con tu mismo modelo, en tu misma carpeta y ' +
-      'con tus permisos, pero nunca en "Acceso completo". Corren hasta 4 a la vez; las demas esperan su lugar. Te ' +
-      'devuelve UN UNICO resultado agregado con la respuesta de cada sub-tarea y el chat donde quedo. Cada chat hijo ' +
-      'empieza VACIO: escribi cada sub-tarea completa, con todo el contexto que necesite. Pensada para sub-tareas que ' +
-      'NO se pisen entre si (investigar temas distintos, no editar el mismo archivo a la vez) -- si 2 tocan el mismo ' +
-      'archivo, la proteccion contra escrituras concurrentes puede hacer que una falle limpio. Las aprobaciones que ' +
-      'pida cada sub-tarea se le muestran al usuario en ESTE panel. Requiere SIEMPRE aprobacion explicita del usuario ' +
-      '(gasta una llamada real por cada sub-tarea) -- el dialogo muestra cada sub-tarea, el modelo y los permisos ' +
-      'ANTES de disparar nada. Una sub-tarea que falla NUNCA aborta a las demas -- el resultado marca cual fallo y por ' +
-      'que. Cancelar este turno cancela las que esten corriendo.',
+      PARALLEL_ASK_DESCRIPTION,
     parameters: {
       type: 'object',
       properties: {
         subtasks: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Lista de sub-tareas independientes entre si, una por elemento -- texto completo de cada una (no un resumen ni un titulo).'
+          description: 'Forma simple: sub-tareas INDEPENDIENTES entre si, una por elemento -- texto completo de cada una (no un resumen ni un titulo). Usa esto O "nodes", no los dos.'
+        },
+        nodes: {
+          type: 'array',
+          description: 'Forma con dependencias y roles (hasta 12 nodos). Usa esto O "subtasks", no los dos.',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: 'Id corto y unico (letras, numeros, "-" o "_"); opcional: si falta, n1, n2...' },
+              title: { type: 'string', description: 'Titulo corto (opcional).' },
+              instructions: { type: 'string', description: 'Texto completo de la sub-tarea, con todo el contexto que necesite.' },
+              dependsOn: { type: 'array', items: { type: 'string' }, description: 'Ids de los nodos que tienen que terminar bien antes; recibe sus respuestas. Sin ciclos.' },
+              role: { type: 'string', enum: ['analisis', 'implementacion', 'revision'], description: '"analisis" y "revision" corren en solo lectura; "implementacion" (por defecto) puede escribir pidiendo aprobacion.' }
+            },
+            required: ['instructions']
+          }
         }
       },
-      required: ['subtasks']
+      // Una de las dos ("subtasks" o "nodes"): lo comprueba main (normalizePlanInput).
+      required: []
     }
   },
   {
@@ -3894,20 +3916,14 @@ export class ToolRegistry {
         }
 
         case 'parallel_ask': {
-          const subtasksRaw = args.subtasks
-          const subtasks = Array.isArray(subtasksRaw)
-            ? subtasksRaw.map(item => String(item ?? '').trim()).filter(Boolean)
-            : []
-          if (subtasks.length === 0) {
-            return { ok: false, output: 'Falta "subtasks" (lista de sub-tareas, al menos una).' }
-          }
-          if (!ctx.planParallelAsk || !ctx.runParallelAsk) {
+          if (!ctx.planParallelAsk || !ctx.approveParallelPlan || !ctx.runParallelAsk) {
             return { ok: false, output: 'parallel_ask no esta disponible en este contexto de ejecucion.' }
           }
 
-          const plan = await ctx.planParallelAsk(subtasks)
-          if (!plan.ok) {
-            return { ok: false, output: plan.error }
+          // E3.2: main valida y guarda el plan (ids, dependencias sin ciclos, roles, el modelo propuesto de cada nodo).
+          const draft = await ctx.planParallelAsk({ subtasks: args.subtasks, nodes: args.nodes })
+          if (!draft.ok) {
+            return { ok: false, output: draft.error }
           }
 
           // Tarea 5 (verify_parallel_orchestrator_design.md): aprobacion
@@ -3918,14 +3934,15 @@ export class ToolRegistry {
           // seguro o no). Detalle COMPLETO -- cada sub-tarea + el panel/
           // modelo real que se le va a asignar, calculado por
           // ctx.planParallelAsk() arriba, mostrado ANTES de disparar nada.
-          // E3.1: el titulo y el detalle los arma el orquestador (el mismo texto en el pipe de los CLI).
-          const approved = await ctx.confirm(plan.approvalTitle, plan.approvalDetail, REMOTE_APPROVABLE)
-          if (!approved) {
-            return { ok: false, output: 'El usuario rechazo repartir las sub-tareas en paralelo.' }
+          // E3.2: la aprobacion es la del PLAN guardado (no un texto armado aca): el humano elige el modelo de cada nodo,
+          // nunca la cubre "confiar", y lo aprobado queda con su hash. Despues se corre solo por su id.
+          const decision = await ctx.approveParallelPlan(draft.planId)
+          if (!decision.approved) {
+            return { ok: false, output: decision.error ?? 'El usuario rechazo repartir las sub-tareas en paralelo.' }
           }
 
-          const run = await ctx.runParallelAsk(plan.assignments)
-          if (run.error) return { ok: false, output: run.error }
+          const run = await ctx.runParallelAsk(draft.planId)
+          if (!run.ok) return { ok: false, output: run.error }
           return { ok: true, output: run.output }
         }
 

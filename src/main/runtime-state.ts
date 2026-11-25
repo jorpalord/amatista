@@ -56,6 +56,8 @@ import type {
   ApprovalDecision,
   ApprovalOrigin as ResolvedOrigin,
   ApprovalRequestOptions,
+  PlanApprovalView,
+  PlanTarget,
   RemoteApprovalPolicy
 } from '../shared/types'
 import { qPersonaText } from './q-assistant'
@@ -64,7 +66,8 @@ import { isQChat } from '../shared/q-assistant'
 /** E5.0: una aprobacion pendiente con su tipo. `allowTrust` sale del tipo (solo 'session') y se guarda aparte para
  *  que el handler de respuesta lo compruebe sin volver a derivarlo. */
 export interface PendingToolApproval {
-  resolve: (approved: boolean) => void
+  /** E3.2: `planTargets` solo para una de tipo 'plan': el modelo que el humano eligio para cada nodo. */
+  resolve: (approved: boolean, planTargets?: Record<string, PlanTarget>) => void
   kind: ToolApprovalKind
   allowTrust: boolean
   /** E5.5: si el telefono la puede aprobar ('approve') o solo rechazar. Solo una 'session' marcada puede ser 'approve'. */
@@ -73,6 +76,8 @@ export interface PendingToolApproval {
   /** E1.5: la foto que recibe un panel al reconectar muestra la aprobacion pendiente completa. */
   detail: string
   requestedAt: string
+  /** E3.2: el plan que se aprueba (kind 'plan'), con el selector de modelo por nodo. */
+  plan?: PlanApprovalView
 }
 
 /** Fase Paneles-1: reemplaza el registro de multiples ventanas de Fase 22a
@@ -714,7 +719,8 @@ export function attachPanelToChat(panelId: string, chatId: string): ChatAttachSn
       : null,
     pendingApprovals: [
       ...[...session.pendingToolApprovals.entries()].map(([id, pending]) => ({
-        id, title: pending.title, detail: pending.detail, allowTrust: pending.allowTrust, kind: pending.kind
+        id, title: pending.title, detail: pending.detail, allowTrust: pending.allowTrust, kind: pending.kind,
+        ...(pending.plan ? { plan: pending.plan } : {})
       })),
       // E3.1: las de sus sub-tareas en segundo plano, como se ven en el origen.
       ...[...sessionRegistry.entries()]
@@ -1286,24 +1292,57 @@ export function disablePlanMode(chatId: string): void {
  * llamada (ver App.tsx, visibleToolApproval.allowTrust).
  */
 function requestToolApproval(chatId: string, title: string, detail: string, kind: ToolApprovalKind, remoteRequested: RemoteApprovalPolicy = 'reject-only'): Promise<boolean> {
+  return enqueueToolApproval(chatId, title, detail, kind, remoteRequested).then(decision => decision.approved)
+}
+
+function enqueueToolApproval(
+  chatId: string,
+  title: string,
+  detail: string,
+  kind: ToolApprovalKind,
+  remoteRequested: RemoteApprovalPolicy = 'reject-only',
+  plan?: PlanApprovalView
+): Promise<{ approved: boolean; planTargets: Record<string, PlanTarget> | null }> {
   const session = getSession(chatId)
   const allowTrust = kind === 'session'
   // E5.5: una dura nunca se aprueba desde el telefono, aunque el que pide diga otra cosa. E5.6 (decision 3 del contrato
   // E5, tomada por el usuario el 2026-11-23): una de receta, solo si la marca quien la pide -- la corrida de un
-  // procedimiento remoto cuyo plan solo edita archivos del workspace (tool-registry.ts, executeRecipeRun).
-  const remote: RemoteApprovalPolicy = (kind === 'session' || kind === 'recipe-run') && remoteRequested === 'approve' ? 'approve' : 'reject-only'
+  // procedimiento remoto cuyo plan solo edita archivos del workspace (tool-registry.ts, executeRecipeRun). E3.2: un
+  // plan de parallel_ask, tal como se muestra (repartir trabajo ya estaba en la lista blanca de E5.5).
+  const remote: RemoteApprovalPolicy = (kind === 'session' || kind === 'recipe-run' || kind === 'plan') && remoteRequested === 'approve' ? 'approve' : 'reject-only'
   if (allowTrust && session.toolTrustSession) {
     // E2.4: aprobada sola por la confianza de sesion -- queda registrado que no la decidio el humano en ese momento.
     recordApprovalDecided(chatId, { approvalId: randomUUID(), kind, title, decision: 'aprobada', origin: 'confianza', waitedMs: 0 })
-    return Promise.resolve(true)
+    return Promise.resolve({ approved: true, planTargets: null })
   }
 
   return new Promise(resolve => {
     const id = randomUUID()
-    session.pendingToolApprovals.set(id, { resolve, kind, allowTrust, remote, title, detail, requestedAt: new Date().toISOString() })
+    session.pendingToolApprovals.set(id, {
+      resolve: (approved, planTargets) => resolve({ approved, planTargets: planTargets ?? null }),
+      kind,
+      allowTrust,
+      remote,
+      title,
+      detail,
+      requestedAt: new Date().toISOString(),
+      ...(plan ? { plan } : {})
+    })
     recordApprovalRequested(chatId, id, title, kind) // E1.6: diario de la ejecucion
-    sendToChatWindow(chatId, 'agent:toolApproval', { id, title, detail, allowTrust, kind })
+    sendToChatWindow(chatId, 'agent:toolApproval', { id, title, detail, allowTrust, kind, ...(plan ? { plan } : {}) })
   })
+}
+
+/** E3.2 (docs/_arch/evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md §3.1): la aprobacion de un plan de parallel_ask. Nunca
+ *  la cubre "confiar" (el contrato E3 deja fuera la orquestacion sin aprobacion humana); el telefono la puede aprobar
+ *  tal como se muestra. Devuelve el modelo que el humano eligio para cada nodo (null: los que se mostraron). */
+export function requestPlanApproval(
+  chatId: string,
+  title: string,
+  detail: string,
+  plan: PlanApprovalView
+): Promise<{ approved: boolean; planTargets: Record<string, PlanTarget> | null }> {
+  return enqueueToolApproval(chatId, title, detail, 'plan', 'approve', plan)
 }
 
 /** E5.0: respuesta a una aprobacion pendiente. La confianza de sesion se activa SOLO si la aprobacion era de tipo
@@ -1315,7 +1354,9 @@ export function resolveToolApproval(
   approved: boolean,
   trustRequested: boolean,
   /** E2.4: quien decidio (la PC hoy; el telefono en la etapa 5). */
-  origin: ApprovalOrigin = 'pc'
+  origin: ApprovalOrigin = 'pc',
+  /** E3.2: el modelo elegido para cada nodo, solo en una de tipo 'plan' (en cualquier otra se ignora). */
+  planTargets?: Record<string, PlanTarget>
 ): { kind: ToolApprovalKind; trustIgnored: boolean } | null {
   const session = getSession(chatId)
   const pending = session.pendingToolApprovals.get(id)
@@ -1323,7 +1364,7 @@ export function resolveToolApproval(
   session.pendingToolApprovals.delete(id)
   const wantsTrust = approved && trustRequested
   if (wantsTrust && pending.allowTrust) setSessionToolTrust(chatId, true)
-  pending.resolve(approved)
+  pending.resolve(approved, approved && pending.kind === 'plan' ? planTargets : undefined)
   noteResolvedApproval(chatId, id, approved ? 'aprobada' : 'rechazada', origin)
   // E5.5: la PC cierra el dialogo si la resolvio el telefono (y el telefono vuelve a pedir la lista).
   sendToChatWindow(chatId, 'agent:toolApprovalResolved', { id, approved, origin })

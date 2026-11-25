@@ -1,6 +1,6 @@
 # CONTRACT — Etapa 3: paralelismo aislado e integración
 
-> **Estado:** en implementación — `E3.0` hecho (correcciones previas, 2026-11-11). **F2 decidida** (decisiones 5 a 7 del plan, el usuario aceptó las recomendaciones el 2026-11-23) y **`E3.1` hecho** en la rama `experiment/amatista-cubic` (2026-11-23): las sub-tareas de `parallel_ask` corren en chats hijos, en segundo plano (§3.2). Sigue `E3.2`. Base del diseño: Amatista 0.16.0, `master` @ `6a06a35`.
+> **Estado:** en implementación — `E3.0` hecho (correcciones previas, 2026-11-11). **F2 decidida** (decisiones 5 a 7 del plan, el usuario aceptó las recomendaciones el 2026-11-23) y **`E3.1` hecho** en la rama `experiment/amatista-cubic` (2026-11-23): las sub-tareas de `parallel_ask` corren en chats hijos, en segundo plano (§3.2). **`E3.2` hecho** en la misma rama (2026-11-23): el reparto es un plan guardado en main y aprobado entero, con el modelo de cada nodo elegido por el humano, atado a su hash, y ya respeta las dependencias (§3.1; adelanta el centro de E3.3). Sigue `E3.3`. Base del diseño: Amatista 0.16.0, `master` @ `6a06a35`.
 > **Ruta:** [`RUTA_EVOLUCION_AMATISTA.md`](../RUTA_EVOLUCION_AMATISTA.md), etapa 3. **Plan:** [`PLAN.md`](PLAN.md).
 > **Depende de:** etapa 1 (identidad por `chatId`, persistencia desde el motor) y etapa 2 (tareas, ejecuciones, comprobaciones). **Requiere decidir F2** (orquestación hacia sesiones en segundo plano, `docs/_arch/PENDING.md`).
 > Nota de nombres: desde F0, `sessionRegistry` se indexa por `chatId`. Desde E3.1, `ParallelSubtaskAssignment` ya no tiene `panelId`: lleva `originChatId` (el chat de origen) y cada sub-tarea crea su chat. El pipe de los CLI sigue llamando `panelId` al chat de origen del pedido.
@@ -77,6 +77,17 @@ interface ParallelPlan {
 - **La aprobación se ata al plan, no a lo que reenvíe el modelo:** main guarda `ParallelPlan` y la aprobación cubre exactamente `planId` + `contentHash`. El camino CLI manda solo `planId` (corrige H2). Cualquier diferencia → rechazo.
 - La aprobación sigue siendo incondicional (`ctx.confirm`, hoy `tool-registry.ts:3602-3637`) y muestra el grafo completo: nodos, dependencias, destino, aislamiento y tiempo máximo.
 
+**Lo construido en E3.2** (`parallel-plan.ts`, nuevo; `parallel-orchestrator.ts`; decisiones del usuario del 2026-11-23: ejecutar las dependencias ya, el modelo de cada nodo lo elige el humano en el diálogo, un plan nunca lo cubre "confiar"):
+
+- **Lo que pide el modelo:** `subtasks` (textos independientes) o `nodes` (`id`, `title`, `instructions`, `dependsOn`, `role` opcionales). Main valida: ids únicos y válidos (los que faltan se asignan `n1`, `n2`…), dependencias que existen y no propias, **sin ciclos** (Kahn; el error nombra los nodos que no se pudieron ordenar), rol `analisis` | `implementacion` | `revision` (`integracion` se rechaza hasta E3.5), como mucho 12 nodos, instrucciones de hasta 20 000 caracteres.
+- **El nodo construido:** lo de arriba más `index`, `target` (proveedor y modelo) y `sandbox`. Análisis y revisión corren en **solo lectura** (la regla de `lectura-compartida` de §3.3); implementación, con el sandbox del origen pero nunca "Acceso completo". Todavía no hay `isolation`, `acceptance`, `timeoutMs`, `taskId` ni `baseCommit`: llegan con E3.3 a E3.5.
+- **Guardado en main:** tabla `parallel_plans` (`plan_id`, `origin_chat_id`, `status`, `plan_json`, `content_hash`, fechas, `outcome_json`). Estados `borrador` → `aprobado` | `rechazado` → `ejecutando` → `terminado` | `cancelado`, más `vencido`. Cada cambio es condicional al estado anterior (un `UPDATE … WHERE status = ?`): dos pedidos a la vez no pasan los dos.
+- **Aprobación** (`approveParallelPlan`): tipo nuevo `plan` (`requestPlanApproval`), sin "confiar" (ni con la confianza activa) y aprobable desde el teléfono tal como se muestra. El diálogo de la PC muestra cada nodo con su rol, sus permisos, sus dependencias y un **selector de modelo** (los habilitados que pueden correr en segundo plano: no Codex, cuyas aprobaciones todavía no llegan al origen, ni DeepSeek PWA, ni locales sin soporte, ni de imágenes). Lo elegido vuelve como `planTargets`; un modelo fuera de las opciones o un nodo que no existe rechaza el plan entero. Se guarda el plan final y su `contentHash` (sha256 del plan canónico: origen, carpeta y cada nodo con su texto, dependencias, rol, permisos y modelo).
+- **Correr** (`runApprovedPlan`, solo por `planId`): solo un plan `aprobado`, del mismo chat, aprobado hace menos de 10 minutos, cuyo hash recalculado sea el guardado, con el origen en la misma carpeta y con permisos que den los mismos de cada nodo, y con cada modelo elegido todavía disponible. Si algo falla no corre ninguno (y queda `cancelado` o `vencido`). Pasa a `ejecutando` antes de arrancar: corre una sola vez.
+- **Dependencias** (adelantado de E3.3, decisión del usuario): cada nodo espera a los suyos encadenado a sus promesas (sin sondeo) y recibe sus respuestas (hasta 4000 caracteres cada una) al final de su pedido. Si uno falla o se cancela, los que dependen de él quedan **bloqueados** sin correr ni crear chat; los independientes terminan. Todos comparten el tope de 4.
+- **Pipe de los CLI:** `planParallelAsk` devuelve solo el `planId`; `approveParallelPlan {planId}` muestra el diálogo armado por main; `runParallelAsk {planId}` corre el plan guardado. Las `assignments` de antes ya no se leen, y un `confirm` con `toolName: 'parallel_ask'` se rechaza. Cierra H2.
+- **Camino API:** la herramienta hace lo mismo (`planParallelAsk` → `approveParallelPlan` → `runParallelAsk(planId)`), sin `ctx.confirm`.
+
 ### 3.2 Sesiones de sub-tarea (F2 decidida; hecho en E3.1)
 
 Antes, las sub-tareas se "prestaban" a chats visibles del usuario. Se propuso que **main cree sesiones dedicadas** (lo que sigue es la propuesta; lo construido, al final de la sección):
@@ -91,12 +102,12 @@ Antes, las sub-tareas se "prestaban" a chats visibles del usuario. Se propuso qu
 **Lo construido en E3.1** (decisión 5 = las 3 respuestas de arriba; `parallel-orchestrator.ts`, `runtime-state.ts`, `ipc-agent.ts`):
 
 - **Un chat hijo por sub-tarea**, `sub_<uuid>`, título `Sub-tarea N · <primeros 50 caracteres>`, `parent_chat_id` = origen. Main lo crea antes del turno, guarda el pedido (marcado con el título del origen, E1.4) y la respuesta. Aparece anidado bajo el origen en la barra lateral (`chats:changed`) y se puede abrir mientras corre.
-- **Con qué corre:** el proveedor, el modelo y la carpeta del origen. El sandbox es el del origen pero **nunca "Acceso completo"** (se topa a `workspace-write`: cada escritura pide aprobación; decisión 7 aplicada desde ya a todas las sub-tareas). Elegir el modelo de cada nodo llega con el plan (E3.2). DeepSeek PWA y Codex no corren como origen (el primero necesita su vista; el segundo no tiene `parallel_ask`).
+- **Con qué corre:** el proveedor, el modelo y la carpeta del origen. El sandbox es el del origen pero **nunca "Acceso completo"** (se topa a `workspace-write`: cada escritura pide aprobación; decisión 7 aplicada desde ya a todas las sub-tareas). **Desde E3.2** el modelo de cada nodo lo elige el humano al aprobar el plan (el del origen es la propuesta), y análisis y revisión corren en solo lectura (§3.1). DeepSeek PWA y Codex no corren como origen (el primero necesita su vista; el segundo no tiene `parallel_ask`).
 - **Tope:** `MAX_CONCURRENT_SUBTASKS = 4` en toda la app; las demás esperan su lugar sin sondeo. No cuentan en las 8 sesiones del usuario ni cambian el proveedor o el modelo sugeridos. Hasta 12 sub-tareas por llamada.
 - **Aprobaciones en el origen:** cada una se ve en el panel del origen con "Sub-tarea N: …", sin "confiar", y se contesta desde ahí (solo el panel de **ese** origen). En el panel aparece una cola: varias a la vez no se pisan. Si el origen no está a la vista, quedan en su chat (al abrirlo, la foto las trae) y el chat figura trabajando en segundo plano; el aviso fijo de la ventana no se hizo (`PENDING.md`). El teléfono ve el chat hijo (con su `parentChatId`) y la contesta ahí, con las reglas de E5.5.
 - **Entrega:** sincrónica, como resultado de la herramienta del turno que la llamó, con el chat donde quedó cada una (decisión 5: por la persistencia, nunca `chat:incomingMessage`).
 - **Al terminar:** la sesión de la sub-tarea se desconecta; si nadie la mira, su estado vivo se descarta. El chat queda.
-- **Lo aprobado es lo que corre:** entre la aprobación y el arranque, main vuelve a planificar con los mismos textos y corre solo si el proveedor, el modelo, la carpeta, los permisos y el origen coinciden con lo aprobado (`confirmApprovedPlan`). Del pipe de los CLI se toman solo los textos (parte de H2; atar la aprobación a `planId` + hash sigue siendo E3.2).
+- **Lo aprobado es lo que corre:** en E3.1, main volvía a planificar con los mismos textos entre la aprobación y el arranque (`confirmApprovedPlan`). **E3.2 lo reemplazó** por el plan guardado y atado a su hash, que es lo único que corre (§3.1).
 - **Un chat hijo nunca orquesta** (`isPrincipalChat` es `false` si tiene padre). Cancelar el origen cancela las que corren y las que esperan no arrancan.
 
 ### 3.3 Aislamiento
@@ -129,9 +140,9 @@ Antes, las sub-tareas se "prestaban" a chats visibles del usuario. Se propuso qu
 ## 4. Invariantes (lo que las pruebas tienen que demostrar)
 
 1. Dos implementadores nunca escriben en el mismo checkout.
-2. Un nodo no arranca antes de que sus dependencias estén `terminado`.
-3. Cambiar proveedor, modelo o workspace de un destino durante la aprobación no redirige el trabajo (guarda de identidad actual, extendida a nodos).
-4. Lo que se ejecuta es exactamente el plan aprobado (`planId` + `contentHash`).
+2. Un nodo no arranca antes de que sus dependencias estén `terminado`. — **Cumple desde E3.2** (`subtask-sessions.test.ts`, dependencias).
+3. Cambiar proveedor, modelo o workspace de un destino durante la aprobación no redirige el trabajo (guarda de identidad actual, extendida a nodos). — **Cumple desde E3.2**: el modelo de cada nodo queda en el plan aprobado; la carpeta y los permisos del origen se comprueban antes de correr (`parallel-ask-identity.test.ts`).
+4. Lo que se ejecuta es exactamente el plan aprobado (`planId` + `contentHash`). — **Cumple desde E3.2** (`parallel-ask-identity.test.ts`, `parallel-ask-pipe.test.ts`).
 5. Un conflicto aparece como conflicto.
 6. Cancelar el origen no deja nodos ni procesos huérfanos.
 7. La integración conserva la atribución por nodo y pasa las comprobaciones acordadas antes de ofrecerse para aceptar.
@@ -142,8 +153,8 @@ Antes, las sub-tareas se "prestaban" a chats visibles del usuario. Se propuso qu
 |---|---|---|
 | E3.0 | Correcciones previas: H3 (comprobar "chat principal" también al ejecutar), H4 (descripción MCP), H5 (timeout de Codex: cortar o marcar `interrumpido`), H6 (cascada de cancelación en `send_to_window`), H8 (pruebas que faltan). H1 se corrige en E1.1 (**hecho**; H4 ya estaba en E3.0a) | Una prueba por hallazgo, en rojo antes y en verde después |
 | E3.1 | Decisión F2 y sesiones de sub-tarea en segundo plano (**hecho**, 2026-11-23) | Una sub-tarea corre sin panel, su pedido y su respuesta quedan persistidos, la aprobación aparece en el origen |
-| E3.2 | `ParallelPlan`: validación (ciclos), guardado en main, aprobación atada a `planId` + hash, también por el pipe CLI | Plan con ciclo rechazado; plan alterado por el pipe rechazado |
-| E3.3 | Despachador con dependencias, estados, tope y tiempo por nodo | Grafo de 4 nodos con una dependencia fallida: los independientes terminan, el dependiente queda `bloqueado` |
+| E3.2 | `ParallelPlan`: validación (ciclos), guardado en main, aprobación atada a `planId` + hash, también por el pipe CLI (**hecho**, 2026-11-23; además, por decisión del usuario, el modelo de cada nodo elegido en el diálogo y la ejecución con dependencias) | Plan con ciclo rechazado; plan alterado por el pipe rechazado |
+| E3.3 | Despachador con dependencias, estados, tope y tiempo por nodo. Desde E3.2 ya corren las dependencias (con bloqueo al fallar) y el tope; queda: los estados por nodo guardados y visibles, el tiempo máximo por nodo y la prueba del grafo de 4 | Grafo de 4 nodos con una dependencia fallida: los independientes terminan, el dependiente queda `bloqueado` |
 | E3.4 | Worktrees: crear, conectar la sesión del nodo, limpiar | Repo temporal: 2 implementadores en paralelo sin tocar el checkout principal |
 | E3.5 | Integración, conflictos, comprobaciones combinadas y aceptación | Conflicto real reportado como conflicto; integración limpia con atribución |
 
@@ -153,7 +164,9 @@ Antes, las sub-tareas se "prestaban" a chats visibles del usuario. Se propuso qu
 2. **Cambios sin commitear del usuario al crear worktrees:** (a) exigir árbol limpio, (b) partir de `HEAD` e ignorarlos avisando, o (c) copiarlos al worktree. Recomendación: (a) por defecto, con (b) como opción explícita. — **Decidido: (a), exigir árbol limpio** (2026-11-23; se aplica en E3.4).
 3. **Sandbox de implementadores CLI en worktrees:** en "Acceso completo" los CLI no están confinados. ¿Se fuerza `workspace-write` para los nodos de implementación, o se acepta el riesgo? — **Decidido: se fuerza `workspace-write`** (2026-11-23). E3.1 ya lo aplica a toda sub-tarea.
 4. **Codex como destino:** el timeout de 120 s y la cancelación destructiva lo hacen frágil. ¿Se lo admite como nodo desde el principio o después de E3.0? — **Admitido** (2026-11-23; E3.0 ya corrigió el timeout, H5). En E3.1 ningún nodo es Codex: cada sub-tarea usa el modelo del origen, y Codex no llama a `parallel_ask`.
-5. **Quién elige el modelo de cada nodo:** el humano en el plan (recomendado para empezar) o una política suya de reparto (etapa 4). — **Decidido: el humano, en el plan** (2026-11-23; llega con E3.2).
+5. **Quién elige el modelo de cada nodo:** el humano en el plan (recomendado para empezar) o una política suya de reparto (etapa 4). — **Decidido: el humano, en el plan** (2026-11-23; hecho en E3.2: un selector por nodo en el diálogo).
+
+Decididas al empezar E3.2 (2026-11-23, el usuario aceptó las recomendaciones): las dependencias se ejecutan ya en E3.2; el modelo de cada nodo se elige con un selector en el diálogo (el teléfono aprueba lo que se muestra); la aprobación de un plan nunca la cubre "confiar".
 
 ## 7. Fuera de alcance
 

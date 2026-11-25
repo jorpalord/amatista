@@ -391,6 +391,7 @@ const MAX_APPROVAL_DETAIL = 6000
 const WHY_PC_ONLY: Record<string, string> = {
   hard: 'Acción dura (escritorio, navegador, apagar o bloquear la PC): se aprueba solo en la PC.',
   'recipe-run': 'Corrida de una receta (o de un procedimiento que hace algo mas que editar archivos): se aprueba solo en la PC.',
+  plan: 'Repartir trabajo entre chats: se aprueba solo en la PC.',
   session: 'Comandos, herramientas del sistema y de servidores MCP: se aprueban solo en la PC.',
   codex: 'Comandos y otros pedidos de Codex: se aprueban solo en la PC.'
 }

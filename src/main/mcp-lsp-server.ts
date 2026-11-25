@@ -397,16 +397,9 @@ function callApprovalPipe<T>(request: Record<string, unknown>): Promise<T> {
 
 interface ConfirmResponse { approved: boolean; error?: string }
 interface SendToWindowResponse { ok: boolean; text?: string; error?: string }
-// E3.1: forma del orquestador (ParallelSubtaskAssignment); de vuelta a main solo cuenta el texto de cada sub-tarea.
-interface ParallelPlanAssignment {
-  index: number
-  subtask: string
-  label: string
-  modelLabel: string
-}
-interface PlanParallelAskResponse { ok: boolean; assignments?: ParallelPlanAssignment[]; approvalTitle?: string; approvalDetail?: string; error?: string }
-interface ParallelAskOutcomeShape { subtask: string; label: string; modelLabel: string; ok: boolean; text?: string; error?: string }
-interface RunParallelAskResponse { ok: boolean; outcomes?: ParallelAskOutcomeShape[]; output?: string; error?: string }
+// E3.2: el plan lo guarda main; este proceso solo recibe su id y lo devuelve para aprobarlo y correrlo.
+interface PlanParallelAskResponse { ok: boolean; planId?: string; nodes?: number; error?: string }
+interface RunParallelAskResponse { ok: boolean; output?: string; error?: string }
 
 /** Registro inicial de las herramientas compuestas (lo asigna el bloque de recetas, mas abajo): corre ANTES de
  *  conectar, para que el primer tools/list del CLI ya las incluya. */
@@ -463,48 +456,51 @@ if (panelId && isPrincipalPanel) {
     'parallel_ask',
     // Mismo criterio que send_to_window de arriba -- descripcion reusada
     // literal de tool-registry.ts.
-    'Reparte N sub-tareas INDEPENDIENTES (hasta 12) y las corre EN PARALELO, cada una en un chat NUEVO, hijo de ' +
-      'este, en segundo plano (no usa ni ocupa los paneles del usuario): con tu mismo modelo, en tu misma carpeta y ' +
-      'con tus permisos, pero nunca en "Acceso completo". Corren hasta 4 a la vez; las demas esperan su lugar. Te ' +
-      'devuelve UN UNICO resultado agregado con la respuesta de cada sub-tarea y el chat donde quedo. Cada chat hijo ' +
-      'empieza VACIO: escribi cada sub-tarea completa, con todo el contexto que necesite. Pensada para sub-tareas que ' +
-      'NO se pisen entre si (investigar temas distintos, no editar el mismo archivo a la vez). Las aprobaciones que ' +
-      'pida cada sub-tarea se le muestran al usuario en ESTE panel. Requiere SIEMPRE aprobacion explicita del usuario ' +
-      '(gasta una llamada real por cada sub-tarea) -- el dialogo muestra cada sub-tarea, el modelo y los permisos ' +
-      'ANTES de disparar nada. Una sub-tarea que falla NUNCA aborta a las demas -- el resultado marca cual fallo y por ' +
-      'que.' +
+    'Reparte trabajo en sub-tareas (hasta 12) que corren EN PARALELO, cada una en un chat NUEVO, hijo de este, en ' +
+      'segundo plano (no usa ni ocupa los paneles del usuario), en tu misma carpeta y nunca en "Acceso completo". Corren ' +
+      'hasta 4 a la vez. Te devuelve UN UNICO resultado con la respuesta de cada sub-tarea y el chat donde quedo. Cada ' +
+      'chat hijo empieza VACIO: escribi cada sub-tarea completa, con todo el contexto que necesite. Dos formas: ' +
+      '"subtasks" (textos independientes entre si) o "nodes" (con id, dependencias y rol): un nodo con "dependsOn" ' +
+      'arranca cuando terminaron bien los que nombra y recibe sus respuestas; si uno falla, los que dependen de el no ' +
+      'corren (sin ciclos). Rol "analisis" o "revision" = solo lectura; "implementacion" (por defecto) escribe pidiendo ' +
+      'aprobacion. Que no se pisen entre si (no editar el mismo archivo a la vez). Requiere SIEMPRE la aprobacion del ' +
+      'usuario: el dialogo muestra el plan entero y el usuario ELIGE EL MODELO de cada sub-tarea antes de disparar nada. ' +
+      'Las aprobaciones que pida cada sub-tarea se le muestran en ESTE panel. Una sub-tarea que falla nunca aborta a las ' +
+      'independientes.' +
       ' NOTA de este servidor MCP: solo disponible si este chat es el "principal" de su grupo de paneles, mismo ' +
       'criterio que send_to_window. Cancelar este turno desde Amatista tambien cancela las sub-tareas que esten ' +
       'corriendo, y las que todavia no arrancaron quedan canceladas sin ejecutarse.',
     {
       subtasks: z
         .array(z.string())
-        .describe('Lista de sub-tareas independientes entre si, una por elemento -- texto completo de cada una (no un resumen ni un titulo).')
+        .optional()
+        .describe('Forma simple: sub-tareas INDEPENDIENTES entre si, una por elemento -- texto completo de cada una. Usa esto O "nodes", no los dos.'),
+      nodes: z
+        .array(z.object({
+          id: z.string().optional().describe('Id corto y unico (letras, numeros, "-" o "_"); opcional: si falta, n1, n2...'),
+          title: z.string().optional().describe('Titulo corto (opcional).'),
+          instructions: z.string().describe('Texto completo de la sub-tarea, con todo el contexto que necesite.'),
+          dependsOn: z.array(z.string()).optional().describe('Ids de los nodos que tienen que terminar bien antes; recibe sus respuestas. Sin ciclos.'),
+          role: z.enum(['analisis', 'implementacion', 'revision']).optional().describe('"analisis" y "revision" corren en solo lectura; "implementacion" (por defecto) puede escribir pidiendo aprobacion.')
+        }))
+        .optional()
+        .describe('Forma con dependencias y roles (hasta 12 nodos). Usa esto O "subtasks", no los dos.')
     },
-    async ({ subtasks }) => {
-      const clean = subtasks.map(s => s.trim()).filter(Boolean)
-      if (clean.length === 0) return textResult('Falta "subtasks" (lista de sub-tareas, al menos una).', true)
+    async ({ subtasks, nodes }) => {
+      // E3.2: main valida y guarda el plan; aca solo viaja su id (aprobar y correr, cada uno por el pipe).
+      const plan = await callApprovalPipe<PlanParallelAskResponse>({ panelId, action: 'planParallelAsk', subtasks, nodes })
+      if (!plan.ok || !plan.planId) return textResult(plan.error ?? 'No se pudo armar el plan del reparto.', true)
 
-      const plan = await callApprovalPipe<PlanParallelAskResponse>({ panelId, action: 'planParallelAsk', subtasks: clean })
-      if (!plan.ok || !plan.assignments) return textResult(plan.error ?? 'No se pudo planificar el reparto.', true)
-
-      // E3.1: el titulo y el detalle los arma main (planParallelAsk): el mismo texto que en el camino API.
-      const confirmResult = await callApprovalPipe<ConfirmResponse>({
-        panelId,
-        action: 'confirm',
-        toolName: 'parallel_ask',
-        title: plan.approvalTitle ?? `Repartir ${clean.length} sub-tarea(s) en paralelo`,
-        detail: plan.approvalDetail ?? clean.map((subtask, i) => `${i + 1}. ${subtask}`).join('\n')
-      })
-      if (!confirmResult.approved) {
-        return textResult(confirmResult.error ?? 'El usuario rechazo repartir las sub-tareas en paralelo.')
+      const decision = await callApprovalPipe<ConfirmResponse>({ panelId, action: 'approveParallelPlan', planId: plan.planId })
+      if (!decision.approved) {
+        return textResult(decision.error ?? 'El usuario rechazo repartir las sub-tareas en paralelo.')
       }
 
-      const run = await callApprovalPipe<RunParallelAskResponse>({ panelId, action: 'runParallelAsk', assignments: plan.assignments })
-      if (!run.ok || !run.outcomes) return textResult(run.error ?? 'Fallo desconocido repartiendo las sub-tareas.', true)
+      const run = await callApprovalPipe<RunParallelAskResponse>({ panelId, action: 'runParallelAsk', planId: plan.planId })
+      if (!run.ok) return textResult(run.error ?? 'Fallo desconocido repartiendo las sub-tareas.', true)
 
-      // E3.1: el texto lo arma main (formatParallelAskOutput): el mismo que en el camino API.
-      return textResult(run.output ?? `Resultados de ${run.outcomes.length} sub-tarea(s) en paralelo.`)
+      // El texto lo arma main (formatParallelAskOutput): el mismo que en el camino API.
+      return textResult(run.output ?? 'Reparto terminado.')
     }
   )
 }

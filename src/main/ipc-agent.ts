@@ -88,10 +88,9 @@ import {
 } from './runtime-state'
 import { saveSettings } from './settings-store'
 import { runtimeAttachmentView } from './attachments'
-// Orquestador paralelo: SOLO tipo -- el import de VALOR real
-// (planParallelAsk/runParallelAsk) es dinamico, dentro de los closures mas
-// abajo (mismo motivo que sendToWindowByTitle, ver el comentario ahi).
-import type { ParallelSubtaskAssignment } from './parallel-orchestrator'
+// Orquestador paralelo: el import de VALOR (draftParallelPlan/approveParallelPlan/runApprovedPlan) es dinamico,
+// dentro de los closures mas abajo (mismo motivo que sendToWindowByTitle, ver el comentario ahi).
+import type { PlanTarget } from '../shared/types'
 import type { ExecuteContext } from './tool-registry'
 import { COMPOSED_TOOL_PREFIX, listComposedToolDefinitions } from './composed-tools'
 import { PROCEDURE_STATUS_LABEL, type ProcedureRunRecord } from './procedure-checks'
@@ -1719,18 +1718,20 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
         // sendToWindowByTitle arriba -- parallel-orchestrator.ts
         // importa runTurnForWindow/RunTurnPayload ESTATICO desde este
         // mismo archivo, asi que un import estatico de vuelta desde
-        // aca cerraria el mismo tipo de ciclo. planParallelAsk() en SI
-        // (dentro de parallel-orchestrator.ts) es sincrona (Tarea 2:
-        // solo lee sessionRegistry + chat-store, sin ningun await
-        // real) -- pero el import() dinamico que la resuelve es
-        // siempre async, asi que ExecuteContext.planParallelAsk
-        // devuelve una Promise (a diferencia de listWindows, que sigue
-        // sincrona porque nunca necesito este import). Cerrada sobre
+        // aca cerraria el mismo tipo de ciclo. E3.2: draftParallelPlan() en SI
+        // es sincrona (valida y guarda el borrador, sin ningun await real) --
+        // pero el import() dinamico que la resuelve es siempre async, asi que
+        // ExecuteContext.planParallelAsk devuelve una Promise. Cerrada sobre
         // `chatId` de ESTA conexion, el ORIGEN del reparto (E3.1: las
         // sub-tareas corren en chats hijos nuevos, nunca en otro chat).
-        planParallelAsk: async (subtasks: string[]) => {
-          const { planParallelAsk } = await import('./parallel-orchestrator.js')
-          return planParallelAsk(chatId, subtasks)
+        planParallelAsk: async (input: { subtasks?: unknown; nodes?: unknown }) => {
+          const { draftParallelPlan } = await import('./parallel-orchestrator.js')
+          return draftParallelPlan(chatId, input)
+        },
+        // E3.2: la aprobacion del plan guardado, en el panel de ESTE chat (el humano elige el modelo de cada nodo).
+        approveParallelPlan: async (planId: string) => {
+          const { approveParallelPlan } = await import('./parallel-orchestrator.js')
+          return approveParallelPlan(chatId, planId)
         },
         // EJECUCION real -- cerrada sobre `session` (no una copia): el
         // AbortSignal del turno de origen se lee FRESCO en el momento
@@ -1740,13 +1741,10 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
         // runTurnForWindow() antes de bifurcar por runtime, disparado
         // por cancelSessionTurn()/disconnectSession() para los 3
         // runtimes (el pipe de los CLI usa el mismo, mcp-approval-pipe.ts).
-        runParallelAsk: async (assignments: ParallelSubtaskAssignment[]) => {
-          const { confirmApprovedPlan, formatParallelAskOutput, runParallelAsk } = await import('./parallel-orchestrator.js')
-          // E3.1: lo aprobado tiene que seguir siendo lo que hay (el chat pudo reconectarse durante la aprobacion).
-          const checked = confirmApprovedPlan(chatId, assignments)
-          if (!checked.ok) return { outcomes: [], output: '', error: checked.error }
-          const outcomes = await runParallelAsk(checked.assignments, session.turnAbortSignal?.signal)
-          return { outcomes, output: formatParallelAskOutput(outcomes) }
+        // E3.2: solo por el id del plan aprobado (runApprovedPlan comprueba su hash, la carpeta y los permisos).
+        runParallelAsk: async (planId: string) => {
+          const { runApprovedPlan } = await import('./parallel-orchestrator.js')
+          return runApprovedPlan(chatId, planId, session.turnAbortSignal?.signal)
         },
         refresh: () => buildApiToolContext(),
         // Aprobacion unica de una corrida de receta: sin checkbox de "confiar" (ver runtime-state.ts).
@@ -1928,6 +1926,20 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
     }
 }
 
+/** E3.2: `planTargets` de la respuesta a la aprobacion de un plan, con la forma justa ({ nodo: { providerId, modelId } });
+ *  cualquier otra cosa se descarta (y el plan sale con los modelos que se mostraron). Que cada modelo este entre las
+ *  opciones ofrecidas lo comprueba el orquestador. */
+function planTargetsFrom(value: unknown): Record<string, PlanTarget> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const targets: Record<string, PlanTarget> = {}
+  for (const [nodeId, target] of Object.entries(value as Record<string, unknown>)) {
+    const t = target as { providerId?: unknown; modelId?: unknown } | null
+    if (!t || typeof t.providerId !== 'string' || typeof t.modelId !== 'string') return undefined
+    targets[nodeId] = { providerId: t.providerId, modelId: t.modelId }
+  }
+  return targets
+}
+
 export function registerAgentIpc(): void {
   /** F0: deja de ser destructivo -- un panel que deja de mostrar un chat
    *  (cambio de chat/proyecto en el mismo panel, o cierre de panel via
@@ -2019,11 +2031,12 @@ export function registerAgentIpc(): void {
     return { success: true }
   })
 
-  ipcMain.handle('agent:toolApproval:respond', (_event, payload: { panelId: string; id: string; approved: boolean; trust?: boolean }) => {
+  ipcMain.handle('agent:toolApproval:respond', (_event, payload: { panelId: string; id: string; approved: boolean; trust?: boolean; planTargets?: unknown }) => {
     const chatId = resolveChatIdForPanel(payload.panelId)
     // E5.0: la regla "solo una aprobacion de tipo 'session' puede activar la confianza" la aplica main
-    // (resolveToolApproval), no solo el checkbox escondido del renderer.
-    const outcome = resolveToolApproval(chatId, payload.id, payload.approved, payload.trust === true)
+    // (resolveToolApproval), no solo el checkbox escondido del renderer. E3.2: `planTargets` (el modelo elegido para
+    // cada nodo) solo cuenta en la aprobacion de un plan, y lo valida el orquestador contra las opciones que ofrecio.
+    const outcome = resolveToolApproval(chatId, payload.id, payload.approved, payload.trust === true, 'pc', planTargetsFrom(payload.planTargets))
     if (outcome) return { success: true, trustIgnored: outcome.trustIgnored }
     // E3.1: una aprobacion de una sub-tarea de ESTE chat, mostrada en su panel. Nunca activa la confianza (ni la del
     // origen ni la de la sub-tarea): un tilde en el panel de origen no puede leerse como confianza en otra sesion.

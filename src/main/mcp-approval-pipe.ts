@@ -35,19 +35,23 @@
 //     aprobado. Vuelve a re-verificar el gate igual (nunca confiar en que
 //     el proceso hijo no reordeno los pasos).
 //
-//   planParallelAsk {panelId, action:'planParallelAsk', subtasks: string[]}
-//                   -> {ok: true, assignments} | {ok: false, error}
-//     Planificacion SINCRONICA real (parallel-orchestrator.ts) -- el
-//     cliente arma el texto del dialogo de aprobacion con `assignments`
-//     (mismo criterio que tool-registry.ts: el "case" de cada tool arma su
-//     propio texto de salida, la orquestacion real solo devuelve datos).
+//   planParallelAsk {panelId, action:'planParallelAsk', subtasks?: string[], nodes?: object[]}
+//                   -> {ok: true, planId, nodes} | {ok: false, error}
+//     E3.2: main valida lo que pidio el modelo y GUARDA el borrador del plan
+//     (parallel-orchestrator.ts, draftParallelPlan). Devuelve solo su id.
 //
-//   runParallelAsk  {panelId, action:'runParallelAsk', assignments}
-//                   -> {ok: true, outcomes} | {ok: false, error}
-//     Ejecucion real -- SOLO despues de un `confirm` con
-//     toolName:'parallel_ask' aprobado (el cliente re-manda los mismos
-//     `assignments` que planParallelAsk le devolvio, esta conexion no
-//     comparte estado con la anterior).
+//   approveParallelPlan {panelId, action:'approveParallelPlan', planId}
+//                   -> {approved: true} | {approved: false, error?}
+//     E3.2: el dialogo lo arma main desde el plan GUARDADO (nunca desde un
+//     texto del proceso MCP); el humano elige el modelo de cada nodo y lo
+//     aprobado queda con su hash. Un `confirm` con toolName:'parallel_ask'
+//     se rechaza: un plan solo se aprueba por aca.
+//
+//   runParallelAsk  {panelId, action:'runParallelAsk', planId}
+//                   -> {ok: true, output} | {ok: false, error}
+//     E3.2 (H2 del contrato E3): SOLO el id del plan aprobado; cualquier
+//     otra cosa que mande el proceso MCP se ignora. main comprueba el hash,
+//     la carpeta, los permisos y los modelos, y corre el plan una sola vez.
 //
 //   readImage       {panelId, action:'readImage', path, region?}
 //                   -> {ok: true, text, dataUrl} | {ok: false, error}
@@ -143,7 +147,6 @@ import {
 } from './computer-use-actions'
 import { clickInBrowserView, navigateBrowserView, screenshotBrowserView, typeInBrowserView } from './embedded-browser'
 import { COMPOSED_TOOL_PREFIX, PROPOSE_COMPOSED_TOOL, listComposedToolDefinitions } from './composed-tools'
-import type { ParallelAskOutcome, ParallelSubtaskAssignment } from './parallel-orchestrator'
 import type { ToolDefinition } from './tool-registry'
 
 // El nombre del pipe es UNICO POR PROCESO (mcp-pipe-name.ts, derivado solo, sin ninguna variable de entorno manual):
@@ -172,13 +175,20 @@ interface SendToWindowRequest {
 interface PlanParallelAskRequest {
   panelId: string
   action: 'planParallelAsk'
-  subtasks: string[]
+  subtasks?: unknown
+  nodes?: unknown
+}
+
+interface ApproveParallelPlanRequest {
+  panelId: string
+  action: 'approveParallelPlan'
+  planId: string
 }
 
 interface RunParallelAskRequest {
   panelId: string
   action: 'runParallelAsk'
-  assignments: ParallelSubtaskAssignment[]
+  planId: string
 }
 
 // Familia A (computer use, docs/_arch/verify_computer_use_cli_extension.md,
@@ -312,6 +322,7 @@ type PipeRequest =
   | ConfirmRequest
   | SendToWindowRequest
   | PlanParallelAskRequest
+  | ApproveParallelPlanRequest
   | RunParallelAskRequest
   | ComputerUseScreenshotRequest
   | ComputerUseMouseMoveRequest
@@ -356,14 +367,20 @@ function parseRequest(raw: string): PipeRequest | null {
         return { panelId: parsed.panelId, action: 'sendToWindow', destino: p.destino, mensaje: p.mensaje }
       }
       case 'planParallelAsk': {
+        // La forma la valida main entera (normalizePlanInput): aca solo se pasan los dos campos.
         const p = parsed as Partial<PlanParallelAskRequest>
-        if (!Array.isArray(p.subtasks)) return null
-        return { panelId: parsed.panelId, action: 'planParallelAsk', subtasks: p.subtasks.map(String) }
+        return { panelId: parsed.panelId, action: 'planParallelAsk', subtasks: p.subtasks, nodes: p.nodes }
+      }
+      case 'approveParallelPlan': {
+        const p = parsed as Partial<ApproveParallelPlanRequest>
+        if (!isNonEmptyString(p.planId)) return null
+        return { panelId: parsed.panelId, action: 'approveParallelPlan', planId: p.planId }
       }
       case 'runParallelAsk': {
+        // E3.2: solo el id; las `assignments` de antes (o cualquier otro campo) no se leen.
         const p = parsed as Partial<RunParallelAskRequest>
-        if (!Array.isArray(p.assignments)) return null
-        return { panelId: parsed.panelId, action: 'runParallelAsk', assignments: p.assignments as ParallelSubtaskAssignment[] }
+        if (!isNonEmptyString(p.planId)) return null
+        return { panelId: parsed.panelId, action: 'runParallelAsk', planId: p.planId }
       }
       case 'computerUseScreenshot': {
         const p = parsed as Partial<ComputerUseScreenshotRequest>
@@ -504,8 +521,8 @@ function emitToolStatus(panelId: string, name: OrchestratorToolName | ComputerUs
   sendSessionEvent(panelId, { kind: 'notification', method: 'item/toolCall/status', params: { name, phase } })
 }
 
-/** Confirmacion pedida por el proceso MCP. E3.1: el titulo y el detalle de parallel_ask los arma main
- *  (planParallelAsk, devueltos por handlePlanParallelAsk); el servidor MCP solo los reenvia. */
+/** Confirmacion pedida por el proceso MCP (send_to_window y los confirm genericos). E3.2: un plan de parallel_ask no
+ *  se aprueba por aca sino con approveParallelPlan (el dialogo lo arma main desde el plan guardado). */
 async function handleConfirm(request: ConfirmRequest): Promise<{ approved: boolean; error?: string }> {
   if (!request.toolName) {
     // Camino original, sin cambios: confirm generico, sin gate, sin eventos
@@ -517,6 +534,11 @@ async function handleConfirm(request: ConfirmRequest): Promise<{ approved: boole
 
   if (!isPanelAllowedToOrchestrate(request.panelId)) {
     return { approved: false, error: NOT_PRINCIPAL_ERROR }
+  }
+  // E3.2: un plan de parallel_ask se aprueba solo con approveParallelPlan (el dialogo lo arma main desde el plan
+  // guardado); un confirm con un texto del proceso MCP no aprueba ninguno.
+  if (request.toolName === 'parallel_ask') {
+    return { approved: false, error: 'parallel_ask se aprueba por su plan (approveParallelPlan), no con un texto.' }
   }
 
   emitToolStatus(request.panelId, request.toolName, 'start')
@@ -550,7 +572,7 @@ async function handleSendToWindow(request: SendToWindowRequest): Promise<{ ok: b
 
 async function handlePlanParallelAsk(
   request: PlanParallelAskRequest
-): Promise<{ ok: boolean; assignments?: ParallelSubtaskAssignment[]; approvalTitle?: string; approvalDetail?: string; error?: string }> {
+): Promise<{ ok: boolean; planId?: string; nodes?: number; error?: string }> {
   if (!isPanelAllowedToOrchestrate(request.panelId)) {
     // Sin 'start' emitido todavia (nada arranco de verdad para el
     // watchdog) -- fallo instantaneo, ni siquiera intenta planificar.
@@ -558,30 +580,47 @@ async function handlePlanParallelAsk(
   }
   emitToolStatus(request.panelId, 'parallel_ask', 'start')
   try {
-    const { planParallelAsk } = await import('./parallel-orchestrator.js')
-    const plan = planParallelAsk(request.panelId, request.subtasks)
-    if (!plan.ok) {
-      // El flujo termina aca (no hay confirm/run despues de un plan
+    const { draftParallelPlan } = await import('./parallel-orchestrator.js')
+    const draft = draftParallelPlan(request.panelId, { subtasks: request.subtasks, nodes: request.nodes })
+    if (!draft.ok) {
+      // El flujo termina aca (no hay aprobacion/run despues de un plan
       // fallido) -- cerrar el par start/done ya mismo.
       emitToolStatus(request.panelId, 'parallel_ask', 'done')
-      return { ok: false, error: plan.error }
+      return { ok: false, error: draft.error }
     }
-    return { ok: true, assignments: plan.assignments, approvalTitle: plan.approvalTitle, approvalDetail: plan.approvalDetail }
+    return { ok: true, planId: draft.planId, nodes: draft.nodes }
   } catch (error) {
     emitToolStatus(request.panelId, 'parallel_ask', 'done')
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   }
 }
 
+/** E3.2: la aprobacion del plan guardado, en el panel de este chat. Si no se aprueba, el flujo termina aca. */
+async function handleApproveParallelPlan(request: ApproveParallelPlanRequest): Promise<{ approved: boolean; error?: string }> {
+  if (!isPanelAllowedToOrchestrate(request.panelId)) {
+    emitToolStatus(request.panelId, 'parallel_ask', 'done')
+    return { approved: false, error: NOT_PRINCIPAL_ERROR }
+  }
+  try {
+    const { approveParallelPlan } = await import('./parallel-orchestrator.js')
+    const decision = await approveParallelPlan(request.panelId, request.planId)
+    if (!decision.approved) emitToolStatus(request.panelId, 'parallel_ask', 'done')
+    return decision.approved ? { approved: true } : { approved: false, ...(decision.error ? { error: decision.error } : {}) }
+  } catch (error) {
+    emitToolStatus(request.panelId, 'parallel_ask', 'done')
+    return { approved: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
 async function handleRunParallelAsk(
   request: RunParallelAskRequest
-): Promise<{ ok: boolean; outcomes?: ParallelAskOutcome[]; output?: string; error?: string }> {
+): Promise<{ ok: boolean; output?: string; error?: string }> {
   if (!isPanelAllowedToOrchestrate(request.panelId)) {
     emitToolStatus(request.panelId, 'parallel_ask', 'done')
     return { ok: false, error: NOT_PRINCIPAL_ERROR }
   }
   try {
-    const { confirmApprovedPlan, formatParallelAskOutput, runParallelAsk } = await import('./parallel-orchestrator.js')
+    const { runApprovedPlan } = await import('./parallel-orchestrator.js')
     // Fix real (docs/_arch/verify_computer_use_cli_extension.md, Tarea 4 --
     // PASO 0.2 del pedido de implementacion): ANTES, esta llamada no pasaba
     // ningun AbortSignal -- brecha real, ya documentada, de que un turno
@@ -593,13 +632,10 @@ async function handleRunParallelAsk(
     // cableado, no que no existiera. Mismo mecanismo real que ya usa el
     // camino API nativo (ExecuteContext.runParallelAsk, ipc-agent.ts).
     const signal = sessionRegistry.get(request.panelId)?.turnAbortSignal?.signal
-    // E3.1 (parte de H2 del contrato E3): del proceso MCP solo se toman los TEXTOS de las sub-tareas; con quien, donde y
-    // con que permisos corren lo vuelve a armar main desde la sesion de este chat, y tiene que coincidir con lo que se
-    // aprobo (el plan firmado y atado al aprobado es E3.2).
-    const plan = confirmApprovedPlan(request.panelId, request.assignments)
-    if (!plan.ok) return { ok: false, error: plan.error }
-    const outcomes = await runParallelAsk(plan.assignments, signal)
-    return { ok: true, outcomes, output: formatParallelAskOutput(outcomes) }
+    // E3.2 (H2 del contrato E3): del proceso MCP solo llega el id del plan; lo que corre es el plan GUARDADO y aprobado
+    // (runApprovedPlan comprueba su hash, la carpeta, los permisos y los modelos, y lo corre una sola vez).
+    const run = await runApprovedPlan(request.panelId, request.planId, signal)
+    return run.ok ? { ok: true, output: run.output } : { ok: false, error: run.error }
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) }
   } finally {
@@ -1005,7 +1041,9 @@ function handleConnection(socket: Socket): void {
           ? handleSendToWindow(request)
           : request.action === 'planParallelAsk'
             ? handlePlanParallelAsk(request)
-            : request.action === 'runParallelAsk'
+            : request.action === 'approveParallelPlan'
+              ? handleApproveParallelPlan(request)
+              : request.action === 'runParallelAsk'
               ? handleRunParallelAsk(request)
               : request.action === 'computerUseScreenshot'
                 ? handleComputerUseScreenshot(request)

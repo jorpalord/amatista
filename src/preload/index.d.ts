@@ -8,6 +8,7 @@ import type {
   ConversationMessage,
   ConversationRole,
   ElevenLabsVoice,
+  PlanTarget,
   ProjectEntry,
   ProjectRoot,
   RemoteAccessStatus,
@@ -108,7 +109,8 @@ interface PanelApi {
   onIncomingMessage(callback: (message: unknown) => void): () => void
 
   onToolApprovalRequest(callback: (request: ToolApprovalRequest) => void): () => void
-  respondToolApproval(id: string, approved: boolean, trust?: boolean): Promise<{ success: boolean; trustIgnored?: boolean }>
+  /** E3.2: `planTargets` = el modelo elegido para cada nodo, solo al aprobar un plan de parallel_ask. */
+  respondToolApproval(id: string, approved: boolean, trust?: boolean, planTargets?: Record<string, PlanTarget>): Promise<{ success: boolean; trustIgnored?: boolean }>
   /** E5.5: una aprobacion dejo de estar pendiente (la respondio la PC, el telefono o se anulo). */
   onToolApprovalResolved(callback: (event: { id: string; approved: boolean; origin: string }) => void): () => void
   /** E5.5: un pedido de Codex dejo de estar pendiente. */

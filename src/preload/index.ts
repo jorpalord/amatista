@@ -8,6 +8,7 @@ import type {
   ConversationMessage,
   ConversationRole,
   ElevenLabsVoice,
+  PlanTarget,
   RemoteAccessStatus,
   SandboxMode,
   StoredChatMessage,
@@ -124,8 +125,9 @@ function forPanel(panelId: string) {
     onToolApprovalRequest: (callback: (request: ToolApprovalRequest) => void) =>
       filteredListener('agent:toolApproval', callback),
 
-    respondToolApproval: (id: string, approved: boolean, trust?: boolean): Promise<{ success: boolean; trustIgnored?: boolean }> =>
-      ipcRenderer.invoke('agent:toolApproval:respond', { panelId, id, approved, trust }),
+    // E3.2: `planTargets` = el modelo elegido para cada nodo, solo al aprobar un plan de parallel_ask.
+    respondToolApproval: (id: string, approved: boolean, trust?: boolean, planTargets?: Record<string, PlanTarget>): Promise<{ success: boolean; trustIgnored?: boolean }> =>
+      ipcRenderer.invoke('agent:toolApproval:respond', { panelId, id, approved, trust, ...(planTargets ? { planTargets } : {}) }),
 
     // E5.5: una aprobacion o un pedido de Codex dejo de estar pendiente (por ejemplo, lo respondio el telefono).
     onToolApprovalResolved: (callback: (event: { id: string; approved: boolean; origin: string }) => void) =>

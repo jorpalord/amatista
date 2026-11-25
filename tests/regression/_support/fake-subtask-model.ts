@@ -3,7 +3,9 @@
 //  - "ESCRIBIR <archivo>": pide write_file de ese archivo (contenido "hola"); con el resultado, responde "LISTO <archivo>".
 //  - "COLGAR": no responde hasta que la prueba lo suelte (release) o el cliente corte el pedido (cancelacion).
 //  - "REPARTIR a | b | c": pide parallel_ask con esas sub-tareas; con el resultado, responde "REPARTIDO: <resultado>".
+//  - "FALLAR": responde HTTP 500 (el turno falla).
 //  - cualquier otro: "RESPUESTA: <texto del pedido>".
+// E3.2: anota tambien el `model` de cada pedido (para ver que modelo eligio el humano para cada nodo).
 // Un servidor HTTP de verdad en 127.0.0.1: el runtime real (ApiAgentRuntime) le habla como a cualquier proveedor.
 import http from 'node:http'
 
@@ -13,6 +15,8 @@ export interface FakeSubtaskModel {
   endpoint: string
   /** Texto del ultimo pedido del usuario, uno por request recibido. */
   requests: string[]
+  /** E3.2: lo mismo, con el `model` que mando el runtime. */
+  calls: Array<{ text: string; model: string }>
   /** Pedidos "COLGAR" esperando ahora, y el maximo que hubo a la vez. */
   held(): number
   maxHeld(): number
@@ -46,33 +50,41 @@ function reply(res: http.ServerResponse, message: Record<string, unknown>): void
 
 export async function startFakeSubtaskModel(): Promise<FakeSubtaskModel> {
   const requests: string[] = []
+  const calls: Array<{ text: string; model: string }> = []
   let held: Held[] = []
   let maxHeld = 0
   let holding = true
-  let calls = 0
+  let toolCallSeq = 0
   const server = http.createServer((req, res) => {
     let raw = ''
     req.on('data', chunk => { raw += chunk })
     req.on('end', () => {
-      const { text, afterTool, toolText } = lastUserText(JSON.parse(raw || '{}') as Record<string, unknown>)
+      const body = JSON.parse(raw || '{}') as Record<string, unknown>
+      const { text, afterTool, toolText } = lastUserText(body)
       requests.push(text)
+      calls.push({ text, model: String(body.model ?? '') })
+      if (text.includes('FALLAR')) {
+        res.writeHead(500, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'falla a proposito' } }))
+        return
+      }
       const split = /REPARTIR (.+)/.exec(text)
       if (split) {
         if (afterTool) return reply(res, { content: `REPARTIDO: ${toolText}` })
-        calls++
+        toolCallSeq++
         const subtasks = split[1].split('|').map(item => item.trim()).filter(Boolean)
         return reply(res, {
           content: null,
-          tool_calls: [{ id: `call_${calls}`, type: 'function', function: { name: 'parallel_ask', arguments: JSON.stringify({ subtasks }) } }]
+          tool_calls: [{ id: `call_${toolCallSeq}`, type: 'function', function: { name: 'parallel_ask', arguments: JSON.stringify({ subtasks }) } }]
         })
       }
       const write = /ESCRIBIR (\S+)/.exec(text)
       if (write) {
         if (afterTool) return reply(res, { content: `LISTO ${write[1]}` })
-        calls++
+        toolCallSeq++
         return reply(res, {
           content: null,
-          tool_calls: [{ id: `call_${calls}`, type: 'function', function: { name: 'write_file', arguments: JSON.stringify({ path: write[1], content: 'hola' }) } }]
+          tool_calls: [{ id: `call_${toolCallSeq}`, type: 'function', function: { name: 'write_file', arguments: JSON.stringify({ path: write[1], content: 'hola' }) } }]
         })
       }
       if (text.includes('COLGAR') && holding) {
@@ -98,6 +110,7 @@ export async function startFakeSubtaskModel(): Promise<FakeSubtaskModel> {
     // la URL lo normaliza al mismo loopback (el mismo truco que los E2E del modelo falso).
     endpoint: `http://127.1:${port}/v1`,
     requests,
+    calls,
     held: () => held.length,
     maxHeld: () => maxHeld,
     setHolding: value => { holding = value },

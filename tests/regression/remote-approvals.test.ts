@@ -18,8 +18,8 @@ import { ensureChatSession } from '../../src/main/chat-store'
 import { buildSessionToolContext, registerAgentIpc } from '../../src/main/ipc-agent'
 import { getAppDataRoot } from '../../src/main/app-paths'
 import {
-  attachPanelToChat, detachPanelFromChat, getSession, requestHardToolApproval, requestRecipeRunApproval, requestSessionToolApproval,
-  sessionRegistry, toolRegistry, wireCodex
+  attachPanelToChat, detachPanelFromChat, getSession, requestHardToolApproval, requestPlanApproval, requestRecipeRunApproval,
+  requestSessionToolApproval, sessionRegistry, toolRegistry, wireCodex
 } from '../../src/main/runtime-state'
 import { acknowledgeRemoteAccess } from '../../src/main/remote-devices'
 import { projectForRemote } from '../../src/main/remote-observers'
@@ -331,6 +331,20 @@ test('revocado: 401 y nada se resuelve. Auditoria: cada respuesta con su chat, i
   }
 })
 
+test('E3.2: el plan de parallel_ask se aprueba desde el telefono tal como se muestra (sin elegir modelos)', async () => {
+  const chatId = 'chat-plan-remoto'
+  openChat(chatId)
+  const view = { planId: 'plan-remoto', nodes: [], modelOptions: [] }
+  const pending = requestPlanApproval(chatId, 'Repartir 1 sub-tarea(s) en paralelo', `detalle con ${SECRET}`, view)
+  const [id] = [...getSession(chatId).pendingToolApprovals.keys()]
+  const [shown] = await list(phoneF, chatId)
+  assert.deepEqual([shown.kind, shown.canApprove, shown.onlyAtPc], ['plan', true, undefined])
+  assert.ok(!shown.detail.includes(SECRET), 'el detalle llega limpio')
+  assert.equal((await answer(phoneF, chatId, id, { approved: true, trust: true })).status, 200)
+  assert.deepEqual(await pending, { approved: true, planTargets: null }, 'con los modelos que se mostraron')
+  assert.equal(getSession(chatId).toolTrustSession, false, 'ni el telefono ni nadie activa "confiar" con un plan')
+})
+
 test('la lista blanca es exactamente esta: ninguna otra herramienta se marca como aprobable desde el telefono', () => {
   // Sin comentarios: solo cuenta el codigo. Cada tramo va de un `case` o de una funcion al siguiente.
   const source = fs.readFileSync(path.join(process.cwd(), 'src', 'main', 'tool-registry.ts'), 'utf8')
@@ -344,8 +358,11 @@ test('la lista blanca es exactamente esta: ninguna otra herramienta se marca com
     if (/REMOTE_APPROVABLE\b(?!:)/.test(source.slice(match.index!, end))) marked.add(label)
   })
   assert.deepEqual([...marked].sort(), [
-    'apply_patch', 'exit_plan_mode', 'funcion executeRecipeRun', 'generate_image', 'parallel_ask', 'revert_file', 'send_to_window', 'web_fetch', 'web_search', 'write_file'
+    'apply_patch', 'exit_plan_mode', 'funcion executeRecipeRun', 'generate_image', 'revert_file', 'send_to_window', 'web_fetch', 'web_search', 'write_file'
   ])
+  // E3.2: parallel_ask (repartir trabajo, en la lista desde E5.5) ya no pasa por ctx.confirm: se aprueba el PLAN
+  // (requestPlanApproval, siempre aprobable desde el telefono tal como se muestra; ver la prueba siguiente).
+  assert.ok(source.includes('const decision = await ctx.approveParallelPlan(draft.planId)'))
   // E5.6 (decision 3): la unica marca fuera de una herramienta es la corrida de un procedimiento REMOTO cuyo plan solo
   // edita archivos -- con esa condicion exacta, y esa lista exacta.
   assert.ok(source.includes("procedure?.remote === true && plan.every(call => REMOTE_PROCEDURE_TOOLS.has(call.tool))"))

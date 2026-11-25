@@ -550,8 +550,36 @@ export interface StoredTaskCheck {
 /** E5.0 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.4): tipo de una aprobacion pendiente, guardado en
  *  main junto a la aprobacion. 'session' = aprobacion blanda de una tool (admite "confiar en la sesion");
  *  'recipe-run' = aprobacion unica de una corrida de receta; 'hard' = guardia monotona (Familia A/B, navegador,
- *  crear recetas). Solo 'session' puede activar la confianza de sesion, y lo hace cumplir main. */
-export type ToolApprovalKind = 'session' | 'recipe-run' | 'hard'
+ *  crear recetas). Solo 'session' puede activar la confianza de sesion, y lo hace cumplir main.
+ *  E3.2: 'plan' = la aprobacion de un plan de parallel_ask (sin "confiar": cada reparto se aprueba; el telefono puede
+ *  aprobarlo tal como se muestra). */
+export type ToolApprovalKind = 'session' | 'recipe-run' | 'hard' | 'plan'
+
+/** E3.2 (docs/_arch/evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md §3.1): rol de un nodo del plan. 'analisis' y
+ *  'revision' corren en solo lectura; 'implementacion' escribe pidiendo cada aprobacion. 'integracion' llega con E3.5. */
+export type PlanNodeRole = 'analisis' | 'implementacion' | 'revision'
+export interface PlanTarget { providerId: string; modelId: string }
+/** E3.2: un modelo que puede correr un nodo en segundo plano (lo que ofrece el selector del dialogo). */
+export interface PlanModelOption extends PlanTarget { label: string }
+/** E3.2: un nodo del plan como lo ve el humano al aprobarlo. */
+export interface PlanNodeView {
+  id: string
+  /** 1..N: "Sub-tarea N". */
+  index: number
+  title: string
+  instructions: string
+  dependsOn: string[]
+  role: PlanNodeRole
+  sandbox: SandboxMode
+  target: PlanTarget
+}
+/** E3.2: lo que acompana a la aprobacion de un plan (kind 'plan'). El humano elige el modelo de cada nodo entre
+ *  `modelOptions`; lo elegido viaja de vuelta como `planTargets` en la respuesta y queda dentro del hash aprobado. */
+export interface PlanApprovalView {
+  planId: string
+  nodes: PlanNodeView[]
+  modelOptions: PlanModelOption[]
+}
 
 /** E5.5 (docs/_arch/evolucion/CONTRACT_E5_ASISTENTE_REMOTO.md §3.4): que puede hacer el telefono con una aprobacion
  *  pendiente. 'approve' = aprobarla o rechazarla; 'reject-only' = solo rechazarla (aprobar exige estar en la PC).
@@ -587,6 +615,8 @@ export interface ToolApprovalRequest {
   allowTrust: boolean
   /** E3.1: presente = es de una sub-tarea de parallel_ask en segundo plano, mostrada en el panel de ORIGEN. */
   subtask?: { chatId: string; index: number; label: string }
+  /** E3.2: presente = es la aprobacion de un plan de parallel_ask (kind 'plan'), con el selector de modelo por nodo. */
+  plan?: PlanApprovalView
 }
 
 export interface CliStatus {

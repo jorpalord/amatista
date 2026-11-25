@@ -9,6 +9,9 @@ import type {
   ConversationMessage,
   CrossWindowMeta,
   ModelProfile,
+  PlanApprovalView,
+  PlanNodeRole,
+  PlanTarget,
   Preset,
   ProjectEntry,
   ProjectRoot,
@@ -374,8 +377,71 @@ interface ToolApprovalHandle {
   subtaskLabel: string | null
   /** E3.1: cuantas mas esperan detras de esta en el mismo panel. */
   queued: number
+  /** E3.2: la aprobacion de un plan de parallel_ask (con el selector de modelo por sub-tarea). */
+  plan: PlanApprovalView | null
   onToggleTrust: (value: boolean) => void
-  onAnswer: (approved: boolean) => void
+  /** E3.2: `planTargets` = el modelo elegido para cada nodo, solo al aprobar un plan. */
+  onAnswer: (approved: boolean, planTargets?: Record<string, PlanTarget>) => void
+}
+
+const PLAN_ROLE_TEXT: Record<PlanNodeRole, string> = { analisis: 'análisis', implementacion: 'implementación', revision: 'revisión' }
+const PLAN_SANDBOX_TEXT: Record<SandboxMode, string> = {
+  'read-only': 'solo lectura',
+  'workspace-write': 'escribe pidiendo aprobación',
+  'danger-full-access': 'acceso completo'
+}
+const planTargetKey = (target: PlanTarget): string => `${target.providerId}\u0000${target.modelId}`
+
+/** E3.2 (docs/_arch/evolucion/CONTRACT_E3_PARALELISMO_AISLADO.md §3.1): el dialogo que aprueba un plan de parallel_ask.
+ *  Muestra cada sub-tarea con su rol, sus permisos y sus dependencias, y el humano ELIGE SU MODELO entre los que ofrece
+ *  main; lo elegido viaja con la respuesta y queda dentro del plan aprobado (y de su hash). Sin "confiar". */
+function PlanApprovalDialog({ handle, plan, originLine }: { handle: ToolApprovalHandle; plan: PlanApprovalView; originLine: string | null }) {
+  const [targets, setTargets] = useState<Record<string, PlanTarget>>(() => Object.fromEntries(plan.nodes.map(node => [node.id, node.target])))
+  const indexOf = new Map(plan.nodes.map(node => [node.id, node.index]))
+  const summary = handle.detail.split('\n\n')[0]
+  return (
+    <div className="approval-overlay">
+      <div className="approval-dialog plan-approval-dialog">
+        <h3>Aprobacion requerida</h3>
+        {originLine && <p className="approval-origin">{originLine}</p>}
+        {handle.queued > 0 && <p className="approval-origin">{handle.queued} aprobacion(es) mas en espera</p>}
+        <small>{handle.title}</small>
+        <p className="plan-approval-summary">{summary}</p>
+        <ol className="plan-approval-nodes">
+          {plan.nodes.map(node => (
+            <li key={node.id} className="plan-approval-node">
+              <div className="plan-approval-node-head">
+                <strong>{node.title}</strong>
+                <span className="plan-approval-meta">
+                  {PLAN_ROLE_TEXT[node.role]} · {PLAN_SANDBOX_TEXT[node.sandbox]}
+                  {node.dependsOn.length > 0 ? ` · depende de ${node.dependsOn.map(id => indexOf.get(id) ?? id).join(', ')}` : ''}
+                </span>
+              </div>
+              <label className="plan-approval-model">
+                <span>Modelo</span>
+                <select
+                  value={planTargetKey(targets[node.id] ?? node.target)}
+                  onChange={event => {
+                    const option = plan.modelOptions.find(item => planTargetKey(item) === event.target.value)
+                    if (option) setTargets(current => ({ ...current, [node.id]: { providerId: option.providerId, modelId: option.modelId } }))
+                  }}
+                >
+                  {plan.modelOptions.map(option => (
+                    <option key={planTargetKey(option)} value={planTargetKey(option)}>{option.label}</option>
+                  ))}
+                </select>
+              </label>
+              <pre className="plan-approval-instructions">{node.instructions}</pre>
+            </li>
+          ))}
+        </ol>
+        <div className="approval-actions">
+          <button className="secondary-btn" onClick={() => handle.onAnswer(false)}>Rechazar</button>
+          <button className="primary-btn" onClick={() => handle.onAnswer(true, targets)}>Aprobar</button>
+        </div>
+      </div>
+    </div>
+  )
 }
 
 /** E3.1: el titulo sin la etiqueta de la sub-tarea que main le antepone (el dialogo la muestra aparte). */
@@ -3044,10 +3110,10 @@ function ChatPanel(props: ChatPanelProps) {
     setApproval(null)
   }
 
-  async function answerToolApproval(approved: boolean): Promise<void> {
+  async function answerToolApproval(approved: boolean, planTargets?: Record<string, PlanTarget>): Promise<void> {
     const answered = toolApproval
     if (!answered) return
-    await api.respondToolApproval(answered.id, approved, approved && toolApprovalTrust && answered.allowTrust)
+    await api.respondToolApproval(answered.id, approved, approved && toolApprovalTrust && answered.allowTrust, approved && answered.plan ? planTargets : undefined)
     setToolApprovals(current => current.filter(item => item.id !== answered.id))
   }
 
@@ -3439,8 +3505,9 @@ function ChatPanel(props: ChatPanelProps) {
       allowTrust: toolApproval.allowTrust,
       subtaskLabel: toolApproval.subtask?.label ?? null,
       queued: toolApprovals.length - 1,
+      plan: toolApproval.plan ?? null,
       onToggleTrust: setToolApprovalTrust,
-      onAnswer: approved => void answerToolApproval(approved)
+      onAnswer: (approved, planTargets) => void answerToolApproval(approved, planTargets)
     } : null)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [panelId, toolApproval, toolApprovals.length, toolApprovalTrust])
@@ -8003,7 +8070,15 @@ export default function App() {
         </div>
       )}
 
-      {visibleToolApproval && (
+      {visibleToolApproval?.plan && (
+        <PlanApprovalDialog
+          key={visibleToolApproval.plan.planId}
+          handle={visibleToolApproval}
+          plan={visibleToolApproval.plan}
+          originLine={toolApprovalOrigin ? `Lo pide: ${toolApprovalOrigin === 'Q' ? 'Q' : `«${toolApprovalOrigin}» (panel del taller)`}` : null}
+        />
+      )}
+      {visibleToolApproval && !visibleToolApproval.plan && (
         <div className="approval-overlay">
           <div className="approval-dialog">
             <h3>Aprobacion requerida</h3>

@@ -38,7 +38,7 @@ import {
 } from '../../src/main/q-memory'
 import { qPersonaText, qWorkspaceDir, Q_TOOL_DEFINITIONS } from '../../src/main/q-assistant'
 import { buildRuntimeContext, getSession, sessionRegistry, setSettings, toolRegistry } from '../../src/main/runtime-state'
-import { planParallelAsk } from '../../src/main/parallel-orchestrator'
+import { draftParallelPlan } from '../../src/main/parallel-orchestrator'
 import { ensureChatSession, findChatSessionByTitle, isPrincipalChat, listChatSessionsForWindowDiscovery } from '../../src/main/chat-store'
 import { startMcpApprovalPipeServer, stopMcpApprovalPipeServer } from '../../src/main/mcp-approval-pipe'
 import { MCP_APPROVAL_PIPE_PATH } from '../../src/main/mcp-pipe-name'
@@ -373,13 +373,15 @@ test('turno: el contexto real del chat de Q lleva su persona, su encabezado y su
   assert.equal(other.personaLabel, undefined)
 })
 
-test('taller: parallel_ask nunca usa a Q como trabajador', () => {
+// E3.1/E3.2: parallel_ask ya no reparte entre chats existentes (cada sub-tarea crea su propio chat hijo), asi que Q no
+// puede ser trabajador por construccion; lo que queda por proteger es que Q no reparta trabajo del taller.
+test('taller: Q no reparte sub-tareas con parallel_ask (ni conectado y a la vista)', () => {
   const model = { id: 'm', providerId: 'p', displayName: 'm', model: 'm', runtime: 'openai-chat', enabled: true, capabilities: { tools: true, reasoning: false, vision: false, web: false } } as ModelProfile
   const provider = { id: 'p', name: 'p', type: 'openrouter', authMode: 'api-key', enabled: true, models: [model] } as unknown as ProviderProfile
   const q = getSession(Q_CHAT_ID)
-  Object.assign(q, { activeRuntime: 'openai-chat', activeChatId: Q_CHAT_ID, turnInFlight: false, provider, model, visiblePanelId: 'panel-q' })
-  const plan = planParallelAsk('chat-origen', ['una sub-tarea'])
-  assert.equal(plan.ok, false, 'con Q como unico panel libre, no hay a quien repartir')
+  Object.assign(q, { activeRuntime: 'openai-chat', activeChatId: Q_CHAT_ID, activeWorkspace: temp, turnInFlight: false, provider, model, visiblePanelId: 'panel-q' })
+  const plan = draftParallelPlan(Q_CHAT_ID, { subtasks: ['una sub-tarea'] })
+  assert.deepEqual(plan, { ok: false, error: 'Q no reparte sub-tareas del taller.' })
   q.activeRuntime = null
   q.visiblePanelId = null
 })
