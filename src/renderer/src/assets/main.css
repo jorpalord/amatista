@@ -2327,6 +2327,15 @@ body,
 .mascot-q-bubble:hover { background: #7d52e6; }
 .mascot-q-bubble.active { background: #3a2a63; color: #d9c8ff; }
 .mascot-q-bubble:focus-visible { outline: 2px solid #e6dcff; outline-offset: 2px; }
+/* VZ5: el indicador de "oye Q", con la mascota (un clic lo apaga). */
+.wake-indicator { position: absolute; bottom: 4px; left: 50%; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border: 1px solid #4b3d73; border-radius: 10px; background: rgba(29,27,34,.92); color: #d9c8ff; font-size: 11px; white-space: nowrap; cursor: pointer; pointer-events: auto; }
+.wake-indicator:hover { border-color: #b796ff; }
+.wake-indicator:focus-visible { outline: 2px solid #e6dcff; outline-offset: 2px; }
+.wake-dot { width: 7px; height: 7px; border-radius: 50%; background: #8a8a8a; flex-shrink: 0; }
+.wake-listening .wake-dot { background: #5fd38a; animation: mic-live-pulse 1.6s ease-in-out infinite; }
+.wake-loading .wake-dot { background: #ffb54a; }
+.wake-error { color: #ffb4b4; border-color: #7a3a3a; }
+.wake-error .wake-dot { background: #ff6b6b; }
 .q-drawer { position: fixed; right: 16px; bottom: 176px; z-index: 30; width: min(470px, calc(100vw - 32px)); height: min(660px, calc(100vh - 196px)); display: flex; flex-direction: column; background: #1d1b22; border: 1px solid #4b3d73; border-radius: 16px; box-shadow: 0 24px 70px rgba(0,0,0,.5); overflow: hidden; }
 .q-drawer-header { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid #332b4a; background: #241f30; }
 .q-drawer-title { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }

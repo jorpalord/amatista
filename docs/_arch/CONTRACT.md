@@ -8103,6 +8103,86 @@ Archivos: `src/shared/voice-conversation.ts`, `src/main/voice-summary.ts`, `src/
 
 Archivos: `src/renderer/src/App.tsx`, `src/renderer/src/VoiceConversation.tsx`, `src/renderer/src/CubeLayout.tsx`, `src/shared/spatial-layout.ts`, `src/shared/voice-conversation.ts`, `src/renderer/src/assets/main.css`, `tests/regression/voice-navigation.test.ts` (nuevo).
 
+### VZ5 — «Oye Q»: Q escucha siempre y se despierta con su nombre
+
+Pedido del usuario (2026-11-24): "que escuche siempre y se despierte con «oye Q»". Decisiones: detector Vosk con el modelo chico en español; escucha con Amatista abierta (también minimizada), apagado por defecto, con indicador y clic para apagar, nunca con la PC bloqueada; al despertar, aviso, globo de Q y la conversación de VZ2, que termina con «salir» o a los 45 s sin actividad; descarga del modelo autorizada.
+
+**Contrato:**
+- **Tipos** (`src/shared/types.ts`): `VoiceSettings.wakeWord?: boolean` (apagado si falta); `VoiceStatus` suma `wakeInstalled: boolean` y `wakeSizeBytes: number`.
+- **Reglas puras** (`src/shared/voice-wake.ts`):
+  - `WAKE_TOKENS = ['q', 'qu', 'cu', 'ku', 'kiu', 'co', 'ceu']` (cómo escribe el modelo la Q), `WAKE_COOLDOWN_MS = 4000`, `WAKE_IDLE_END_MS = 45_000`.
+  - `matchesWake(text, kind: 'final' | 'partial'): boolean`: normaliza (sin tildes, minúsculas, solo letras y números) y busca «oye» seguido de un `WAKE_TOKENS`. En un parcial cuenta solo si hay otra palabra después de la Q.
+  - `SpeechGate(sampleRate, { threshold = SILENCE_RMS, prerollMs = 400, hangoverMs = 900 })`, `push(frame): GateOutput { frames, opened, closed }` y `reset()`. Cerrada, guarda solo el margen de antes. Al abrirse, devuelve `opened: true` una sola vez y manda primero ese margen. Al cerrarse, devuelve `closed: true` una sola vez y ningún tramo.
+  - **Segunda opinión:** `isLoneOye(text)` (un final que es «oye» y nada más), `confirmsWake(text)` («oye q» de la gramática), `WAKE_GRAMMAR = ['oye q', 'oye', '[unk]']`, `WAKE_CHECK_MS = 2000`. `UtteranceBuffer(sampleRate, maxMs = MAX_UTTERANCE_MS = 6000)`: `push(GateOutput)` empieza de nuevo con `opened` y guarda hasta el tope; `snapshot()` devuelve una copia de la lista.
+- **Main** (`src/main/voice-wake.ts`):
+  - `VOSK_MODEL`: `vosk-model-small-es-0.42.zip` de `https://alphacephei.com/vosk/models/`, SHA-256 `09b23988…c6511f`, 39 817 833 bytes.
+  - `installWakeModel({ dir?, model?, folder?, onProgress?, signal? })`:
+    1. `downloadVerified` (SHA-256 y tamaño; la de VZ1);
+    2. extrae el zip en una carpeta temporal;
+    3. exige `am/final.mdl` y `conf/model.conf`;
+    4. arma `vosk-model-small-es-0.42.tar.gz` con `tar.exe -czf`, con las entradas de las carpetas;
+    5. escribe el manifiesto `installed.json` `{ model: { sha256, archive, archiveBytes } }`.
+
+    Los temporales se borran en `finally`.
+  - `wakeInstallState(dir?, model?)` da instalado solo si el manifiesto tiene el SHA-256 de `model`, el archivo existe y mide `archiveBytes`. `uninstallWakeModel(dir?)`.
+  - **Protocolo** `amatista-voice`: privilegiado (`standard`, `secure`, `supportFetchAPI`, `corsEnabled`), registrado antes de `ready` (`registerWakeProtocolScheme`) y servido con `protocol.handle` (`serveWakeModel`). `wakeProtocolResponse(url, method, dir?)`:
+    - solo GET de `amatista-voice://wake/model/<archivo>` con el modelo instalado;
+    - lo manda por stream, con `Access-Control-Allow-Origin: *`, porque el worker del detector lo pide desde otro origen;
+    - todo lo demás, 404.
+  - **IPC** (`ipc-voice.ts`, solo la ventana principal):
+    - `voice:wakeInstall` comparte el lugar de una instalación en curso con VZ1 y su progreso, `voice:installProgress`;
+    - `voice:wakeUninstall`;
+    - `voice:screenLocked` → `boolean`;
+    - `voice:wakeBackground(active)` → `event.sender.setBackgroundThrottling(active !== true)`: con «oye Q» prendido, la ventana minimizada no frena sus temporizadores;
+    - el evento `voice:screenLock { locked }` sale de `powerMonitor` `lock-screen` y `unlock-screen` (`watchScreenLock`).
+  - **Preload:** `voiceWakeInstall`, `voiceWakeUninstall`, `voiceScreenLocked`, `voiceWakeBackground`, `onVoiceScreenLock`.
+- **Ventana** (`src/renderer/src/WakeWord.tsx`):
+  - `useWakeWord({ enabled, paused, onWake }): WakeView { phase: 'off' | 'loading' | 'listening' | 'paused' | 'error', notice }`:
+    - carga el modelo una vez (`loadModel`, chunk aparte) y lo descarga al apagarse;
+    - crea un `KaldiRecognizer(16000)` libre, sin gramática;
+    - el micrófono va por `openMicrophone` → `resampleTo16k` → `SpeechGate` → `acceptWaveformFloat`;
+    - con `closed`, llama a `retrieveFinalResult()`;
+    - los resultados parciales y finales pasan por `matchesWake` y por el `WAKE_COOLDOWN_MS` antes de llamar a `onWake`;
+    - un final `isLoneOye` pide la segunda opinión. La última frase (`UtteranceBuffer`) va a un `KaldiRecognizer(16000, WAKE_GRAMMAR)` nuevo, uno por vez, que se quita al terminar. Despierta solo si `confirmsWake`, y si no llega respuesta en `WAKE_CHECK_MS`, no despierta;
+    - con `enabled`, llama a `voiceWakeBackground(true)`, y a `false` al apagarse;
+    - con `paused`, cierra el micrófono y deja el modelo cargado.
+  - `playWakeChime()` y `WakeIndicator({ view, onMute })`.
+- **El detector:** vosk-browser 0.0.8, en `src/renderer/src/vendor/vosk-browser/`, parcheado con `scripts/patch-vosk-browser.py`. Su worker extrae el modelo en MEMFS en vez de IDBFS. Los SHA-256 del original y del parcheado están en `NOTICE.md`.
+- **`App`:**
+  - `enabled = settings.voice.wakeWord === true && wakeInstalled`;
+  - `paused = conversation.active || dictationActive || screenLocked`. `useAnyDictationActive()` (`Voice.tsx`) cuenta los dictados en curso de toda la ventana;
+  - `onWake`: el aviso, `openQ('chat')`, `setVoiceMode('q')` y prender la conversación;
+  - una conversación que empezó con «oye Q» termina sola (`stop('Q vuelve a esperar «oye Q».')`) cuando pasan `WAKE_IDLE_END_MS` sin actividad. Activa quiere decir que no está escuchando, o que lee, o que Q tiene un turno;
+  - `muteWake` guarda `voice.wakeWord = false`.
+- **Invariantes:**
+  - **Apagado por defecto.** Escucha solo con la preferencia prendida y el detector instalado, y con un indicador siempre visible mientras está prendido.
+  - **Un solo micrófono a la vez.** Con una conversación o un dictado en curso, o con la PC bloqueada, el de «oye Q» está cerrado.
+  - **El audio no sale de la PC ni se guarda**, y lo reconocido tampoco. A main no le llega audio del detector. La última frase vive en memoria hasta la siguiente, solo para la segunda opinión. Lo único que sale a internet es la descarga del modelo, verificada y aprobada en su diálogo.
+  - **La gramática sola nunca despierta:** solo decide entre «oye» y «oye q» para una frase que el reconocimiento libre escribió «oye».
+  - **Despertar no aprueba ni manda nada por sí mismo.** Abre Q y la conversación de VZ2, con sus reglas.
+  - **El protocolo sirve solo el modelo instalado, en su ruta.**
+
+**Verificación:**
+- `tests/regression/voice-wake.test.ts`: 9 pruebas y **20 mutaciones**, todas detectadas.
+- **9 mutaciones del lado de la ventana**, todas detectadas en la app real, cada una por su razón.
+- App real con el modelo real de Vosk y frases de voces de Windows por un micrófono sintético (almacenamiento aislado, sin acceso a cuentas): **15/15** en 4 de 5 corridas.
+  - Siete frases parecidas no despiertan; «oye Q» despierta en ~1,7 s; la segunda opinión rescata la Q perdida y rechaza «¡oye!».
+  - Minimizada, sin freno de temporizadores, despierta y conversa sin restaurar la ventana.
+  - La corrida que falló encontró la ventana restaurada al leerse la respuesta. La causa no se identificó y no se repitió.
+- No-regresión con el build final: VZ3 18/18, VZ2 36/36, VZ1 34/34, Q1 31/31 y Q2 20/20. Suite **473/473 en 4 de 6 corridas**. En las otras 2 no falló ningún test: en una, `remote-panic.test.js` terminó sin salida y sus 7 tests no corrieron; en la otra, el runner se cayó con `EPERM` al borrar el storage temporal de un archivo. Solos, `remote-panic` y `voice-wake` pasan 5 de 5 y su storage se borra bien. Es del runner con la suite en paralelo (queda en PENDING).
+- Medición del detector por el mismo camino que la app: con la segunda opinión, 12 de 12 por variante de «oye Q» con pausa y 0 falsos en 156 frases parecidas.
+- Detalle en [VZ5.md](../_experiments/cubic-interface/VZ5.md).
+
+**No verificado:**
+- Una voz humana con un micrófono físico.
+- La PC bloqueada en la práctica.
+- Más de 5 minutos minimizada en la app.
+- La CPU en horas de uso.
+- Los falsos positivos en una conversación real.
+- vosk-browser 0.0.8 es de 2021 y no tiene mantenimiento.
+
+Archivos: `src/shared/voice-wake.ts`, `src/main/voice-wake.ts`, `src/renderer/src/WakeWord.tsx`, `src/renderer/src/vendor/vosk-browser/` (`vosk.js`, `vosk.d.ts`, `NOTICE.md`), `scripts/patch-vosk-browser.py`, `tests/regression/voice-wake.test.ts` (nuevos); `src/main/ipc-voice.ts`, `src/main/index.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/shared/types.ts`, `src/renderer/src/Voice.tsx`, `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`.
+
 ## Fix — el resumen de pasos no cuenta como hecho lo que no se completó (rama experiment/amatista-cubic)
 
 Encontrado en la prueba de VZ2 (2026-11-22) y anterior a la rama. Una escritura **rechazada** por el usuario aparecía como "Editó 1 archivo" en la respuesta, aunque el archivo no existiera.

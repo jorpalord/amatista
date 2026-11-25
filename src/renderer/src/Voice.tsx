@@ -164,6 +164,25 @@ export function claimMic(owner: object): void {
   micClaimListeners.forEach(listener => listener(owner))
 }
 
+// VZ5: cuantos dictados hay en curso. Mientras haya alguno, el microfono de "oye Q" se cierra (WakeWord.tsx).
+let dictationsInCourse = 0
+const dictationListeners = new Set<() => void>()
+
+function markDictation(delta: number): void {
+  dictationsInCourse = Math.max(0, dictationsInCourse + delta)
+  dictationListeners.forEach(listener => listener())
+}
+
+export function useAnyDictationActive(): boolean {
+  return useSyncExternalStore(
+    listener => {
+      dictationListeners.add(listener)
+      return () => dictationListeners.delete(listener)
+    },
+    () => dictationsInCourse > 0
+  )
+}
+
 export function micErrorText(error: unknown): string {
   const name = error instanceof DOMException ? error.name : ''
   if (name === 'NotAllowedError' || name === 'SecurityError') return 'Sin permiso para usar el micrófono (Windows: Configuración > Privacidad > Micrófono).'
@@ -211,6 +230,13 @@ export function useDictation(onText: (text: string) => void, blocked: boolean): 
   onTextRef.current = onText
   const blockedRef = useRef(blocked)
   blockedRef.current = blocked
+  // VZ5: un dictado en curso pone en pausa "oye Q".
+  const dictating = view.phase !== 'idle'
+  useEffect(() => {
+    if (!dictating) return
+    markDictation(1)
+    return () => markDictation(-1)
+  }, [dictating])
 
   const release = useCallback((): void => {
     timers.current.forEach(timer => window.clearInterval(timer))
@@ -598,7 +624,7 @@ export function SpeakButton({ messageId, text, voice }: { messageId: string; tex
 // ---------------------------------------------------------------------------------------------------------------
 // Configuracion > Voz
 
-function useVoiceStatus(): { status: VoiceStatus | null; progress: VoiceInstallProgress | null; refresh: () => void } {
+export function useVoiceStatus(): { status: VoiceStatus | null; progress: VoiceInstallProgress | null; refresh: () => void } {
   const [status, setStatus] = useState<VoiceStatus | null>(null)
   const [progress, setProgress] = useState<VoiceInstallProgress | null>(null)
   const refresh = useCallback((): void => {
@@ -666,6 +692,29 @@ export function VoiceSettingsSection({
     setBusy(false)
     refresh()
     setNotice(result.ok ? 'Dictado local instalado.' : `No se pudo instalar el dictado local: ${result.error ?? 'error desconocido'}`)
+  }
+
+  // VZ5: el detector de "oye Q".
+  async function installWake(): Promise<void> {
+    if (!status) return
+    const confirmText =
+      `Se va a descargar (${megabytes(status.wakeSizeBytes)}), dentro de la carpeta de datos de Amatista:\n\n` +
+      '- vosk-model-small-es-0.42.zip (detector de «oye Q», Vosk, licencia Apache-2.0), de alphacephei.com\n\n' +
+      'Se verifica con su SHA-256; uno distinto se descarta. ¿Descargar?'
+    if (!window.confirm(confirmText)) return
+    setBusy(true)
+    const result = await api().voiceWakeInstall()
+    setBusy(false)
+    refresh()
+    setNotice(result.ok ? 'Detector de «oye Q» instalado: prendelo con la casilla.' : `No se pudo instalar el detector de «oye Q»: ${result.error ?? 'error desconocido'}`)
+  }
+
+  async function uninstallWake(): Promise<void> {
+    if (!window.confirm('Se borra el detector de «oye Q» y se apaga. ¿Seguir?')) return
+    setVoice({ wakeWord: false })
+    const result = await api().voiceWakeUninstall()
+    refresh()
+    setNotice(result.ok ? 'Detector de «oye Q» quitado.' : `No se pudo quitar: ${result.error ?? ''}`)
   }
 
   async function uninstall(): Promise<void> {
@@ -753,6 +802,37 @@ export function VoiceSettingsSection({
               <button disabled={busy} onClick={() => void uninstall()}>Quitar dictado local</button>
             )}
           </>
+        )}
+      </div>
+
+      <h4>«Oye Q»</h4>
+      <p className="settings-hint">
+        Q escucha siempre mientras Amatista está abierta (también minimizada) y se despierta al oír «oye Q»: suena un aviso,
+        se abre su globo y le hablás como en el modo conversación (decí «salir» para terminar; si te quedás callado un rato,
+        vuelve a esperar «oye Q»). Lo detecta un modelo local (Vosk) en esta PC: el audio no sale de la PC ni se guarda. Con
+        la PC bloqueada no escucha. Para entender el pedido usa el dictado local de arriba.
+      </p>
+      <p className="settings-hint voice-wake-state" data-wake-installed={status?.wakeInstalled ? 'true' : 'false'}>
+        {status ? (status.wakeInstalled ? 'Detector instalado.' : 'Detector no instalado.') : 'Consultando…'}
+      </p>
+      <div className="settings-actions-row">
+        <label className="voice-check">
+          <input
+            type="checkbox"
+            className="voice-wake-toggle"
+            checked={voice.wakeWord === true}
+            disabled={!status?.wakeInstalled}
+            onChange={event => setVoice({ wakeWord: event.target.checked })}
+          />
+          Escuchar «oye Q» mientras Amatista está abierta
+        </label>
+        {!(progress && progress.count > 0) && status && !status.wakeInstalled && (
+          <button disabled={busy} onClick={() => void installWake()}>
+            Instalar detector de «oye Q» ({megabytes(status.wakeSizeBytes)})
+          </button>
+        )}
+        {status?.wakeInstalled && (
+          <button disabled={busy} onClick={() => void uninstallWake()}>Quitar detector de «oye Q»</button>
         )}
       </div>
 

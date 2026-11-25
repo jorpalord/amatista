@@ -4,7 +4,7 @@
 // - Un solo dictado a la vez: una transcripcion parcial nunca frena a la final (la final corta la parcial).
 // - El audio llega en memoria, se valida (WAV PCM de 16 bits) y se descarta al terminar: nunca se guarda.
 // - El permiso de microfono de la ventana principal se limita a audio (nunca camara ni pantalla).
-import { ipcMain, session, type IpcMainInvokeEvent, type WebContents } from 'electron'
+import { ipcMain, powerMonitor, session, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import { getMainWindow, settings } from './runtime-state'
 import {
   DEFAULT_WHISPER_MODEL,
@@ -19,6 +19,7 @@ import {
   whisperInstallState
 } from './voice-whisper'
 import { listElevenLabsVoices, synthesizeElevenLabs } from './voice-elevenlabs'
+import { installWakeModel, uninstallWakeModel, VOSK_MODEL, wakeInstallState } from './voice-wake'
 import { summarizeForSpeech } from './voice-summary'
 import type { VoiceSummaryResult } from '../shared/voice-conversation'
 import { isAudioOnlyMediaRequest, MAX_DICTATION_MS, parseWav } from '../shared/voice'
@@ -71,13 +72,33 @@ export function voiceStatus(): VoiceStatus {
     ready: testEngine || (state.engineInstalled && modelInstalled),
     installing,
     ...(testEngine ? { testEngine: true } : {}),
-    elevenlabsConfigured: Boolean(settings.integrations?.elevenlabs?.apiKey?.trim())
+    elevenlabsConfigured: Boolean(settings.integrations?.elevenlabs?.apiKey?.trim()),
+    wakeInstalled: wakeInstallState().installed,
+    wakeSizeBytes: VOSK_MODEL.sizeBytes
   }
+}
+
+/** VZ5: con la PC bloqueada, "oye Q" no escucha. La ventana se entera por aca (y al preguntar). */
+let screenLocked = false
+export function isScreenLocked(): boolean {
+  return screenLocked
 }
 
 function sendToMain(channel: string, payload: unknown): void {
   const main = getMainWindow()
   if (main && !main.isDestroyed()) main.webContents.send(channel, payload)
+}
+
+/** VZ5: avisa a la ventana cuando se bloquea o desbloquea la sesion de Windows (despues de "ready"). */
+export function watchScreenLock(): void {
+  powerMonitor.on('lock-screen', () => {
+    screenLocked = true
+    sendToMain('voice:screenLock', { locked: true })
+  })
+  powerMonitor.on('unlock-screen', () => {
+    screenLocked = false
+    sendToMain('voice:screenLock', { locked: false })
+  })
 }
 
 /** Corta lo que este en curso (al cerrar la app). */
@@ -146,6 +167,59 @@ export function registerVoiceIpc(): void {
       installController = null
       sendToMain('voice:installProgress', null)
     }
+  })
+
+  // VZ5: el detector de "oye Q". Comparte el lugar de "una instalacion a la vez" y el aviso de progreso del dictado.
+  ipcMain.handle('voice:wakeInstall', async (event): Promise<{ ok: boolean; error?: string }> => {
+    assertMainWindow(event)
+    if (installing) return { ok: false, error: 'Ya hay una instalación en curso.' }
+    installController = new AbortController()
+    installing = { file: VOSK_MODEL.name, receivedBytes: 0, totalBytes: VOSK_MODEL.sizeBytes, index: 1, count: 1 }
+    let lastSent = 0
+    try {
+      await installWakeModel({
+        signal: installController.signal,
+        onProgress: progress => {
+          installing = progress
+          const now = Date.now()
+          if (now - lastSent > 200 || progress.receivedBytes === progress.totalBytes) {
+            lastSent = now
+            sendToMain('voice:installProgress', progress)
+          }
+        }
+      })
+      console.log('[voz] detector de "oye Q" instalado')
+      return { ok: true }
+    } catch (error) {
+      const cancelled = installController.signal.aborted
+      console.error('[voz] la instalacion del detector de "oye Q" fallo', cancelled ? '(cancelada)' : error)
+      return { ok: false, error: cancelled ? 'Instalación cancelada.' : error instanceof Error ? error.message : String(error) }
+    } finally {
+      installing = null
+      installController = null
+      sendToMain('voice:installProgress', null)
+    }
+  })
+
+  ipcMain.handle('voice:wakeUninstall', event => {
+    assertMainWindow(event)
+    if (installing) return { ok: false, error: 'Hay una instalación en curso.' }
+    uninstallWakeModel()
+    return { ok: true }
+  })
+
+  ipcMain.handle('voice:screenLocked', event => {
+    assertMainWindow(event)
+    return screenLocked
+  })
+
+  // Mientras "oye Q" esta prendido, la ventana minimizada no frena sus temporizadores: Chromium los limita a uno por
+  // segundo en una pagina oculta y, despues de 5 minutos, a uno por minuto; la cuenta de 2 s de la conversacion
+  // tardaria hasta un minuto. Apagado "oye Q", vuelve el freno de siempre.
+  ipcMain.handle('voice:wakeBackground', (event, active: unknown) => {
+    assertMainWindow(event)
+    event.sender.setBackgroundThrottling(active !== true)
+    return true
   })
 
   ipcMain.handle('voice:cancelInstall', event => {

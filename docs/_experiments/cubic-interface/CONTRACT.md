@@ -1,6 +1,6 @@
 # Contrato propuesto — Interfaz cúbica
 
-Fecha: 2026-11-11. Estado (2026-11-22): **implementado por incrementos, K1 a VZ3**, en la rama `experiment/amatista-cubic`, sin integrar en `master`. El contrato de lo implementado (tipos, canales, invariantes) está en [`docs/_arch/CONTRACT.md`](../../_arch/CONTRACT.md) → "Espacio cúbico (rama experiment/amatista-cubic)". El diseño vigente es [DISENO_V2_PANELES_Y_XR.md](DISENO_V2_PANELES_Y_XR.md): cambia el reparto de caras (D1–D7) y la aceptación (§6). C0–C9 quedan como el contrato de diseño original; qué cumplió cada etapa está en "Estado de implementación", al final.
+Fecha: 2026-11-11. Estado (2026-11-24): **implementado por incrementos, K1 a VZ5**, en la rama `experiment/amatista-cubic`, sin integrar en `master`. El contrato de lo implementado (tipos, canales, invariantes) está en [`docs/_arch/CONTRACT.md`](../../_arch/CONTRACT.md) → "Espacio cúbico (rama experiment/amatista-cubic)". El diseño vigente es [DISENO_V2_PANELES_Y_XR.md](DISENO_V2_PANELES_Y_XR.md): cambia el reparto de caras (D1–D7) y la aceptación (§6). C0–C9 quedan como el contrato de diseño original; qué cumplió cada etapa está en "Estado de implementación", al final.
 
 ## C0 — Alcance y evidencia
 
@@ -143,8 +143,14 @@ Implementado en M1 ([M1.md](M1.md)). Diseño: §4b.
 - La voz no aprueba nada. Cancelar por voz sí, porque es la dirección segura: "detener" usa el mismo mecanismo que el botón Detener (VZ2).
 - En el cubo, se dicta solo en la cara de frente: girar descarta el dictado.
 - Solo la ventana principal usa el micrófono y los canales de voz, y nunca la cámara ni la pantalla.
+- **«Oye Q» (VZ5)** es la única forma de que el micrófono quede abierto sin que el usuario lo haya pedido en ese momento:
+  - está apagado por defecto y se prende en Configuración, con el detector local instalado;
+  - escucha mientras Amatista está abierta, también minimizada, con un indicador siempre visible que lo apaga con un clic;
+  - se cierra mientras hay una conversación o un dictado y con la PC bloqueada;
+  - el detector corre en la PC, y a internet no sale ni el audio ni lo reconocido;
+  - al despertar abre Q y la conversación, con las mismas reglas: no manda ni aprueba nada por sí mismo.
 
-Implementado en VZ1 ([VZ1.md](VZ1.md)), VZ2 ([VZ2.md](VZ2.md)) y VZ3 ([VZ3.md](VZ3.md)). Diseño: §4.1 y §4c.
+Implementado en VZ1 ([VZ1.md](VZ1.md)), VZ2 ([VZ2.md](VZ2.md)), VZ3 ([VZ3.md](VZ3.md)) y VZ5 ([VZ5.md](VZ5.md)). Diseño: §4.1 y §4c.
 
 ## C13 — Q, el asistente personal
 
@@ -187,7 +193,7 @@ Rama `experiment/amatista-cubic`. Cada etapa tiene su doc en esta carpeta; el co
 | C9 · Entrega y revisión | Parcial | todas | La captura original no cambió desde `23e90ec`. Capturas por etapa en `assets/` (`k1-*`, `k2-*`, `k3-*`, `m1-*`, `vz1-*`, `q1-*`, `q2-*`). Falta la revisión con el usuario antes de integrar y la integración con `master` |
 | C10 · Arriba y abajo | Cumplido | K3 | `chat-overview.test.ts` (las 5 del canal en rojo antes; 7 de 7 mutaciones detectadas); app real 30/30 |
 | C11 · Manipulación manual | Cumplido | M1 | `spatial-layout.test.ts` +3; app real 25/25 con mouse por CDP, sin acceso a cuentas, 0 ejecuciones |
-| C12 · Voz | Cumplido en escritorio | VZ1, VZ2, VZ3 | VZ1: `voice.test.ts` (14; 18 mutaciones detectadas); app real 34/34 y 6/6 sin motor, con micrófono, motor y ElevenLabs falsos. VZ2: `voice-conversation.test.ts` (17; 18 mutaciones detectadas); app real 34/34 con micrófono sintético. VZ3: `voice-navigation.test.ts` (7; 9 mutaciones detectadas); app real 18/18 con 3 paneles en el cubo. Falta Whisper real, ElevenLabs real, un micrófono físico y el eco real con parlantes |
+| C12 · Voz | Cumplido en escritorio | VZ1, VZ2, VZ3, VZ5 | VZ1: `voice.test.ts` (14; 18 mutaciones detectadas); app real 34/34 y 6/6 sin motor, con micrófono, motor y ElevenLabs falsos. VZ2: `voice-conversation.test.ts` (17; 18 mutaciones detectadas); app real 34/34 con micrófono sintético. VZ3: `voice-navigation.test.ts` (7; 9 mutaciones detectadas); app real 18/18 con 3 paneles en el cubo. Falta Whisper real, ElevenLabs real, un micrófono físico y el eco real con parlantes. VZ5 («oye Q»): `voice-wake.test.ts` (9; 20 mutaciones detectadas) y 9 mutaciones de la ventana detectadas en la app real; app real 15/15 con el modelo real de Vosk, también minimizada. Falta una voz humana, la PC bloqueada en la práctica y más de 5 minutos minimizada |
 | C13 · Q y su memoria | Cumplido | Q1, VZ2 | `q-memory.test.ts` (14; 21 mutaciones detectadas); servidor MCP por stdio; app real 31/31 con un modelo falso. La compactación del chat de Q con otra conexión se corrigió en VZ2. Falta un modelo real y Claude Code real |
 | C14 · Q delega | Cumplido | Q2 | `q-workshop.test.ts` (6; 14 mutaciones detectadas); app real 20/20 (al panel no le llega la memoria de Q). Falta cancelar a mitad de una delegación y la delegación en el cubo con el panel atrás |
 | V1 · Inicio | Pendiente | — | Ajustado por §6. Hay capturas de K1 (`k1-cubo-frente.png`, `k1-vista-general.png`), sin comparación documentada con la referencia |

@@ -1,0 +1,2 @@
+# VZ5: el detector vendorizado se guarda byte a byte (su SHA-256 esta en NOTICE.md; sin conversion de finales de linea).
+src/renderer/src/vendor/vosk-browser/vosk.js -text

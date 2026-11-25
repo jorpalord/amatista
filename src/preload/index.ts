@@ -458,6 +458,16 @@ const api = {
   voiceInstall: (model?: WhisperModelId): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('voice:install', model),
   voiceCancelInstall: (): Promise<{ ok: boolean }> => ipcRenderer.invoke('voice:cancelInstall'),
   voiceUninstall: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('voice:uninstall'),
+  // VZ5: el detector local de "oye Q" y el aviso de la PC bloqueada.
+  voiceWakeInstall: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('voice:wakeInstall'),
+  voiceWakeUninstall: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('voice:wakeUninstall'),
+  voiceScreenLocked: (): Promise<boolean> => ipcRenderer.invoke('voice:screenLocked'),
+  voiceWakeBackground: (active: boolean): Promise<boolean> => ipcRenderer.invoke('voice:wakeBackground', active),
+  onVoiceScreenLock: (callback: (event: { locked: boolean }) => void) => {
+    const listener = (_event: IpcRendererEvent, data: { locked: boolean }) => callback(data)
+    ipcRenderer.on('voice:screenLock', listener)
+    return () => ipcRenderer.removeListener('voice:screenLock', listener)
+  },
   onVoiceInstallProgress: (callback: (progress: VoiceInstallProgress | null) => void) => {
     const listener = (_event: IpcRendererEvent, data: VoiceInstallProgress | null) => callback(data)
     ipcRenderer.on('voice:installProgress', listener)

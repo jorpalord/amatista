@@ -6,7 +6,7 @@ Fecha: 2026-11-22. Rama `experiment/amatista-cubic`. Diseño: [DISENO_V2_PANELES
 1. Al navegar por voz, **la conversación sigue al panel que queda de frente**; no se corta.
 2. Mirando arriba (tareas), abajo (memoria) o la vista general, **solo valen comandos**: lo demás no se manda a ningún chat.
 3. **Q por voz entra en VZ3:** "pasame con Q" y "volvé al taller".
-4. **"Oye Q" queda para más adelante.** Exige un micrófono que escuche siempre y un detector de palabra clave local que hoy no está instalado.
+4. **"Oye Q" queda para más adelante.** Exige un micrófono que escuche siempre y un detector de palabra clave local que hoy no está instalado. *(Hecho en [VZ5](VZ5.md), 2026-11-24.)*
 
 ## Qué se hizo
 
@@ -93,5 +93,5 @@ Capturas: [siguiente panel](assets/vz3-siguiente-panel.png) · [arriba, solo com
 
 ## Sigue
 
-- **"Oye Q"** (decisión del usuario: más adelante), con su decisión de privacidad y la descarga de un detector local.
+- ~~**"Oye Q"**~~ hecho en [VZ5](VZ5.md) (2026-11-24): detector local Vosk, apagado por defecto, con su descarga aprobada.
 - **VZ4:** voz en visores y lentes por el puente remoto, después de X2.

@@ -22,7 +22,8 @@ import { registerVideoFrameProtocolScheme } from './video-frame-reader'
 import { registerModel3DProtocolScheme } from './model-3d-reader'
 import { waitForProcessTreeKills } from './process-tree'
 import { registerRemoteAccessIpc } from './ipc-remote-access'
-import { installMediaPermissionGuard, registerVoiceIpc, stopVoice } from './ipc-voice'
+import { installMediaPermissionGuard, registerVoiceIpc, stopVoice, watchScreenLock } from './ipc-voice'
+import { registerWakeProtocolScheme, serveWakeModel } from './voice-wake'
 import { registerQIpc } from './ipc-q'
 import { stopRemoteAccess } from './remote-server'
 import { closeChatDatabase } from './chat-store'
@@ -43,6 +44,8 @@ registerVideoFrameProtocolScheme()
 // render_3d_model (F3, mismo motivo/requisito exacto que extract_video_frame arriba): el esquema del protocolo
 // que sirve el shell/bundle de three.js/modelo activo a la ventana oculta debe registrarse antes de "ready".
 registerModel3DProtocolScheme()
+// Voz, VZ5: el protocolo que sirve el modelo del detector de "oye Q" a la ventana (mismo requisito: antes de "ready").
+registerWakeProtocolScheme()
 
 // Infraestructura de aislamiento de Antigravity CLI (docs/_arch/
 // verify_antigravity_cli.md) -- mecanismo GARANTIZADO, corre en cada
@@ -107,6 +110,9 @@ app.whenReady().then(() => {
   }
   // Voz, VZ1: el microfono de la ventana principal se limita a audio (antes de crearla).
   installMediaPermissionGuard()
+  // Voz, VZ5: el modelo de "oye Q" (solo si esta instalado) y el aviso de la PC bloqueada.
+  serveWakeModel()
+  watchScreenLock()
   createAppWindow()
   // Fase Paneles-1: windowRegistry (Fase 22a) se retiro por completo -- la
   // pregunta "hay alguna ventana abierta" ahora se responde con la API

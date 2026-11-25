@@ -339,6 +339,13 @@ interface UniversalAgentApi {
   voiceInstall(model?: WhisperModelId): Promise<{ ok: boolean; error?: string }>
   voiceCancelInstall(): Promise<{ ok: boolean }>
   voiceUninstall(): Promise<{ ok: boolean; error?: string }>
+  /** VZ5: el detector local de "oye Q" (modelo de Vosk) y el aviso de la PC bloqueada. */
+  voiceWakeInstall(): Promise<{ ok: boolean; error?: string }>
+  voiceWakeUninstall(): Promise<{ ok: boolean; error?: string }>
+  voiceScreenLocked(): Promise<boolean>
+  /** VZ5: con "oye Q" prendido, la ventana minimizada no frena sus temporizadores (true); apagado, si (false). */
+  voiceWakeBackground(active: boolean): Promise<boolean>
+  onVoiceScreenLock(callback: (event: { locked: boolean }) => void): () => void
   onVoiceInstallProgress(callback: (progress: VoiceInstallProgress | null) => void): () => void
   voiceTranscribe(wav: Uint8Array, partial: boolean): Promise<VoiceTranscribeResult>
   voiceCancelTranscription(): Promise<{ ok: boolean }>

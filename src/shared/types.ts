@@ -887,6 +887,8 @@ export interface VoiceSettings {
   elevenlabsModelId?: string
   /** Leer en voz alta cada respuesta nueva del chat de frente. Apagado por defecto. */
   autoRead?: boolean
+  /** VZ5: escuchar "oye Q" mientras Amatista esta abierta (detector local). Apagado por defecto. */
+  wakeWord?: boolean
 }
 
 /** Voz, VZ1: estado del dictado local y de la lectura, visto desde main. */
@@ -904,6 +906,9 @@ export interface VoiceStatus {
   /** Motor de prueba activo (AMATISTA_VOICE_TEST_ENGINE): solo en pruebas. */
   testEngine?: boolean
   elevenlabsConfigured: boolean
+  /** VZ5: el detector local de "oye Q" (modelo de Vosk) esta instalado, y cuanto pesa su descarga. */
+  wakeInstalled: boolean
+  wakeSizeBytes: number
 }
 
 export interface VoiceInstallProgress {

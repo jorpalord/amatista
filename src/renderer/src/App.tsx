@@ -30,7 +30,9 @@ import amatistaLogo from './assets/logoamatista.png'
 import { TaskControl } from './TaskPanel'
 import { useCubeView } from './CubeLayout'
 import { MemoryFace, TasksFace } from './CubeFaces'
-import { DictationStatus, MicButton, readAloud, SpeakButton, useDictation, useReader, VoiceSettingsSection } from './Voice'
+import { DictationStatus, MicButton, readAloud, readingSnapshot, SpeakButton, useAnyDictationActive, useDictation, useReader, useVoiceStatus, VoiceSettingsSection } from './Voice'
+import { playWakeChime, useWakeWord, WakeIndicator } from './WakeWord'
+import { WAKE_IDLE_END_MS } from '../../shared/voice-wake'
 import { ConversationButton, ConversationStatus, useConversation, type Conversation, type VoiceTarget } from './VoiceConversation'
 import { voiceTargetPanel, type VoiceNavigation } from '../../shared/voice-conversation'
 import { findQModel, QDrawer, QMemoryView, qModelLabel, QModelPicker } from './QAssistant'
@@ -4786,6 +4788,55 @@ export default function App() {
     setVoiceMode('front')
     if (conversationRef.current.active) conversationRef.current.stop('Cerraste Q: conversación terminada.')
   }, [qOpen, voiceMode])
+
+  // VZ5 (docs/_experiments/cubic-interface/VZ5.md): "oye Q". Escucha mientras Amatista esta abierta, si esta prendido
+  // y el detector instalado; se pausa mientras hay una conversacion o un dictado, o con la PC bloqueada. Al oirlo: un
+  // aviso, el globo de Q y la conversacion por voz con Q. Esa conversacion termina sola si nadie habla por un rato.
+  const { status: voiceInstall } = useVoiceStatus()
+  const dictationActive = useAnyDictationActive()
+  const [screenLocked, setScreenLocked] = useState(false)
+  useEffect(() => {
+    void window.universalAgent.voiceScreenLocked().then(setScreenLocked).catch(() => undefined)
+    return window.universalAgent.onVoiceScreenLock(event => setScreenLocked(event.locked))
+  }, [])
+  /** La conversacion en curso la empezo "oye Q" (y desde cuando no hay actividad). */
+  const wakeSessionRef = useRef<{ lastActivity: number } | null>(null)
+  const wake = useWakeWord({
+    enabled: settings.voice?.wakeWord === true && Boolean(voiceInstall?.wakeInstalled),
+    paused: conversation.active || dictationActive || screenLocked,
+    onWake: () => {
+      playWakeChime()
+      openQ('chat')
+      setVoiceMode('q')
+      wakeSessionRef.current = { lastActivity: Date.now() }
+      if (!conversationRef.current.active) conversationRef.current.toggle()
+    }
+  })
+  const qTurnActiveRef = useRef(false)
+  qTurnActiveRef.current = Boolean(qStatus?.turnActive)
+  useEffect(() => {
+    if (!conversation.active) {
+      wakeSessionRef.current = null
+      return
+    }
+    const timer = window.setInterval(() => {
+      const session = wakeSessionRef.current
+      if (!session) return
+      const busy = conversationRef.current.view.phase !== 'listening' || readingSnapshot().speakingMs !== null || qTurnActiveRef.current
+      if (busy) {
+        session.lastActivity = Date.now()
+        return
+      }
+      if (Date.now() - session.lastActivity >= WAKE_IDLE_END_MS) {
+        wakeSessionRef.current = null
+        conversationRef.current.stop('Q vuelve a esperar «oye Q».')
+      }
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [conversation.active])
+  const muteWake = (): void => {
+    mutateSettings(current => ({ ...current, voice: { ...current.voice, wakeWord: false } }), true)
+  }
   const voiceTargetShown = Boolean(voiceTargetPanelId && voiceTargetsRef.current.has(voiceTargetPanelId))
 
   // Dialogo de aprobacion: en la grilla, el del panel enfocado o, si no tiene, el de cualquier panel (como siempre).
@@ -6416,6 +6467,7 @@ export default function App() {
         >
           Q
         </button>
+        <WakeIndicator view={wake} onMute={muteWake} />
       </div>
 
       {qOpen && (

@@ -59,6 +59,19 @@ La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2,
 - **E5.4 — un workspace que es una subcarpeta del repo:** la medición de Git da rutas relativas a la raíz del repo y las herramientas, relativas al workspace; el mismo archivo podría verse dos veces en la tarjeta de la tarea (en la PC y en el teléfono). Con el workspace en la raíz del repo, una sola vez (corregido en E5.4). No se probó la subcarpeta.
 - **E5.3 — un turno que mandó otro chat (`send_to_window`, `parallel_ask`) sigue sin abrir la vigilancia del panel hasta el primer texto:** el panel de la PC trata como propio desde `run/started` solo el turno del teléfono (`source: 'phone'`), para no cambiar la orquestación. Si se quiere lo mismo para los turnos de otro chat, es un cambio aparte.
 - **VZ3:** el texto exacto que devuelve Whisper real para cada comando (las variantes se cubrieron con texto armado a mano); un micrófono físico; navegar por voz con una aprobación pendiente en otra cara.
+- **VZ5 («oye Q»), sin verificar:**
+  - una voz humana con un micrófono físico (se probó con voces de Windows por un micrófono sintético). Con otra voz o con ruido, el modelo puede escribir la Q de una forma que no esté en `WAKE_TOKENS`;
+  - bloquear la PC durante la prueba;
+  - más de 5 minutos con la ventana minimizada en la app (con «oye Q» prendido se le quita el freno de temporizadores; el de 5 minutos no se midió);
+  - la CPU en horas de uso;
+  - los falsos positivos con televisión u otras personas hablando.
+  - **Dependencia sin mantenimiento:** vosk-browser 0.0.8 es de 2021, va copiado y parcheado en `src/renderer/src/vendor/vosk-browser/`.
+  - **Para usarlo en la PC del usuario** hay que instalar las dos cosas en Configuración > Voz: el dictado local (Whisper, para entender el pedido) y el detector de «oye Q». Después se marca la casilla.
+- **Encontrado en la verificación de VZ5, anterior a la rama, abierto:** el runner de la suite (`tests/regression/_support/run.cjs`) falla a veces con los 65 archivos en paralelo sin que falle ningún test. En 2 de 6 corridas pasó esto:
+  - un archivo terminó sin salida (`remote-panic.test.js`, 7 tests sin correr);
+  - el runner se cayó con `EPERM` al borrar el storage temporal de un archivo (`rmSync` sin reintentos).
+
+  Solos, pasan 5 de 5. Propuesta: borrar con `maxRetries`, y reintentar una vez un archivo que termine sin salida.
 - **Encontrado en la prueba de VZ2, anterior a la rama, resuelto:** la etiqueta de pasos de una respuesta contaba cada `write_file` como "editó 1 archivo", aunque la escritura se hubiera rechazado y el archivo no existiera. Ahora lo que no se completó se dice aparte ("1 archivo no se editó"). Ver CONTRACT.md, "Fix — el resumen de pasos no cuenta como hecho lo que no se completó".
 - **Aceptación del experimento** (V1 a V11, ver el estado de implementación de `docs/_experiments/cubic-interface/CONTRACT.md`): siguen pendientes V1 (comparación con la referencia), V4 (turno real mientras se gira), V7 (vista nativa real) y V10 (ventanas chicas); V3 está a medias (falta con 1 panel y al volver de "Ampliar").
 
@@ -70,7 +83,7 @@ La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2,
 
 **Lo que sigue (DISENO_V2 §5):**
 - **K5:** desarrollo (editor, diff, terminal). Fuera del primer alcance (D7); prueba a definir.
-- **"Oye Q"** (decisión del usuario, 2026-11-22: más adelante): hablarle a Q sin prender nada. Exige un micrófono que escuche siempre y un detector de palabra clave local que hoy no está instalado; necesita su propia decisión de privacidad y una descarga autorizada.
+- ~~**"Oye Q"**~~ **Hecho (2026-11-24, VZ5):** Q escucha con Amatista abierta (también minimizada) y se despierta con «oye Q». Usa un detector local (Vosk, modelo chico en español), apagado por defecto, con su descarga aprobada en un diálogo. Ver `docs/_experiments/cubic-interface/VZ5.md`.
 - **VZ4:** voz en visores y lentes por el puente remoto, después de X2, con las mismas reglas que E5. **Bloqueado (2026-11-22):** X2 necesita X1 (pruebas con un visor real; el usuario todavía no tiene uno), E5.1 (teléfono físico, guía lista) y E5.2 (hecho). Mandar por voz desde el visor necesitaba además E5.3: **hecho** (2026-11-23). El usuario eligió seguir la cadena del puente.
 - **X1:** investigación XR (WebXR en Electron, navegadores de los visores, lentes como monitor): un informe con pruebas reales, sin promesas.
 - **X2:** cliente XR mínimo **de solo lectura** sobre el puente remoto; necesita E5.1 y E5.2 (E5.2 hecho).
