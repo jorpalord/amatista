@@ -80,6 +80,7 @@ La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2,
 - **Instalar el dictado local real (VZ1):** con el permiso del usuario, descargar el motor y el modelo y probar con su micrófono.
 - **K0, documentación:** `SPEC.md` y el `CONTRACT.md` del experimento llevan una nota de estado que remite al diseño v2 (2026-11-22), pero la tabla de caras de `SPEC.md` sigue describiendo el mockup (01 Conversaciones, 02 Desarrollo, 03 Tareas…). Reescribirla es opcional.
 - **Integrar con `master`:** revisarlo con el usuario y contrastarlo con los contratos vigentes antes de integrar (C9 del experimento).
+- **Banco de pruebas** (pedido del usuario, 2026-11-25): un laboratorio que Amatista maneja, con una VM descartable, para instalar programas y hacer ingeniería inversa. [`PLAN.md`](../_experiments/banco-de-pruebas/PLAN.md), con las 8 decisiones tomadas. **L0 hecho** ([`L0.md`](../_experiments/banco-de-pruebas/L0.md)): VirtualBox mínimo, la VM sin red, activada (vence el 23/2/2027), snapshot `limpio` y verificación 17/17. Con VBS en la PC, VirtualBox corre sobre el hipervisor de Windows y la VM solo es estable con **1 núcleo**. Sigue L1.
 
 **Lo que sigue (DISENO_V2 §5):**
 - **K5:** desarrollo (editor, diff, terminal). Fuera del primer alcance (D7); prueba a definir.
