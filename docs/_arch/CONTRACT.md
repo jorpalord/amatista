@@ -7983,6 +7983,27 @@ Archivos (commit `3b97046`): `src/shared/q-assistant.ts`, `src/main/q-memory.ts`
 
 Archivos (commit "Espacio cubico Q2: Q delega al taller"): `src/main/q-assistant.ts`, `src/main/cross-window-messaging.ts`, `src/main/ipc-agent.ts`, `src/main/tool-registry.ts`, `src/main/chat-store.ts`, `src/main/cli-agent-runtime.ts`, `src/main/mcp-q-server.ts`, `src/shared/q-assistant.ts`, `src/shared/types.ts`, `src/shared/agent-event-text.ts`, `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`, `tests/regression/q-workshop.test.ts` (nuevo), `tests/regression/q-memory.test.ts`.
 
+### Banco de pruebas L5 — un segundo chat reservado: el analista del laboratorio
+
+Detalle: `docs/_experiments/banco-de-pruebas/L5.md`.
+
+- **Identidad** (`src/shared/lab-assistant.ts`):
+  - `LAB_CHAT_ID = 'amatista-lab-chat'`, `LAB_PANEL_ID = 'panel-lab'`, `isLabChat`;
+  - `isReservedChat` (Q o el analista);
+  - `assistantRole: 'q' | 'lab'` en el ejecutor y en los dos runtimes.
+- **Lo que comparte con Q** (`isReservedChat`):
+  - no es destino (`findChatSessionByTitle`, `list_windows`, `q_delegar`, `delegateFromQ`) ni es principal;
+  - no reparte (`parallel_ask`);
+  - su compactación usa solo su propia conexión;
+  - el resumen de voz da `private`;
+  - no aparece en la barra lateral.
+- **Lo que NO comparte con Q: el teléfono.** El analista no existe para el control remoto (`isLabChat` en `remote-server.ts` y `remote-observers.ts`). **Q sí** se ve y se usa desde el teléfono, por decisión del usuario (2026-11-26). Una prueba lo fija.
+- **Catálogo y ejecución:** solo `lab_estado`, `lab_informes`, `lab_informe`, `lab_estatico` y `lab_ejecutar`, comprobado al ejecutar en los dos sentidos.
+  - Por Claude Code: el servidor `amatista-lab` (`out/main/mcp-lab-server.cjs`), con `--strict-mcp-config`, `--allowedTools` exacto y las herramientas del CLI bloqueadas.
+  - El pipe (`labTool`) atiende solo al chat del analista con su sesión viva.
+- **Regla 6 del banco de pruebas:** lo que sale de una muestra le llega envuelto como dato no confiable (`wrapUntrustedLabData`), con tope y sin que la muestra pueda cerrar la marca.
+- **Ejecutar** usa el mismo diálogo nativo que la pantalla (`confirmExecution`). Ni «confiar» ni el teléfono lo cubren.
+
 ### VZ2 — Modo conversación por voz
 
 **Contrato:**

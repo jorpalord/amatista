@@ -11,6 +11,7 @@
 import { randomUUID } from 'node:crypto'
 import { findChatSessionByPanelAlias, findChatSessionByTitle, getChatSessionMeta, getChatTitle, saveChatMessage } from './chat-store'
 import { isQChat, Q_CHAT_ID } from '../shared/q-assistant'
+import { isLabChat } from '../shared/lab-assistant'
 import { cancelSessionTurn, getSession, sendToChatWindow, sendToShell, sessionRegistry, waitForChatVisible } from './runtime-state'
 import { runTurnForWindow, type RunTurnPayload } from './ipc-agent'
 import type { CrossWindowMeta, ProviderType } from '../shared/types'
@@ -304,6 +305,7 @@ export async function delegateFromQ(params: { destinationChatId: string; message
   if (!isQChat(originSession.activeChatId)) return { ok: false, error: 'Q no esta conectado.' }
   if (originSession.turnAbortSignal?.signal.aborted) return { ok: false, error: CANCELLED_BEFORE_DISPATCH }
   if (isQChat(params.destinationChatId)) return { ok: false, error: 'Q no se delega a si mismo.' }
+  if (isLabChat(params.destinationChatId)) return { ok: false, error: 'El analista del laboratorio no recibe pedidos de otros chats.' }
   const match = getChatSessionMeta(params.destinationChatId)
   if (!match) return { ok: false, error: 'Ese chat del taller ya no existe.' }
   const result = await dispatchToChat(Q_CHAT_ID, match, match.title, params.message, `Respuesta completa en «${match.title}».`)

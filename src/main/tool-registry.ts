@@ -93,6 +93,8 @@ import type { ApprovePlanResult, DraftPlanResult, RunPlanResult } from './parall
 import type { ApprovalRequestOptions, ChatAttachment, ModelProfile, ProviderProfile, SandboxMode, TodoItem, TodoList } from '../shared/types'
 import { executeQTool, type QWorkshopAccess } from './q-assistant'
 import { Q_TOOL_NAME_SET, type QToolName } from '../shared/q-assistant'
+import { executeLabTool } from './lab-assistant'
+import { LAB_TOOL_NAME_SET, type LabToolName } from '../shared/lab-assistant'
 
 /**
  * Tool "todo_write" (docs/_arch/verify_todo_write_design.md): primera tool
@@ -386,8 +388,9 @@ export interface ExecuteContext {
    * Q1 (docs/_experiments/cubic-interface/Q1.md): 'q' solo en el chat de Q. Las herramientas de memoria de Q solo
    * corren con este rol, y con este rol no corre ninguna otra (falla cerrada en los dos sentidos, comprobado al
    * ejecutar: esconderlas del catalogo no alcanza, igual que canOrchestrate).
+   * Banco de pruebas L5: 'lab' solo en el chat del analista, con la misma regla para las herramientas lab_*.
    */
-  assistantRole?: 'q'
+  assistantRole?: 'q' | 'lab'
   /** Q2: el taller visto desde Q (listar paneles, delegar). Solo en el chat de Q; sin esto, q_ver_taller y q_delegar
    *  fallan cerrado. */
   qWorkshop?: QWorkshopAccess
@@ -2979,6 +2982,14 @@ export class ToolRegistry {
       }
       if (ctx.assistantRole === 'q') {
         return { ok: false, output: `Q no usa herramientas del taller (${name}): solo su memoria personal.` }
+      }
+      // L5: el laboratorio es solo del analista, y el analista no usa nada de la PC.
+      if (LAB_TOOL_NAME_SET.has(name)) {
+        if (ctx.assistantRole !== 'lab') return { ok: false, output: 'Las herramientas del laboratorio son solo del analista del laboratorio.' }
+        return await executeLabTool(name as LabToolName, args, ctx.confirm)
+      }
+      if (ctx.assistantRole === 'lab') {
+        return { ok: false, output: `El analista del laboratorio no usa herramientas de la PC (${name}): solo las del laboratorio.` }
       }
       if (name.startsWith(COMPOSED_TOOL_PREFIX)) {
         return await this.runComposedTool(name.slice(COMPOSED_TOOL_PREFIX.length), args, ctx)

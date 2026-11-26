@@ -10,6 +10,7 @@
 // Anillo con numero de secuencia: se graba SIEMPRE mientras el acceso remoto esta encendido, haya o no un
 // telefono conectado -- asi un turno que corre sin ningun panel ni telefono mirando queda disponible para
 // reanudar con Last-Event-ID (hueco "mensajes no guardados" de F0: los guarda el renderer, no el motor).
+import { isLabChat } from '../shared/lab-assistant'
 import { getChatTitle } from './chat-store'
 import type { StoredChatMessage } from '../shared/types'
 
@@ -150,7 +151,8 @@ function updateActivity(chatId: string, payload: Record<string, unknown>): void 
 /** Unico enganche en el codigo existente (primera linea de sendToChatWindow). Nunca lanza hacia afuera en la
  *  practica (el llamador igual lo envuelve en try/catch): un telefono lento o caido no demora ni rompe un turno. */
 export function fanOutToRemote(chatId: string, channel: string, payload: Record<string, unknown>): void {
-  if (!recording || !REMOTE_CHANNELS.has(channel)) return
+  // Chats reservados (Q y el analista del laboratorio): nada suyo llega al telefono (ni eventos ni actividad).
+  if (!recording || !REMOTE_CHANNELS.has(channel) || isLabChat(chatId)) return
   deliver(record(chatId, channel, projectForRemote(channel, payload)))
   if (channel === 'agent:event') updateActivity(chatId, payload)
 }
@@ -158,7 +160,7 @@ export function fanOutToRemote(chatId: string, channel: string, payload: Record<
 export function startRemoteRecording(seed: Array<{ chatId: string; chatTitle: string; startedAt: number; runId?: string }>): void {
   recording = true
   activity.clear()
-  for (const s of seed) activity.set(s.chatId, { chatTitle: s.chatTitle, startedAt: s.startedAt, ...(s.runId ? { runId: s.runId } : {}) })
+  for (const s of seed) if (!isLabChat(s.chatId)) activity.set(s.chatId, { chatTitle: s.chatTitle, startedAt: s.startedAt, ...(s.runId ? { runId: s.runId } : {}) })
 }
 export function stopRemoteRecording(): void {
   recording = false

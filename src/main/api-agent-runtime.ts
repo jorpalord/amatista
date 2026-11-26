@@ -6,6 +6,7 @@ import type { McpManager } from './mcp-client'
 import { kindFromHttpStatus, RunFailure } from './run-error'
 import type { ChatAttachment, ConversationMessage, ProviderProfile, RuntimeContextEnvelope, SandboxMode } from '../shared/types'
 import { Q_TOOL_DEFINITIONS } from './q-assistant'
+import { LAB_TOOL_DEFINITIONS } from './lab-assistant'
 
 export type ApiAgentKind = 'foundry' | 'gemini-api' | 'anthropic-api' | 'openai-chat'
 
@@ -82,8 +83,8 @@ interface ConfigureOptions {
    *  campos de arriba, este SI cambia a mitad de conexion. */
   planModeActive?: boolean
   /** Q1 (docs/_experiments/cubic-interface/Q1.md): 'q' en el chat de Q. Su catalogo es SOLO su memoria personal
-   *  (ni herramientas del taller, ni MCP, ni recetas). */
-  assistantRole?: 'q'
+   *  (ni herramientas del taller, ni MCP, ni recetas). Banco de pruebas L5: 'lab', SOLO el laboratorio. */
+  assistantRole?: 'q' | 'lab'
 }
 
 export interface ApiAgentResult {
@@ -1284,6 +1285,7 @@ export class ApiAgentRuntime extends EventEmitter {
   private toolCatalog(): ToolDefinition[] {
     // Q1: Q solo ve su memoria. El ejecutor (toolRegistry.execute) lo vuelve a comprobar al ejecutar.
     if (this.config?.assistantRole === 'q') return [...Q_TOOL_DEFINITIONS]
+    if (this.config?.assistantRole === 'lab') return [...LAB_TOOL_DEFINITIONS]
     const excluded = (process.env.AMATISTA_EXCLUDED_TOOLS ?? '')
       .split(',')
       .map(name => name.trim())

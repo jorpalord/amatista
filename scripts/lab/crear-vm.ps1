@@ -79,7 +79,7 @@ try {
   Write-Paso "Creando la VM $($Lab.Vm)..."
   Invoke-VBox -Argumentos @('createvm', "--name=$($Lab.Vm)", '--ostype=Windows11_64', "--basefolder=$($Lab.CarpetaVm)", '--register') | Out-Null
   Invoke-VBox -Argumentos @('modifyvm', $Lab.Vm,
-    "--memory=$($Lab.MemoriaMB)", "--cpus=$($Lab.Nucleos)", "--paravirt-provider=$($Lab.Paravirt)", '--firmware=efi', '--tpm-type=2.0', '--ioapic=on', '--rtc-use-utc=on',
+    "--memory=$($Lab.MemoriaMB)", "--cpus=$($Lab.NucleosInstalacion)", "--paravirt-provider=$($Lab.Paravirt)", '--firmware=efi', '--tpm-type=2.0', '--ioapic=on', '--rtc-use-utc=on',
     '--graphicscontroller=vboxsvga', '--vram=128', '--mouse=ps2', '--keyboard=ps2',
     '--nic1=none', '--nic2=none', '--nic3=none', '--nic4=none',
     '--clipboard-mode=disabled', '--clipboard-file-transfers=disabled', '--drag-and-drop=disabled',
@@ -107,10 +107,29 @@ $p = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Personalization'
 New-Item -Force $p | Out-Null
 Set-ItemProperty $p -Name NoLockScreen -Value 1 -Type DWord
 Set-Service wuauserv -StartupType Disabled -ErrorAction SilentlyContinue
+# L3 (decisiones del usuario, 2026-11-25): esto corre elevado (FirstLogonCommands), la unica vez que no hace falta
+# aprobar un aviso de UAC.
+# - UAC apagado: lo que lanza guestcontrol corre como administrador (Process Monitor carga su driver, Sysmon se
+#   instala). La muestra se ejecuta igual como usuario estandar (runas /trustlevel, en el agente). Toma efecto al
+#   reiniciar (crear-vm.ps1 reinicia despues).
+Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name EnableLUA -Value 0 -Type DWord
 "preparado $(Get-Date -Format o)" | Set-Content C:\lab\registro\preparado.txt
 '@
+  # - D6: el Defender de la VM sigue prendido pero no escanea la carpeta del laboratorio (ahi se descifra y se ejecuta
+  #   la muestra). La proteccion contra alteraciones no deja apagarlo por codigo; si deja manejar exclusiones. Sin envio
+  #   de muestras (y sin red de todas formas).
+  #   Medido en L3: excluir TODO C:\ lo detecta AMSI como Trojan:Win32/MpTamperBulkExcl.H y bloquea el script ENTERO
+  #   (ni las carpetas se creaban). Por eso va en otro proceso, excluye solo C:\lab, y cada paso deja su resultado.
+  $defender = @'
+$defensa = @()
+try { Add-MpPreference -ExclusionPath 'C:\lab' -ErrorAction Stop; $defensa += 'exclusion C:\lab ok' } catch { $defensa += 'exclusion C:\lab fallo: ' + $_.Exception.Message }
+try { Set-MpPreference -SubmitSamplesConsent 2 -ErrorAction Stop; $defensa += 'sin envio de muestras ok' } catch { $defensa += 'envio de muestras: ' + $_.Exception.Message }
+$defensa | Set-Content C:\lab\registro\defender.txt
+'@
   $codificado = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($preparar))
-  $postInstalacion = "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $codificado"
+  $codificadoDefender = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($defender))
+  # Dos procesos encadenados en la misma linea de cmd (& corre el segundo aunque el primero falle).
+  $postInstalacion = "powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $codificado & powershell.exe -NoProfile -ExecutionPolicy Bypass -EncodedCommand $codificadoDefender"
 
   $clave = New-ClaveLab
   Save-ClaveLab $clave
@@ -121,8 +140,24 @@ Set-Service wuauserv -StartupType Disabled -ErrorAction SilentlyContinue
     "--post-install-command=$postInstalacion", '--start-vm=headless') | Out-Null
   $clave = $null
 
+  # Fase WinPE con $Lab.NucleosInstalacion nucleos; al primer reinicio (ResetCounter 1) se apaga y se pasa a $Lab.Nucleos:
+  # con mas de 1 nucleo, el primer arranque de Windows se cuelga sobre el hipervisor de Windows (L0.md).
+  Write-Paso "Fase WinPE con $($Lab.NucleosInstalacion) nucleos: se espera el primer reinicio..."
+  $limite = (Get-Date).AddMinutes($TimeoutInstalacionMin)
+  while ((Get-Date) -lt $limite) {
+    $reinicios = Get-Reinicios
+    if ($null -ne $reinicios -and $reinicios -ge 1) { break }
+    Start-Sleep -Seconds 5
+  }
+  $reinicios = Get-Reinicios
+  if ($null -eq $reinicios -or $reinicios -lt 1) { throw 'La fase WinPE no termino (sin reinicio).' }
+  Write-Paso "Primer reinicio: se apaga, se pasa a $($Lab.Nucleos) nucleo(s) y se arranca otra vez."
+  Invoke-VBox -Argumentos @('controlvm', $Lab.Vm, 'poweroff') -PermitirFalla | Out-Null
+  Wait-VmApagada -TimeoutSeg 60
+  Invoke-VBox -Argumentos @('modifyvm', $Lab.Vm, "--cpus=$($Lab.Nucleos)") | Out-Null
+  Invoke-VBox -Argumentos @('startvm', $Lab.Vm, '--type=headless') | Out-Null
   Write-Paso "Instalando Windows (hasta $TimeoutInstalacionMin min). Se espera a las Guest Additions y al usuario lab..."
-  $version = Wait-Invitado -TimeoutSeg ($TimeoutInstalacionMin * 60) -IntervaloSeg 20
+  $version = Wait-Invitado -TimeoutSeg ($TimeoutInstalacionMin * 60) -IntervaloSeg 20 -Reencender
   Write-Paso "La VM responde: $version"
   $limite = (Get-Date).AddMinutes(10)
   do {

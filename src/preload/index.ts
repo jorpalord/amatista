@@ -26,7 +26,7 @@ import type {
 } from '../shared/types'
 import type { QMemoryItem, QMemoryKind } from '../shared/q-assistant'
 import type { VoiceSummaryResult } from '../shared/voice-conversation'
-import type { LabCycleResult, LabSample, LabStatus } from '../shared/lab'
+import type { LabCycleResult, LabReportRecord, LabReportSummary, LabSample, LabStatus } from '../shared/lab'
 
 type QMemoryResult<T> = { ok: true; value: T } | { ok: false; error: string }
 
@@ -469,7 +469,12 @@ const api = {
   labSamples: (): Promise<LabSample[]> => ipcRenderer.invoke('lab:samples'),
   labImportSample: (): Promise<{ ok: true; sample: LabSample } | { ok: false; error?: string; cancelled?: boolean }> => ipcRenderer.invoke('lab:importSample'),
   labRemoveSample: (sha256: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('lab:removeSample', sha256),
-  labRun: (sha256: string): Promise<LabCycleResult> => ipcRenderer.invoke('lab:run', sha256),
+  labRun: (sha256: string, request?: { ejecutar?: boolean; segundos?: number; redSimulada?: boolean }): Promise<LabCycleResult> => ipcRenderer.invoke('lab:run', sha256, request),
+  labReports: (sha256?: string): Promise<LabReportSummary[]> => ipcRenderer.invoke('lab:reports', sha256),
+  labReport: (id: string): Promise<LabReportRecord | null> => ipcRenderer.invoke('lab:report', id),
+  labScreenshot: (name: string): Promise<string | null> => ipcRenderer.invoke('lab:screenshot', name),
+  labManual: (sha256: string): Promise<{ ok: boolean; error?: string; cancelled?: boolean }> => ipcRenderer.invoke('lab:manual', sha256),
+  labPrepareChat: (providerId?: string, modelId?: string): Promise<{ workspacePath: string }> => ipcRenderer.invoke('lab:prepareChat', { providerId, modelId }),
   onVoiceScreenLock: (callback: (event: { locked: boolean }) => void) => {
     const listener = (_event: IpcRendererEvent, data: { locked: boolean }) => callback(data)
     ipcRenderer.on('voice:screenLock', listener)

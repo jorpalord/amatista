@@ -29,6 +29,9 @@ import {
   type KeyProtector
 } from '../../src/main/lab-quarantine'
 import { LAB_AGENT_PS1 } from '../../src/main/lab-agent'
+import { isValidScreenshot, listLabReports, MAX_SCREENSHOT_BYTES, readLabReport, readLabScreenshot } from '../../src/main/lab-vm'
+import { confirmExecution, confirmManual } from '../../src/main/ipc-lab'
+import { getAppDataSubdir } from '../../src/main/app-paths'
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'amatista-lab-'))
 after(() => fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }))
@@ -167,8 +170,11 @@ function runAgent(dir: string): { informe: Record<string, unknown>; muestra: str
   fs.mkdirSync(toolsDir, { recursive: true })
   const rutas = Object.fromEntries(['capa', 'floss', 'diec', 'lessmsi', '7z', 'sigcheck'].map(k => [k, path.join(toolsDir, `${k}.exe`)]))
   fs.writeFileSync(path.join(toolsDir, 'versiones.json'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(JSON.stringify({ rutas, versiones: { capa: 'capa.exe 10.0.0' } }))]))
+  // L3 ejecuta la muestra: eso NUNCA en la PC. Ninguna orden de prueba lo pide, y si alguna lo pidiera, la prueba falla.
+  const order = JSON.parse(fs.readFileSync(path.join(inDir, 'orden.json'), 'utf8')) as { ejecutar?: unknown }
+  assert.notEqual(order.ejecutar, true, 'una orden de prueba en la PC nunca pide ejecutar la muestra')
   const script = LAB_AGENT_PS1.replace("'C:\\lab\\in'", `'${inDir}'`).replace("'C:\\lab\\out'", `'${outDir}'`)
-    .replace("'C:\\lab\\herramientas'", `'${toolsDir}'`)
+    .replace("'C:\\lab\\herramientas'", `'${toolsDir}'`).replace("'C:\\lab\\ejecutar'", `'${path.join(dir, 'no-se-ejecuta')}'`)
   assert.ok(!script.includes("'C:\\lab\\"), 'se reemplazaron todas las rutas de la VM')
   const agent = path.join(dir, 'agente.ps1')
   fs.writeFileSync(agent, script, 'utf8')
@@ -264,18 +270,19 @@ test('L2, seccion estatico: el esquema y sus topes; lo que falta es null; numero
     romper(s2)
     assert.equal(validateLabReport({ ...goodReport(), estatico: s2 }, SHA).ok, false, nombre)
   }
-  assert.equal(validateLabReport({ ...goodReport(), dinamico: { x: 1 } }, SHA).ok, false, 'dinamico todavia no')
+  assert.equal(validateLabReport({ ...goodReport(), dinamico: { x: 1 } }, SHA).ok, false, 'un dinamico sin sus campos se rechaza')
 })
 
-async function agentOnHost(source: string, label: string): Promise<{ informe: Record<string, unknown>; sha: string }> {
+async function agentOnHost(source: string, label: string, extra: Record<string, unknown> = {}): Promise<{ informe: Record<string, unknown>; sha: string; muestra: string }> {
   const qdir = path.join(temp, `q-${label}`)
   const sample = await importSample(source, { dir: qdir, protector: fakeProtector })
   const keys = sampleKeys(sample.sha256, { dir: qdir, protector: fakeProtector })
   const dir = path.join(temp, `agente-${label}`)
   fs.mkdirSync(path.join(dir, 'in'), { recursive: true })
-  fs.writeFileSync(path.join(dir, 'in', 'orden.json'), JSON.stringify({ sha256: sample.sha256, nombre: sample.name, enc: keys.enc.toString('hex'), mac: keys.mac.toString('hex') }))
+  fs.writeFileSync(path.join(dir, 'in', 'orden.json'), JSON.stringify({ sha256: sample.sha256, nombre: sample.name, enc: keys.enc.toString('hex'), mac: keys.mac.toString('hex'), ...extra }))
   fs.copyFileSync(samplePath(sample.sha256, qdir), path.join(dir, 'in', 'muestra.amlab'))
-  return { informe: runAgent(dir).informe, sha: sample.sha256 }
+  const run = runAgent(dir)
+  return { informe: run.informe, sha: sample.sha256, muestra: run.muestra }
 }
 
 test('L2, agente sin herramientas (en la PC): lee el PE de un binario nativo x64 y de uno .NET; cada herramienta ausente queda marcada', async () => {
@@ -314,7 +321,7 @@ test('L2, agente sin herramientas (en la PC): lee el PE de un binario nativo x64
 test('L2, cadenas destacadas (Get-TipoCadena del agente real): cada tipo; sin el ruido medido (versiones de manifiesto, espacios de nombres XML)', () => {
   // La funcion y sus patrones, sacados del texto del agente tal cual.
   const start = LAB_AGENT_PS1.indexOf('$patrones = [ordered]@{')
-  const end = LAB_AGENT_PS1.indexOf('if ($verificada -and $destino) {')
+  const end = LAB_AGENT_PS1.indexOf('if ($verificada -and $destino -and $orden -and $orden.soloDescifrar -eq $true)')
   assert.ok(start > 0 && end > start)
   const cases: Array<[string, string | null]> = [
     ['http://descargas.ejemplo.invalid/actualizar.bin', 'url'],
@@ -341,4 +348,247 @@ test('L2, cadenas destacadas (Get-TipoCadena del agente real): cada tipo; sin el
   const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'tipo.ps1')], { encoding: 'utf8', timeout: 60_000 })
   assert.equal(run.status, 0, run.stderr)
   assert.deepEqual(run.stdout.trim().split(','), cases.map(([, tipo]) => tipo ?? '-'))
+})
+
+function dynamicSection(): Record<string, unknown> {
+  return {
+    ejecutado: true, comoUsuario: 'estandar', segundos: 31, terminoSolo: true, error: null,
+    herramientas: [{ nombre: 'sysmon', version: 'Sysmon 15.22', ok: true, ms: 0, error: null }],
+    procesos: [{ imagen: 'C:\\lab\\ejecutar\\x.exe', lineaComando: '"C:\\lab\\ejecutar\\x.exe"', padre: 'C:\\Windows\\System32\\runas.exe' }],
+    archivos: { creados: ['C:\\Users\\Public\\a.txt'], borrados: [] },
+    registro: [{ clave: 'HKU\\S-1-5-21\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\x', detalle: 'SetValue C:\\a.exe' }],
+    red: [{ destino: '203.0.113.77', puerto: 443, protocolo: 'tcp' }],
+    dns: ['ejemplo.invalid'],
+    persistencia: [{ tipo: 'run', detalle: 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\x = C:\\a.exe' }],
+    procmon: { total: 120, archivo: 80, registro: 30, red: 2, proceso: 8 }
+  }
+}
+
+test('L3, seccion dinamico: el esquema, sus topes y sus tipos; procmon puede faltar', () => {
+  const ok = validateLabReport({ ...goodReport(), dinamico: dynamicSection() }, SHA)
+  assert.ok(ok.ok, ok.ok ? '' : ok.error)
+  assert.equal(ok.report.dinamico!.persistencia[0].tipo, 'run')
+  assert.equal(ok.report.dinamico!.procmon!.total, 120)
+  const sinProcmon = dynamicSection()
+  sinProcmon.procmon = null
+  assert.ok(validateLabReport({ ...goodReport(), dinamico: sinProcmon }, SHA).ok)
+  const many = dynamicSection()
+  many.procesos = Array(80).fill({ imagen: 'x'.repeat(900), lineaComando: '', padre: '' })
+  ;(many.archivos as Record<string, unknown>).creados = Array(500).fill('f')
+  many.dns = Array(300).fill('a.invalid')
+  const capped = validateLabReport({ ...goodReport(), dinamico: many }, SHA)
+  assert.ok(capped.ok)
+  assert.equal(capped.report.dinamico!.procesos.length, 50)
+  assert.equal(capped.report.dinamico!.procesos[0].imagen.length, 300)
+  assert.equal(capped.report.dinamico!.archivos.creados.length, 200)
+  assert.equal(capped.report.dinamico!.dns.length, 100)
+  const bad: Array<[string, (d: Record<string, unknown>) => void]> = [
+    ['comoUsuario desconocido', d => { d.comoUsuario = 'system' }],
+    ['tipo de persistencia desconocido', d => { d.persistencia = [{ tipo: 'driver', detalle: 'x' }] }],
+    ['puerto fuera de rango', d => { d.red = [{ destino: 'a', puerto: 70000, protocolo: 'tcp' }] }],
+    ['segundos de mas', d => { d.segundos = 100000 }],
+    ['ejecutado no booleano', d => { d.ejecutado = 'si' }],
+    ['archivos sin su forma', d => { d.archivos = ['a'] }],
+    ['L4: simulada sin ok booleano', d => { d.simulada = { ok: 'si', error: null, dns: [], http: [], conexiones: [] } }],
+    ['L4: simulada con un puerto fuera de rango', d => { d.simulada = { ok: true, error: null, dns: [], http: [{ metodo: 'GET', host: 'a', ruta: '/', puerto: 99999 }], conexiones: [] } }],
+    ['L4: simulada sin listas', d => { d.simulada = { ok: true, error: null } }]
+  ]
+  for (const [nombre, romper] of bad) {
+    const d = dynamicSection()
+    romper(d)
+    assert.equal(validateLabReport({ ...goodReport(), dinamico: d }, SHA).ok, false, nombre)
+  }
+  // L4: la red simulada valida, con sus topes y sin campos extra; sin red, ausente o null.
+  const conRed = dynamicSection()
+  conRed.simulada = {
+    ok: true, error: null, extra: '<b>',
+    dns: Array(150).fill('A x.invalid'),
+    http: [{ metodo: 'GET', host: null, ruta: '/a', puerto: 80, extra: 1 }],
+    conexiones: [{ destino: '203.0.113.77:80', proceso: 'x.exe (1)' }]
+  }
+  const red = validateLabReport({ ...goodReport(), dinamico: conRed }, SHA)
+  assert.ok(red.ok, red.ok ? '' : red.error)
+  assert.deepEqual(red.report.dinamico!.simulada!.http, [{ metodo: 'GET', host: '', ruta: '/a', puerto: 80 }])
+  assert.equal(red.report.dinamico!.simulada!.dns.length, 100)
+  assert.equal('extra' in red.report.dinamico!.simulada!, false)
+  assert.equal(validateLabReport({ ...goodReport(), dinamico: dynamicSection() }, SHA).ok && ok.report.dinamico!.simulada, null)
+})
+
+test('L3, aprobacion dura: el dialogo muestra la muestra con su SHA-256 y el tiempo; solo un "si" explicito ejecuta', async () => {
+  const sample = { sha256: SHA, name: 'setup.exe', size: 1234, importedAt: '2026-11-25T00:00:00Z' }
+  let shown = { title: '', detail: '' }
+  assert.equal(await confirmExecution(sample, 60, async m => { shown = m; return true }), true)
+  assert.match(shown.title, /setup\.exe/)
+  assert.ok(shown.detail.includes(SHA), 'el SHA-256 completo')
+  assert.match(shown.detail, /60 s/)
+  assert.match(shown.detail, /usuario estandar y sin red/)
+  assert.equal(await confirmExecution(sample, 60, async () => false), false)
+  assert.equal(await confirmExecution(sample, 60, async () => 'si' as unknown as boolean), false, 'solo true aprueba')
+  await confirmExecution(sample, 99999, async m => { shown = m; return false })
+  assert.match(shown.detail, /600 s/, 'el tiempo se corta al maximo')
+  assert.doesNotMatch(shown.detail, /RED SIMULADA/)
+  // L4: prender la red simulada es otra aprobacion dura: el mismo dialogo la dice con todas las letras.
+  assert.equal(await confirmExecution(sample, 60, async m => { shown = m; return true }, true), true)
+  assert.match(shown.title, /con red simulada/)
+  assert.match(shown.detail, /CON RED SIMULADA/)
+  assert.match(shown.detail, /sin salida a tu PC ni a internet/)
+  assert.ok(shown.detail.includes(SHA))
+  assert.equal(await confirmExecution(sample, 60, async () => 'si' as unknown as boolean, true), false, 'solo true aprueba, tambien con red')
+})
+
+test('L6, abrir la VM a mano: aprobacion dura aparte, con el SHA-256; solo un "si" explicito la abre', async () => {
+  const sample = { sha256: SHA, name: 'setup.exe', size: 1234, importedAt: '2026-11-25T00:00:00Z' }
+  let shown = { title: '', detail: '' }
+  assert.equal(await confirmManual(sample, async m => { shown = m; return true }), true)
+  assert.match(shown.title, /setup\.exe/)
+  assert.ok(shown.detail.includes(SHA))
+  assert.match(shown.detail, /sin red/)
+  assert.equal(await confirmManual(sample, async () => false), false)
+  assert.equal(await confirmManual(sample, async () => 1 as unknown as boolean), false, 'solo true aprueba')
+})
+
+test('L6, informes y capturas guardados: se leen solo por id (sin rutas) y el informe se vuelve a validar', () => {
+  const informes = getAppDataSubdir('lab', 'informes')
+  const capturas = getAppDataSubdir('lab', 'capturas')
+  const fecha = '2026-11-25T10-00-00-000Z'
+  const valido = {
+    version: 1, sha256: SHA, fecha: '2026-11-25T10:00:00.000Z', durationMs: 5000, ejecutado: false,
+    capturas: [`${SHA}-${fecha}-01.png`, '../../fuera.png', `${'c'.repeat(64)}-${fecha}-01.png`],
+    report: { version: 1, muestra: { sha256: SHA, nombre: 'a.exe', tamano: 1, verificada: true }, entorno: { windows: 'w', inicio: '2026-11-25T10:00:00Z', fin: '2026-11-25T10:01:00Z' }, estatico: null, dinamico: null, notas: [] }
+  }
+  fs.writeFileSync(path.join(informes, `${SHA}-${fecha}.json`), JSON.stringify(valido))
+  const otra = 'b'.repeat(64)
+  fs.writeFileSync(path.join(informes, `${otra}-${fecha}.json`), JSON.stringify({ ...valido, report: { ...valido.report, muestra: { ...valido.report.muestra, sha256: SHA } } }))
+  fs.writeFileSync(path.join(informes, `${SHA}-2026-11-25T11-00-00-000Z.json`), JSON.stringify({ ...valido, report: { ...valido.report, extra: '<b>', notas: 'no es lista' } }))
+  const rec = readLabReport(`${SHA}-${fecha}.json`)
+  assert.ok(rec)
+  assert.deepEqual(rec.capturas, [`${SHA}-${fecha}-01.png`], 'una captura con ruta, o de otra muestra, se descarta')
+  assert.equal(readLabReport(`${otra}-${fecha}.json`), null, 'un informe que no es de su muestra no se lee')
+  assert.equal(readLabReport(`${SHA}-2026-11-25T11-00-00-000Z.json`), null, 'un informe que no pasa la lista blanca no se lee')
+  assert.equal(readLabReport(`..\\..\\${SHA}-${fecha}.json`), null)
+  assert.equal(readLabReport(`${SHA}-${fecha}.json/../../x.json`), null)
+  // Un id con rutas que, normalizado, llega a un informe VALIDO: lo frena solo la forma del id.
+  assert.equal(readLabReport(`${SHA}-x/../${SHA}-${fecha}.json`), null, 'un id con rutas no se lee aunque llegue a un informe valido')
+  // Solo el sha256 de afuera del registro no coincide con el nombre (el informe de adentro si).
+  fs.writeFileSync(path.join(informes, `${SHA}-2026-11-25T12-00-00-000Z.json`), JSON.stringify({ ...valido, sha256: otra }))
+  assert.equal(readLabReport(`${SHA}-2026-11-25T12-00-00-000Z.json`), null, 'un registro que dice ser de otra muestra no se lee')
+  assert.deepEqual(listLabReports(SHA).map(r => r.id), [`${SHA}-${fecha}.json`])
+  assert.deepEqual(listLabReports(otra), [], 'el informe de A guardado con el nombre de B no aparece como de B')
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32)])
+  fs.writeFileSync(path.join(capturas, `${SHA}-${fecha}-01.png`), png)
+  fs.writeFileSync(path.join(capturas, `${SHA}-${fecha}-02.png`), Buffer.from('MZ no es png, no es png'))
+  assert.match(readLabScreenshot(`${SHA}-${fecha}-01.png`) ?? '', /^data:image\/png;base64,iVBORw0KGgo/)
+  assert.equal(readLabScreenshot(`${SHA}-${fecha}-02.png`), null, 'lo que no es PNG no se muestra')
+  assert.equal(readLabScreenshot(`../${SHA}-${fecha}-01.png`), null)
+  assert.equal(readLabScreenshot('C:\\Windows\\x.png'), null)
+  assert.equal(readLabScreenshot(`${SHA}-x/../${SHA}-${fecha}-01.png`), null, 'un id con rutas no se lee aunque llegue a una captura valida')
+})
+
+test('L6, modo manual (agente real en la PC): solo descifra la muestra; ni analiza ni ejecuta', async () => {
+  const source = makeSample('manual.exe', 'MANUAL')
+  const run = await agentOnHost(source, 'manual', { soloDescifrar: true })
+  assert.ok(fs.readFileSync(path.join(run.muestra, 'manual.exe')).equals(fs.readFileSync(source)), 'la muestra queda descifrada para trabajar a mano')
+  const parsed = validateLabReport(run.informe, run.sha)
+  assert.ok(parsed.ok, parsed.ok ? '' : parsed.error)
+  assert.equal(parsed.report.estatico, null, 'no se analiza')
+  assert.equal(parsed.report.dinamico, null, 'no se ejecuta')
+  assert.ok(parsed.report.notas.some(nota => /modo manual/.test(nota)), JSON.stringify(parsed.report.notas))
+})
+
+test('L3, capturas: solo un PNG (firma) y con tope de tamano', () => {
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(100)])
+  assert.equal(isValidScreenshot(png), true)
+  assert.equal(isValidScreenshot(Buffer.from('MZ' + 'x'.repeat(100))), false, 'un ejecutable no')
+  assert.equal(isValidScreenshot(Buffer.concat([png, Buffer.alloc(MAX_SCREENSHOT_BYTES)])), false, 'tope de tamano')
+  assert.equal(isValidScreenshot(png.subarray(0, 8)), false, 'solo la firma no')
+})
+
+test('L4, registro de FakeNet (Read-FakeNetLog del agente real): DNS, HTTP con su Host, y solo las conexiones de la muestra', () => {
+  const piece = (from: string, to: string): string => {
+    const a = LAB_AGENT_PS1.indexOf(from)
+    const b = LAB_AGENT_PS1.indexOf(to, a)
+    assert.ok(a >= 0 && b > a, from)
+    return LAB_AGENT_PS1.slice(a, b)
+  }
+  const script = [
+    piece('function Limit-Text(', '\n}\n') + '\n}\n',
+    piece('$DLIM = @{', '\n') + '\n',
+    piece('function Read-FakeNetLog(', '\nif ($verificada -and $destino -and $orden -and $orden.ejecutar -eq $true)')
+  ].join('\n')
+  // Formato de las lineas segun el README de FakeNet-NG 3.5 (con su prefijo de fecha).
+  const log = [
+    '11/25/26 04:30:01 PM [          FakeNet] Loaded configuration file: configs\\default.ini',
+    "11/25/26 04:30:05 PM [        DNS Server] Received A request for domain 'descargas.ejemplo.invalid'.",
+    "11/25/26 04:30:05 PM [        DNS Server] Received A request for domain 'descargas.ejemplo.invalid'.",
+    "11/25/26 04:30:06 PM [        DNS Server] Received AAAA request for domain 'otro.ejemplo.invalid'.",
+    '11/25/26 04:30:06 PM [          Diverter] Modifying outbound external TCP request packet:',
+    '11/25/26 04:30:06 PM [          Diverter]   from: 10.66.0.10:49700 -> 203.0.113.77:80',
+    '11/25/26 04:30:06 PM [          Diverter]   to:   10.66.0.10:49700 -> 10.66.0.10:80',
+    '11/25/26 04:30:06 PM [          Diverter]   pid:  4321 name: muestra.exe',
+    '11/25/26 04:30:06 PM [          Diverter] Modifying outbound external UDP request packet:',
+    '11/25/26 04:30:06 PM [          Diverter]   from: 10.66.0.10:50000 -> 1.2.3.4:123',
+    '11/25/26 04:30:06 PM [          Diverter]   to:   10.66.0.10:50000 -> 10.66.0.10:38926',
+    '11/25/26 04:30:06 PM [          Diverter]   pid:  999 name: svchost.exe',
+    // Formato real de FakeNet-NG 3.5 (registro de la VM, L4).
+    '11/25/26 04:30:06 PM [          Diverter] muestra.exe (4321) requested TCP 192.0.2.123:80',
+    '11/25/26 04:30:06 PM [          Diverter] svchost.exe (1904) requested UDP 10.66.0.10:53',
+    '11/25/26 04:30:07 PM [    HTTPListener80] Received a GET request.',
+    '11/25/26 04:30:07 PM [    HTTPListener80] --------------------------------------------------------------------------------',
+    '11/25/26 04:30:07 PM [    HTTPListener80]   GET /actualizar.bin HTTP/1.1',
+    '11/25/26 04:30:07 PM [    HTTPListener80]   Host: descargas.ejemplo.invalid',
+    '11/25/26 04:30:07 PM [    HTTPListener80]   User-Agent: muestra',
+    '11/25/26 04:30:08 PM [   HTTPListener443]   POST /api HTTP/1.1',
+    '11/25/26 04:30:08 PM [   HTTPListener443]   Host: api.ejemplo.invalid'
+  ].join('\r\n')
+  const dir = path.join(temp, 'fakenet')
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'fakenet.log'), log, 'utf8')
+  const run = (pids: string): Record<string, unknown> => {
+    const ps = script + '\n' +
+      `$p = New-Object 'System.Collections.Generic.HashSet[int]'; foreach ($x in @(${pids})) { [void]$p.Add($x) }\n` +
+      `$r = Read-FakeNetLog '${path.join(dir, 'fakenet.log')}' $p\n` +
+      '[Console]::Out.Write(($r | ConvertTo-Json -Depth 5 -Compress))\n'
+    fs.writeFileSync(path.join(dir, 'leer.ps1'), '﻿' + ps, 'utf8')
+    const out = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'leer.ps1')], { encoding: 'utf8', timeout: 60_000 })
+    assert.equal(out.status, 0, out.stderr)
+    return JSON.parse(out.stdout) as Record<string, unknown>
+  }
+  const muestra = run('4321')
+  assert.deepEqual(muestra.dns, ['A descargas.ejemplo.invalid', 'AAAA otro.ejemplo.invalid'], 'sin repetidos')
+  assert.deepEqual(muestra.http, [
+    { metodo: 'GET', host: 'descargas.ejemplo.invalid', ruta: '/actualizar.bin', puerto: 80 },
+    { metodo: 'POST', host: 'api.ejemplo.invalid', ruta: '/api', puerto: 443 }
+  ])
+  assert.deepEqual(muestra.conexiones, [
+    { destino: '203.0.113.77:80', proceso: 'muestra.exe (4321)' },
+    { destino: 'TCP 192.0.2.123:80', proceso: 'muestra.exe (4321)' }
+  ], 'las de svchost no son de la muestra (en los dos formatos)')
+  const todas = run('')
+  assert.equal((todas.conexiones as unknown[]).length, 4, 'sin arbol conocido, todas')
+})
+
+test('L3, arbol de procesos (Get-Arbol del agente real): desde la imagen de la muestra, con sus hijos y nietos; nada mas', () => {
+  const start = LAB_AGENT_PS1.indexOf('function Get-Arbol(')
+  const end = LAB_AGENT_PS1.indexOf('if ($verificada -and $destino -and $orden -and $orden.ejecutar -eq $true)')
+  assert.ok(start > 0 && end > start)
+  const eventos = [
+    { _id: 1, Image: 'C:\\Windows\\System32\\svchost.exe', ProcessGuid: 'g0', ParentProcessGuid: 'g-1', ProcessId: '100' },
+    { _id: 1, Image: 'C:\\lab\\ejecutar\\muestra.exe', ProcessGuid: 'g1', ParentProcessGuid: 'g-runas', ProcessId: '201' },
+    { _id: 1, Image: 'C:\\Windows\\System32\\cmd.exe', ProcessGuid: 'g2', ParentProcessGuid: 'g1', ProcessId: '202' },
+    { _id: 1, Image: 'C:\\Windows\\System32\\conhost.exe', ProcessGuid: 'g3', ParentProcessGuid: 'g2', ProcessId: '203' },
+    { _id: 1, Image: 'C:\\Windows\\System32\\notepad.exe', ProcessGuid: 'g4', ParentProcessGuid: 'g0', ProcessId: '204' },
+    { _id: 11, Image: 'C:\\lab\\ejecutar\\muestra.exe', ProcessGuid: 'g1', TargetFilename: 'C:\\a.txt' }
+  ]
+  const dir = path.join(temp, 'arbol')
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'eventos.json'), JSON.stringify(eventos), 'utf8')
+  const script = LAB_AGENT_PS1.slice(start, end) +
+    `\n$crudo = Get-Content -LiteralPath '${path.join(dir, 'eventos.json')}' -Raw | ConvertFrom-Json\n` +
+    "$ev = @(foreach ($c in $crudo) { $h = @{}; foreach ($p in $c.PSObject.Properties) { $h[$p.Name] = $p.Value }; $h })\n" +
+    "$a = Get-Arbol $ev 'C:\\LAB\\ejecutar\\MUESTRA.EXE'\n" +
+    "[Console]::Out.Write((@($a.guids) | Sort-Object) -join ',')\n[Console]::Out.Write('|')\n[Console]::Out.Write((@($a.pids) | Sort-Object) -join ',')\n"
+  fs.writeFileSync(path.join(dir, 'arbol.ps1'), '\uFEFF' + script, 'utf8')
+  const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'arbol.ps1')], { encoding: 'utf8', timeout: 60_000 })
+  assert.equal(run.status, 0, run.stderr)
+  assert.equal(run.stdout.trim(), 'g1,g2,g3|201,202,203', 'la muestra, su hijo y su nieto (sin mayusculas que importen); ni svchost ni el notepad de otro')
 })

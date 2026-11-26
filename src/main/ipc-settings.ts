@@ -125,7 +125,10 @@ export function registerSettingsIpc(): void {
     voice: 'renderer',
     // Q1: el modelo de Q lo elige solo Configuracion > Q.
     qProviderId: 'renderer',
-    qModelId: 'renderer'
+    qModelId: 'renderer',
+    // L5: el modelo del analista lo elige solo la pantalla Laboratorio.
+    labProviderId: 'renderer',
+    labModelId: 'renderer'
   }
 
   /** Asignacion generica campo por campo -- una funcion aparte (en vez de

@@ -106,6 +106,8 @@ import { AssistantOutputWriter, STOPPED_MARK, codexMessageKey, persistInjectedUs
 import { asRecord, extractAssistantText } from '../shared/agent-event-text'
 import { isQChat, isQRuntimeSupported, type QWorkshopEntry } from '../shared/q-assistant'
 import { ensureQChat, qWorkspaceDir, type QWorkshopAccess } from './q-assistant'
+import { isLabChat, isReservedChat } from '../shared/lab-assistant'
+import { ensureLabChat, labChatWorkspaceDir } from './lab-assistant'
 
 const DEBUG_TOOLS = process.env.AMATISTA_DEBUG_TOOLS === '1'
 
@@ -159,7 +161,7 @@ function qWorkshopAccess(): QWorkshopAccess {
     list: () => {
       const entries: QWorkshopEntry[] = []
       for (const [chatId, session] of sessionRegistry) {
-        if (isQChat(chatId) || !session.visiblePanelId) continue
+        if (isReservedChat(chatId) || !session.visiblePanelId) continue
         const meta = getChatSessionMeta(chatId)
         if (!meta) continue
         entries.push({
@@ -216,6 +218,7 @@ export function buildSessionToolContext(chatId: string, session: SessionRuntimeS
     confirm: (title, detail, options) => requestSessionToolApproval(chatId, title, detail, options),
     hardConfirm: (title, detail) => requestHardToolApproval(chatId, title, detail),
     ...(isQChat(chatId) ? { assistantRole: 'q' as const, qWorkshop: qWorkshopAccess() } : {}),
+    ...(isLabChat(chatId) ? { assistantRole: 'lab' as const } : {}),
     computerUseActive: session.computerUseActive,
     computerUseAbortSignal: session.turnAbortSignal?.signal,
     computerUseBegin: () => beginComputerUseAction(chatId),
@@ -1416,6 +1419,15 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
       ensureQChat(provider.id, model.id)
       payload = { ...payload, workspace: qWorkspaceDir(), sandbox: 'read-only', chatId }
     }
+    // Banco de pruebas L5: el analista del laboratorio, con la misma regla (runtimes controlados herramienta por
+    // herramienta, carpeta vacia, solo lectura) sin importar lo que pida el renderer.
+    if (isLabChat(chatId)) {
+      if (!isQRuntimeSupported(model.runtime)) {
+        throw new Error('El analista del laboratorio necesita un modelo por API o Claude Code (suscripción). Codex, Antigravity y DeepSeek PWA traen herramientas propias que no se pueden limitar al laboratorio.')
+      }
+      ensureLabChat(provider.id, model.id)
+      payload = { ...payload, workspace: labChatWorkspaceDir(), sandbox: 'read-only', chatId }
+    }
 
     if (!options.subtaskOf && countConnectedSessions(chatId) >= MAX_CONCURRENT_SESSIONS) {
       throw new Error(
@@ -1565,6 +1577,7 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
         workspace: toolWorkspace!,
         // Q1: el chat de Q solo corre su memoria (toolRegistry.execute lo comprueba). Q2: y ve el taller.
         ...(isQChat(chatId) ? { assistantRole: 'q' as const, qWorkshop: qWorkshopAccess() } : {}),
+        ...(isLabChat(chatId) ? { assistantRole: 'lab' as const } : {}),
         // Fix real de TOCTOU (docs/_arch/verify_toctou_fix_design.md):
         // mismo chatId ya usado abajo para requestSessionToolApproval()
         // -- identificador real y estable de ESTA sesion, para que
@@ -1809,7 +1822,8 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
         // refleje, mismo criterio ya aceptado para un cambio de
         // proveedor/modelo (ver Fase 22c, disconnectAllPanels()).
         hasWebSearchIntegration: hasTavilyIntegration(settings),
-        ...(isQChat(chatId) ? { assistantRole: 'q' as const } : {})
+        ...(isQChat(chatId) ? { assistantRole: 'q' as const } : {}),
+        ...(isLabChat(chatId) ? { assistantRole: 'lab' as const } : {})
       })
       session.activeRuntime =
         model.runtime === 'foundry'
@@ -1887,7 +1901,8 @@ export async function connectSessionForWindow(chatId: string, payload: ConnectSe
         // arriba -- updateBrowserControlActive() (CliAgentRuntime) lo muta
         // despues en caliente si el usuario togglea sin reconectar.
         browserControlActive: session.browserControlActive,
-        ...(isQChat(chatId) ? { assistantRole: 'q' as const } : {})
+        ...(isQChat(chatId) ? { assistantRole: 'q' as const } : {}),
+        ...(isLabChat(chatId) ? { assistantRole: 'lab' as const } : {})
       })
       session.activeRuntime = kind
     }

@@ -33,7 +33,7 @@ import {
   type StructuredMemory
 } from './chat-store'
 import { CONTEXT_TOKEN_BUDGET, estimateTokens } from '../shared/context-budget'
-import { isQChat } from '../shared/q-assistant'
+import { isReservedChat } from '../shared/lab-assistant'
 import { isApiCapableModel } from '../shared/model-capabilities'
 import type { AppSettings, ModelProfile, ProviderProfile, StoredChatMessage } from '../shared/types'
 
@@ -421,7 +421,8 @@ export async function maybeCompactChatInBackground(params: {
     // VZ2 (hallazgo sobre Q1): el texto del chat de Q puede repetir la memoria personal, que solo le llega al modelo
     // de Q. Su compactacion usa solo esa misma conexion (si sirve para una llamada por API); nunca el modelo barato
     // ni otra conexion del usuario. Por Claude Code (suscripcion), el chat de Q no se compacta.
-    const target = isQChat(params.chatId)
+    // L5: lo mismo para el analista del laboratorio (sus informes no salen a otro modelo).
+    const target = isReservedChat(params.chatId)
       ? ownApiConnection(params.fallbackProvider, params.fallbackModel)
       : resolveCompactionTarget(params.settings, params.fallbackProvider, params.fallbackModel)
     if (!target) {

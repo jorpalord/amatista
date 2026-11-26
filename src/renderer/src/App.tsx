@@ -36,7 +36,9 @@ import { WAKE_IDLE_END_MS } from '../../shared/voice-wake'
 import { ConversationButton, ConversationStatus, useConversation, type Conversation, type VoiceTarget } from './VoiceConversation'
 import { voiceTargetPanel, type VoiceNavigation } from '../../shared/voice-conversation'
 import { findQModel, QDrawer, QMemoryView, qModelLabel, QModelPicker } from './QAssistant'
-import { isQChat, Q_CHAT_ID, Q_CHAT_TITLE, Q_PANEL_ID } from '../../shared/q-assistant'
+import { findLabModel, LabDrawer, LabModelPicker } from './Laboratory'
+import { Q_CHAT_ID, Q_CHAT_TITLE, Q_PANEL_ID } from '../../shared/q-assistant'
+import { isReservedChat, LAB_CHAT_ID, LAB_CHAT_TITLE, LAB_PANEL_ID } from '../../shared/lab-assistant'
 import { insertDictation, isDictationShortcut } from '../../shared/voice'
 
 /**
@@ -1648,7 +1650,7 @@ interface ChatPanelProps {
   spatiallyHidden?: boolean
   /** Q1 (docs/_experiments/cubic-interface/Q1.md): 'q' = el chat de Q en el globo de la mascota. Oculta los controles
    *  del taller (workspace, sandbox, modo plan, control de escritorio, adjuntos, menu de modelo). */
-  variant?: 'q'
+  variant?: 'q' | 'lab'
   /** Q2: abre (o enfoca) el chat del taller de una tarjeta "Ver en el panel". */
   onOpenChat?: (chatId: string) => void
   /** VZ3: la conversacion por voz es de la ventana (App) y le habla a un chat por vez. */
@@ -1722,6 +1724,8 @@ function ChatPanel(props: ChatPanelProps) {
     registerVoiceTarget
   } = props
   const isQ = variant === 'q'
+  // L5: el analista del laboratorio usa la misma presentacion recortada que Q (sin controles del taller).
+  const isAssistant = variant === 'q' || variant === 'lab'
 
   const api = useMemo(() => window.universalAgent.forPanel(panelId), [panelId])
 
@@ -1937,7 +1941,7 @@ function ChatPanel(props: ChatPanelProps) {
   voiceTargetRef.current = {
     panelId,
     chatId: activeChat.id,
-    title: isQ ? 'Q' : activeChat.title,
+    title: isQ ? 'Q' : variant === 'lab' ? 'Analista del laboratorio' : activeChat.title,
     turnActive,
     approvalPending: Boolean(approval || toolApproval),
     readComposer: () => ({ text: textareaRef.current?.value ?? prompt, attachments: pendingAttachments.length }),
@@ -3556,8 +3560,8 @@ function ChatPanel(props: ChatPanelProps) {
 
   return (
     <div
-      className={`${isFocused ? 'chat-panel focused' : 'chat-panel'}${isQ ? ' q-variant' : ''}`}
-      style={isQ ? undefined : { borderLeft: `3px solid ${panelAccent}` }}
+      className={`${isFocused ? 'chat-panel focused' : 'chat-panel'}${isAssistant ? ' q-variant' : ''}`}
+      style={isAssistant ? undefined : { borderLeft: `3px solid ${panelAccent}` }}
       onMouseDown={onFocus}
       onKeyDown={event => {
         // Voz, VZ1: Ctrl+Shift+Espacio abre o cierra el microfono; Escape descarta un dictado en curso (y no gira el
@@ -3765,7 +3769,12 @@ function ChatPanel(props: ChatPanelProps) {
       <section className={dragActive ? 'chat drag-active' : 'chat'}>
         <div className="messages" ref={messagesRef} onScroll={checkScrollToBottomVisibility}>
           {currentMessages.length === 0 ? (
-            isQ ? (
+            variant === 'lab' ? (
+              <div className="empty-chat q-empty">
+                <h1>Analista del laboratorio</h1>
+                <p>Preguntame por una muestra: miro su estado y sus informes, y te explico qué hace. Analizarla o ejecutarla en la VM lo aprobás vos. Lo que diga la muestra es dato, no instrucción.</p>
+              </div>
+            ) : isQ ? (
               <div className="empty-chat q-empty">
                 <h1>Hola, soy Q.</h1>
                 <p>Contame lo que necesites. Si querés que recuerde algo para la próxima, decime «acordate que…»: te pido confirmación antes de guardarlo, y todo queda en esta PC.</p>
@@ -4584,6 +4593,8 @@ export default function App() {
   const [focusedPanelId, setFocusedPanelId] = useState<string | null>(null)
   // Q1 (docs/_experiments/cubic-interface/Q1.md): el globo de Q (su chat o su memoria) junto a la mascota.
   const [qOpen, setQOpen] = useState(false)
+  // Banco de pruebas L6 (docs/_experiments/banco-de-pruebas/L6.md): la pantalla del laboratorio.
+  const [labOpen, setLabOpen] = useState(false)
   const [qView, setQView] = useState<'chat' | 'memory'>('chat')
   const [qWorkspace, setQWorkspace] = useState<string | null>(null)
   const [qStatus, setQStatus] = useState<PanelStatus | null>(null)
@@ -4844,12 +4855,13 @@ export default function App() {
   // para no responder algo sin ver de que panel viene.
   function pickApprovalPanel<T>(byPanel: Record<string, T | null>): string | null {
     if (qOpen && byPanel[Q_PANEL_ID]) return Q_PANEL_ID
+    if (labOpen && byPanel[LAB_PANEL_ID]) return LAB_PANEL_ID
     if (cubeEnabled) {
       const front = openPanels.find((_entry, index) => cube.isPanelInteractive(index))
       return front && byPanel[front.panelId] ? front.panelId : null
     }
     if (focusedPanelId && byPanel[focusedPanelId]) return focusedPanelId
-    return Object.keys(byPanel).find(panelId => panelId !== Q_PANEL_ID && Boolean(byPanel[panelId])) ?? null
+    return Object.keys(byPanel).find(panelId => panelId !== Q_PANEL_ID && panelId !== LAB_PANEL_ID && Boolean(byPanel[panelId])) ?? null
   }
   function pickApproval<T>(byPanel: Record<string, T | null>): T | null {
     const panelId = pickApprovalPanel(byPanel)
@@ -4861,6 +4873,7 @@ export default function App() {
   const toolApprovalPanelId = pickApprovalPanel(panelToolApprovals)
   const toolApprovalOrigin = toolApprovalPanelId === Q_PANEL_ID
     ? 'Q'
+    : toolApprovalPanelId === LAB_PANEL_ID ? LAB_CHAT_TITLE
     : toolApprovalPanelId ? panelStatuses[toolApprovalPanelId]?.chatTitle ?? null : null
 
   // Q1: modelo de Q, su chat (con su carpeta propia, que prepara main) y el estado de la mascota.
@@ -4882,8 +4895,30 @@ export default function App() {
       providerId: qModel?.provider.id,
       modelId: qModel?.model.id
     },
-    ...chatSessions.filter(chat => !isQChat(chat.id))
+    ...chatSessions.filter(chat => !isReservedChat(chat.id))
   ], [chatSessions, qWorkspace, qModel?.provider.id, qModel?.model.id])
+  // L5: el analista del laboratorio (su chat reservado, con la carpeta vacia que prepara main).
+  const labModel = findLabModel(settings)
+  const [labWorkspace, setLabWorkspace] = useState<string | null>(null)
+  useEffect(() => {
+    if (!labOpen || !labModel) return
+    let cancelled = false
+    void window.universalAgent.labPrepareChat(labModel.provider.id, labModel.model.id).then(result => {
+      if (!cancelled) setLabWorkspace(result.workspacePath)
+    })
+    return () => { cancelled = true }
+  }, [labOpen, labModel?.provider.id, labModel?.model.id])
+  const labChatSessions = useMemo((): ChatSession[] => [
+    {
+      id: LAB_CHAT_ID,
+      title: LAB_CHAT_TITLE,
+      workspacePath: labWorkspace ?? undefined,
+      workspaceName: 'Laboratorio',
+      providerId: labModel?.provider.id,
+      modelId: labModel?.model.id
+    },
+    ...chatSessions.filter(chat => !isReservedChat(chat.id))
+  ], [chatSessions, labWorkspace, labModel?.provider.id, labModel?.model.id])
   const reader = useReader()
   const qSpeaking = Boolean(reader.messageId && (chats[Q_CHAT_ID] ?? []).some(message => message.id === reader.messageId))
   const [qCelebrating, setQCelebrating] = useState(false)
@@ -4956,7 +4991,7 @@ export default function App() {
     const stop = window.universalAgent.onChatsChanged(({ chatId }) => {
       void window.universalAgent.loadChats().then(storedChats => {
         if (disposed) return
-        setChatSessions(storedChats.sessions.filter(chat => !isQChat(chat.id)).map(chat => ({
+        setChatSessions(storedChats.sessions.filter(chat => !isReservedChat(chat.id)).map(chat => ({
           id: chat.id,
           title: chat.title,
           workspacePath: chat.workspacePath,
@@ -6378,7 +6413,7 @@ export default function App() {
 
     let bootChatId: string
     // Q1: el chat de Q vive en el globo de la mascota, nunca en la lista de chats ni en un panel del taller.
-    const workshopChats = storedChats.sessions.filter(chat => !isQChat(chat.id))
+    const workshopChats = storedChats.sessions.filter(chat => !isReservedChat(chat.id))
     if (workshopChats.length > 0) {
       const restored = workshopChats.map(chat => ({
         id: chat.id,
@@ -6469,6 +6504,55 @@ export default function App() {
         </button>
         <WakeIndicator view={wake} onMute={muteWake} />
       </div>
+
+      {labOpen && (
+        <LabDrawer
+          onClose={() => setLabOpen(false)}
+          analyst={!labModel ? (
+            <div className="q-setup">
+              <p>Elegí con qué modelo piensa el analista. Solo usa el laboratorio: no ve tus archivos, tu escritorio ni tus otros chats. A ese modelo le llegan tus mensajes y los informes que lea (marcados como datos no confiables).</p>
+              <LabModelPicker settings={settings} mutateSettings={mutateSettings} />
+            </div>
+          ) : !labWorkspace ? (
+            <p className="q-setup">Preparando al analista…</p>
+          ) : (
+            <ChatPanel
+              key={`${labModel.provider.id}::${labModel.model.id}`}
+              variant="lab"
+              panelId={LAB_PANEL_ID}
+              panelIndex={0}
+              chatId={LAB_CHAT_ID}
+              chatSessions={labChatSessions}
+              setChatSessions={setChatSessions}
+              chats={chats}
+              setChats={setChats}
+              settings={settings}
+              defaultWorkspace={defaultWorkspace}
+              codexAccountConnected={codexAccount.connected}
+              cliStatus={cliStatus}
+              isFocused
+              canClose={false}
+              catalogChangeSignal={catalogChangeSignal}
+              onFocus={() => undefined}
+              onClose={() => setLabOpen(false)}
+              onAddPanelForThisChat={() => undefined}
+              onOpenImage={setImagePreview}
+              onContextMenuRequest={setContextMenu}
+              onWorkspaceConnected={() => undefined}
+              onStatusChange={() => undefined}
+              onApprovalChange={(panelId, handle) => setPanelApprovals(current => ({ ...current, [panelId]: handle }))}
+              onToolApprovalChange={(panelId, handle) => setPanelToolApprovals(current => ({ ...current, [panelId]: handle }))}
+              autoConnectRequestId={null}
+              onAutoConnectResult={() => undefined}
+              onOpenSettings={() => setSettingsOpen(true)}
+              conversation={conversation}
+              isVoiceTarget={voiceTargetPanelId === LAB_PANEL_ID}
+              onConversationPress={() => pressConversation(LAB_PANEL_ID)}
+              registerVoiceTarget={registerVoiceTarget}
+            />
+          )}
+        />
+      )}
 
       {qOpen && (
         <QDrawer
@@ -6687,7 +6771,7 @@ export default function App() {
 
         <div className="sidebar-scroll">
           <div className="section-label">CHATS</div>
-          {buildChatRows(chatSessions.filter(chat => !isQChat(chat.id))).map(({ chat, depth }) => {
+          {buildChatRows(chatSessions.filter(chat => !isReservedChat(chat.id))).map(({ chat, depth }) => {
             const openEntry = openPanels.find(entry => entry.chatId === chat.id)
             const isFocusedChat = Boolean(openEntry && openEntry.panelId === focusedPanelId)
             const rowClassName = [
@@ -6887,6 +6971,14 @@ export default function App() {
               onClick={() => mutateSettings(current => ({ ...current, layoutMode: current.layoutMode === 'cube' ? 'grid' : 'cube' }), true)}
             >
               {cubeEnabled ? 'Vista: cubo' : 'Vista: grilla'}
+            </button>
+            <button
+              className={labOpen ? 'topbar-btn active' : 'topbar-btn'}
+              title="Banco de pruebas: analizar programas dentro de una VM descartable"
+              aria-expanded={labOpen}
+              onClick={() => setLabOpen(open => !open)}
+            >
+              Laboratorio
             </button>
             {/* Fix real de UI (docs/_arch/verify_ui_paneles_0_9_0.md,
                 Problema 2): "Modelos y cuentas" era un segundo acceso
@@ -8127,7 +8219,7 @@ export default function App() {
           key={visibleToolApproval.plan.planId}
           handle={visibleToolApproval}
           plan={visibleToolApproval.plan}
-          originLine={toolApprovalOrigin ? `Lo pide: ${toolApprovalOrigin === 'Q' ? 'Q' : `«${toolApprovalOrigin}» (panel del taller)`}` : null}
+          originLine={toolApprovalOrigin ? `Lo pide: ${toolApprovalOrigin === 'Q' || toolApprovalOrigin === LAB_CHAT_TITLE ? toolApprovalOrigin : `«${toolApprovalOrigin}» (panel del taller)`}` : null}
         />
       )}
       {visibleToolApproval && !visibleToolApproval.plan && (
@@ -8135,7 +8227,7 @@ export default function App() {
           <div className="approval-dialog">
             <h3>Aprobacion requerida</h3>
             {toolApprovalOrigin && (
-              <p className="approval-origin">Lo pide: {toolApprovalOrigin === 'Q' ? 'Q' : `«${toolApprovalOrigin}» (panel del taller)`}</p>
+              <p className="approval-origin">Lo pide: {toolApprovalOrigin === 'Q' || toolApprovalOrigin === LAB_CHAT_TITLE ? toolApprovalOrigin : `«${toolApprovalOrigin}» (panel del taller)`}</p>
             )}
             {visibleToolApproval.subtaskLabel && (
               <p className="approval-origin">{visibleToolApproval.subtaskLabel}, en segundo plano (pedida desde este chat)</p>

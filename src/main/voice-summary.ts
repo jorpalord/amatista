@@ -13,10 +13,12 @@ import { listRunsForChat, recordOnStoredRun } from './run-store'
 import { usageFromAuxiliaryCalls } from './usage'
 import { priceUsage } from './price-table'
 import { isQChat } from '../shared/q-assistant'
+import { isLabChat } from '../shared/lab-assistant'
 import { SUMMARY_SYSTEM_PROMPT, summaryRequestText, type VoiceSummaryResult } from '../shared/voice-conversation'
 
 export async function summarizeForSpeech(params: { chatId: string; markdown: string; settings: CompactionSettings }): Promise<VoiceSummaryResult> {
   if (isQChat(params.chatId)) return { ok: false, code: 'private', error: 'El chat de Q no sale a otro modelo.' }
+  if (isLabChat(params.chatId)) return { ok: false, code: 'private', error: 'El chat del analista del laboratorio no sale a otro modelo.' }
   const text = summaryRequestText(params.markdown)
   if (!text) return { ok: false, code: 'empty', error: 'No hay texto para resumir.' }
   const target = resolveConfiguredCompactionModel(params.settings)

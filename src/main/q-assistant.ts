@@ -8,7 +8,6 @@ import { getMemory, QMemoryError, relevantMemories, saveMemory, searchMemories, 
 import type { ConfirmFn, ToolDefinition, ToolExecutionResult } from './tool-registry'
 import {
   formatMemoryForPrompt,
-  isQChat,
   isQMemoryKind,
   MAX_DELEGATION_CHARS,
   MAX_DELEGATION_RESULT_CHARS,
@@ -20,6 +19,7 @@ import {
   type QToolName,
   type QWorkshopEntry
 } from '../shared/q-assistant'
+import { isReservedChat } from '../shared/lab-assistant'
 
 /** Q2: lo que Q puede hacer con el taller. Lo arma ipc-agent.ts solo para el chat de Q (ExecuteContext.qWorkshop). */
 export interface QWorkshopAccess {
@@ -163,11 +163,11 @@ function resolveDestination(raw: string, workshop: QWorkshopAccess): { chatId: s
   const number = /^(?:panel\s*)?(\d{1,2})$/i.exec(text)?.[1]
   if (number) {
     const entry = (lastListing.length > 0 ? lastListing : live).find(item => item.number === Number(number))
-    if (!entry || isQChat(entry.chatId)) return null
+    if (!entry || isReservedChat(entry.chatId)) return null
     return { chatId: entry.chatId, title: entry.title, busy: live.find(item => item.chatId === entry.chatId)?.busy ?? false }
   }
   const match = findChatSessionByTitle(text)
-  if (!match || isQChat(match.id)) return null
+  if (!match || isReservedChat(match.id)) return null
   const open = live.find(item => item.chatId === match.id)
   return { chatId: match.id, title: open?.title ?? text, busy: open?.busy ?? false }
 }

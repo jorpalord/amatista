@@ -22,10 +22,19 @@ $Lab = [ordered]@{
   Usuario    = 'lab'
   Hostname   = 'amatista-lab.lab.local'
   Snapshot   = 'limpio'
+  # L4: internet simulado. "limpio-red" es hijo de "limpio" con la placa en una red INTERNA de VirtualBox (sin DHCP,
+  # sin otras VMs, sin ruta a la PC ni a internet); FakeNet-NG contesta adentro de la VM.
+  SnapshotRed = 'limpio-red'
+  RedSimulada = 'amatista-sim'
+  IpVm       = '10.66.0.10'
+  IpPuerta   = '10.66.0.1'
   MemoriaMB  = 8192
   # 1 nucleo y sin paravirtualizacion: con VBS activo en la PC, VirtualBox corre sobre el hipervisor de Windows (NEM) y
   # con 2 o 4 nucleos la VM se cuelga (en el firmware o en el primer arranque de Windows). Medido en L0 (L0.md).
   Nucleos    = 1
+  # Windows 11 26H2 no se instala con 1 nucleo (el instalador lo exige aunque se saltee el chequeo de CPU): la fase
+  # WinPE corre con 4 y despues del primer reinicio la VM pasa a 1 (crear-vm.ps1). Medido en L3.
+  NucleosInstalacion = 4
   Paravirt   = 'none'
   DiscoMB    = 81920
   # Windows 11 Enterprise de evaluacion 26H2, es-ES (KB5130867, Centro de evaluacion de Microsoft).
@@ -98,6 +107,16 @@ function Get-PropiedadInvitado([string]$Nombre) {
   return $null
 }
 
+<# Cuantas veces se reinicio la VM desde que arranco. Se lee con enumerate: "guestproperty get" no devuelve las
+   propiedades /VirtualBox/VMInfo (medido en L0). #>
+function Get-Reinicios {
+  # El patron de "enumerate" tiene que llevar un comodin: con el nombre exacto, VirtualBox 7.2 contesta "No properties
+  # found" aunque la propiedad exista (medido en L3).
+  $r = Invoke-VBox -Argumentos @('guestproperty', 'enumerate', $Lab.Vm, '/VirtualBox/VMInfo/Reset*') -PermitirFalla
+  if ($r.Out -match "/VirtualBox/VMInfo/ResetCounter\s*=\s*'?(\d+)") { return [int]$Matches[1] }
+  return $null
+}
+
 # ---- la clave del usuario "lab" ----
 
 function New-ClaveLab {
@@ -150,9 +169,15 @@ function Copy-HaciaInvitado([string]$Origen, [string]$Destino) {
 }
 
 <# Espera a que la VM responda a guestcontrol (Guest Additions andando y el usuario "lab" valido). #>
-function Wait-Invitado([int]$TimeoutSeg = 600, [int]$IntervaloSeg = 5) {
+function Wait-Invitado([int]$TimeoutSeg = 600, [int]$IntervaloSeg = 5, [switch]$Reencender) {
   $limite = (Get-Date).AddSeconds($TimeoutSeg)
   while ((Get-Date) -lt $limite) {
+    # -Reencender (instalacion, L3): la evaluacion de Windows sin activar se apaga sola cada hora (wlms.exe, medido) y
+    # las Guest Additions recien instaladas arrancan recien en el inicio siguiente. Si la VM quedo apagada, se prende.
+    if ($Reencender -and (Get-VmEstado) -in 'poweroff', 'aborted') {
+      Write-Paso 'La VM se apago sola (licencia de evaluacion sin activar o fin de la instalacion): se prende otra vez.'
+      Invoke-VBox -Argumentos @('startvm', $Lab.Vm, '--type=headless') | Out-Null
+    }
     if (Get-PropiedadInvitado '/VirtualBox/GuestAdd/Version') {
       $r = Invoke-Invitado -Programa 'C:\Windows\System32\cmd.exe' -Argumentos @('/c', 'ver') -TimeoutMs 30000 -PermitirFalla
       if ($r.Code -eq 0 -and $r.Out -match '\d+\.\d+\.\d+') { return $r.Out.Trim() }
@@ -174,7 +199,7 @@ function Stop-VmLimpia([int]$TimeoutSeg = 300) {
 
 <# Con la VM apagada: la arranca sin ventana, espera el inicio de sesion automatico y reemplaza el snapshot "limpio"
    por uno nuevo con el estado guardado (con NEM el snapshot en vivo tira a Windows; ver L0.md). #>
-function Update-SnapshotLimpio([Parameter(Mandatory)][string]$Descripcion, [int]$EsperaSeg = 120, [int]$Intentos = 3) {
+function Update-SnapshotLimpio([Parameter(Mandatory)][string]$Descripcion, [int]$EsperaSeg = 120, [int]$Intentos = 3, [string]$Nombre = $Lab.Snapshot) {
   for ($intento = 1; $intento -le $Intentos; $intento++) {
     Invoke-VBox -Argumentos @('startvm', $Lab.Vm, '--type=headless') | Out-Null
     Wait-Invitado -TimeoutSeg 900 -IntervaloSeg 10 | Out-Null
@@ -185,31 +210,39 @@ function Update-SnapshotLimpio([Parameter(Mandatory)][string]$Descripcion, [int]
     Write-Paso "Sesion iniciada. Esperando $EsperaSeg s antes del snapshot..."
     Start-Sleep -Seconds $EsperaSeg
     Invoke-VBox -Argumentos @('controlvm', $Lab.Vm, 'savestate') | Out-Null
-    $anterior = $Lab.Snapshot + '-anterior'
-    Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'edit', $Lab.Snapshot, "--name=$anterior") | Out-Null
-    Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'take', $Lab.Snapshot, "--description=$Descripcion") | Out-Null
-    Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'delete', $anterior) | Out-Null
+    # L4: "limpio-red" es hijo de "limpio". Si se rehace "limpio", el "limpio-red" viejo quedaria colgando del anterior
+    # (VirtualBox no borra un snapshot con 2 hijos, medido) y ademas desactualizado: se borra; lo rehace herramientas-l4.
+    if ($Nombre -eq $Lab.Snapshot -and (Get-Snapshots) -contains $Lab.SnapshotRed) {
+      Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'delete', $Lab.SnapshotRed) | Out-Null
+      Write-Paso "Borrado '$($Lab.SnapshotRed)' (dependia del '$Nombre' anterior): rehacerlo con scripts\lab\herramientas-l4.ps1."
+    }
+    # La primera vez (L4, "limpio-red") todavia no existe: se toma sin reemplazar nada.
+    $anterior = $Nombre + '-anterior'
+    $existia = (Get-Snapshots) -contains $Nombre
+    if ($existia) { Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'edit', $Nombre, "--name=$anterior") | Out-Null }
+    Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'take', $Nombre, "--description=$Descripcion") | Out-Null
+    if ($existia) { Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'delete', $anterior) | Out-Null }
     # Un estado guardado puede quedar con guestcontrol roto despues de la primera restauracion (medido en L2: la
     # primera vez anda, las siguientes rechazan toda sesion). Se comprueba con dos restauraciones; si falla, se
     # descarta el estado guardado, se arranca en frio y se toma de nuevo.
-    if (Test-SnapshotLimpio -Ciclos 2) {
-      Write-Paso "Snapshot '$($Lab.Snapshot)' rehecho y comprobado (intento $intento): $Descripcion"
+    if (Test-SnapshotLimpio -Ciclos 2 -Nombre $Nombre) {
+      Write-Paso "Snapshot '$Nombre' rehecho y comprobado (intento $intento): $Descripcion"
       return
     }
     Write-Paso "El snapshot no paso la comprobacion (intento $intento): se descarta el estado guardado y se toma de nuevo."
     if ((Get-VmEstado) -notin 'poweroff', 'aborted', 'saved') { Invoke-VBox -Argumentos @('controlvm', $Lab.Vm, 'poweroff') -PermitirFalla | Out-Null; Wait-VmApagada -TimeoutSeg 60 }
-    Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'restore', $Lab.Snapshot) | Out-Null
+    Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'restore', $Nombre) | Out-Null
     Invoke-VBox -Argumentos @('discardstate', $Lab.Vm) | Out-Null
   }
-  throw "El snapshot '$($Lab.Snapshot)' no paso la comprobacion en $Intentos intentos."
+  throw "El snapshot '$Nombre' no paso la comprobacion en $Intentos intentos."
 }
 
 <# Restaura el snapshot limpio $Ciclos veces y comprueba que guestcontrol responda cada vez (tope 90 s). Lo deja
    restaurado (estado guardado). #>
-function Test-SnapshotLimpio([int]$Ciclos = 2) {
+function Test-SnapshotLimpio([int]$Ciclos = 2, [string]$Nombre = $Lab.Snapshot) {
   for ($c = 1; $c -le $Ciclos; $c++) {
     if ((Get-VmEstado) -notin 'poweroff', 'aborted', 'saved') { Invoke-VBox -Argumentos @('controlvm', $Lab.Vm, 'poweroff') -PermitirFalla | Out-Null; Wait-VmApagada -TimeoutSeg 60 }
-    Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'restore', $Lab.Snapshot) | Out-Null
+    Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'restore', $Nombre) | Out-Null
     Invoke-VBox -Argumentos @('startvm', $Lab.Vm, '--type=headless') | Out-Null
     $limite = (Get-Date).AddSeconds(90)
     $ok = $false
@@ -221,8 +254,14 @@ function Test-SnapshotLimpio([int]$Ciclos = 2) {
     if (-not $ok) { Write-Paso "Comprobacion del snapshot: guestcontrol no respondio en la restauracion $c."; return $false }
   }
   if ((Get-VmEstado) -notin 'poweroff', 'aborted', 'saved') { Invoke-VBox -Argumentos @('controlvm', $Lab.Vm, 'poweroff') -PermitirFalla | Out-Null; Wait-VmApagada -TimeoutSeg 60 }
-  Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'restore', $Lab.Snapshot) | Out-Null
+  Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'restore', $Nombre) | Out-Null
   return $true
+}
+
+<# Los nombres de los snapshots de la VM. #>
+function Get-Snapshots {
+  $r = Invoke-VBox -Argumentos @('snapshot', $Lab.Vm, 'list', '--machinereadable') -PermitirFalla
+  return @(([regex]'(?m)^SnapshotName(?:-[\d-]+)?="([^"]*)"').Matches($r.Out) | ForEach-Object { $_.Groups[1].Value })
 }
 
 <# Vuelve al snapshot limpio y arranca la VM sin ventana, lista para guestcontrol. #>

@@ -93,6 +93,13 @@ function Read-ToolText([string]$archivo) {
 }
 
 $trabajo = Join-Path $salida 'trabajo'
+# Marcas de progreso con la hora, DENTRO de la VM (C:\lab\progreso.txt): no salen nunca de la VM (de ahi sale solo el
+# informe). Sirven para ver desde guestcontrol en que fase esta el agente si un ciclo se cuelga (medido en L4).
+function Write-Progreso([string]$texto) {
+  # Al lado de C:\lab\out (en la VM, C:\lab\progreso.txt); en la prueba de la PC, en su carpeta temporal.
+  try { Add-Content -LiteralPath (Join-Path (Split-Path -Parent $salida) 'progreso.txt') -Value ((Get-Date -Format 'HH:mm:ss') + ' ' + $texto) } catch { }
+}
+Write-Progreso 'agente: inicio'
 $herramientas = New-Object System.Collections.Generic.List[object]
 $versiones = $null
 $rutas = $null
@@ -262,7 +269,10 @@ function Get-TipoCadena([string]$texto) {
   return $null
 }
 
-if ($verificada -and $destino) {
+# L6, modo manual: solo descifrar (el usuario trabaja a mano en la VM); sin analisis.
+if ($verificada -and $destino -and $orden -and $orden.soloDescifrar -eq $true) { $notas.Add('L6: modo manual; la muestra quedo descifrada en C:\lab\in\muestra, sin analizar ni ejecutar') }
+if ($verificada -and $destino -and -not ($orden -and $orden.soloDescifrar -eq $true)) {
+  Write-Progreso 'estatico: inicio'
   # Cada seccion en su propio try: un error en una herramienta (o en leer su salida) no borra lo que dieron las demas.
   function Add-ErrorSeccion([string]$seccion, $err) { $notas.Add('L2: error en ' + $seccion + ': ' + (Limit-Text $err.Exception.Message 300)) }
   New-Item -ItemType Directory -Force $trabajo | Out-Null
@@ -410,6 +420,391 @@ if ($verificada -and $destino) {
   $estatico = [ordered]@{ herramientas = $herramientas.GetRange(0, [Math]::Min($herramientas.Count, $LIM.herramientas)).ToArray(); tipo = $tipo; firma = $firma; pe = $pe; capacidades = $capacidades; cadenas = $cadenas; contenido = $contenido }
   $notas.Add('L2: analisis estatico; la muestra no se ejecuto')
 }
+# ---------------------------------------------------------------------------------------------------------------
+# L3: analisis dinamico SIN RED. Solo si la orden lo pide (la aprobacion dura la hace main antes de mandar la orden).
+# La muestra corre como usuario estandar (runas /trustlevel) en la sesion de escritorio de "lab" (una tarea programada
+# interactiva), con un tope de tiempo; al final se corta todo su arbol de procesos.
+# ---------------------------------------------------------------------------------------------------------------
+$dinamico = $null
+function Get-ToolVersion([string]$k) { if ($versiones -and $versiones.ContainsKey($k)) { return (Limit-Text $versiones[$k] 200) }; return '' }
+$DLIM = @{ procesos = 50; archivos = 200; borrados = 100; registro = 200; red = 100; dns = 100; persistencia = 50; texto = 300; simDns = 100; simHttp = 100; simConexiones = 100 }
+
+function Get-Persistencia {
+  $s = New-Object 'System.Collections.Generic.HashSet[string]'
+  $claves = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce', 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'
+  foreach ($k in $claves) {
+    if (Test-Path $k) { $it = Get-ItemProperty $k; foreach ($pp in $it.PSObject.Properties) { if ($pp.Name -notmatch '^PS(Path|ParentPath|ChildName|Drive|Provider)$') { [void]$s.Add('run|' + $k + '\' + $pp.Name + ' = ' + $pp.Value) } } }
+  }
+  foreach ($sv in Get-CimInstance Win32_Service) { [void]$s.Add('servicio|' + $sv.Name + ' = ' + $sv.PathName) }
+  foreach ($tk in Get-ScheduledTask) { if ($tk.TaskName -ne 'AmatistaMuestra') { [void]$s.Add('tarea|' + $tk.TaskPath + $tk.TaskName) } }
+  foreach ($dir in ($env:APPDATA + '\Microsoft\Windows\Start Menu\Programs\Startup'), 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp') {
+    if (Test-Path $dir) { foreach ($f in Get-ChildItem $dir -Force) { [void]$s.Add('inicio|' + $f.FullName) } }
+  }
+  return ,$s
+}
+
+# L4 (medido): con la red simulada, FakeNet y Windows llenan el registro de Sysmon y leerlo entero (cada evento a XML en
+# PowerShell, con 1 nucleo) tardaba mas que el ciclo. Se le pide al registro SOLO lo necesario, filtrado por XPath:
+# 1) las creaciones de procesos (pocas) para armar el arbol; 2) los demas eventos de ESOS procesos (por ProcessGuid).
+function Get-SysmonXPath([string]$xpath) {
+  $lista = New-Object System.Collections.Generic.List[object]
+  try { $ev = Get-WinEvent -LogName 'Microsoft-Windows-Sysmon/Operational' -FilterXPath $xpath -ErrorAction Stop } catch { return ,$lista }
+  foreach ($e in $ev) {
+    $x = [xml]$e.ToXml()
+    $d = @{ _id = $e.Id }
+    foreach ($n in $x.Event.EventData.Data) { $d[[string]$n.Name] = [string]$n.InnerText }
+    $lista.Add($d)
+  }
+  return ,$lista
+}
+
+<# El arbol de la muestra segun Sysmon y sus eventos (creaciones, red, archivos, registro, DNS), sin leer el resto. #>
+function Get-SysmonArbol([datetime]$desde, [string]$imagen) {
+  $tiempo = "TimeCreated[@SystemTime>='" + $desde.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ') + "']"
+  $creados = Get-SysmonXPath ('*[System[EventID=1 and ' + $tiempo + ']]')
+  $arbol = Get-Arbol $creados $imagen
+  $eventos = New-Object System.Collections.Generic.List[object]
+  foreach ($c in $creados) { if ($arbol.guids.Contains([string]$c['ProcessGuid'])) { $eventos.Add($c) } }
+  $guids = @($arbol.guids)
+  for ($i = 0; $i -lt $guids.Count; $i += 20) {
+    $tramo = $guids[$i..([Math]::Min($i + 19, $guids.Count - 1))]
+    $cond = ($tramo | ForEach-Object { "Data[@Name='ProcessGuid']='" + $_ + "'" }) -join ' or '
+    $xp = '*[System[(EventID=3 or EventID=11 or EventID=12 or EventID=13 or EventID=14 or EventID=22 or EventID=23 or EventID=26) and ' + $tiempo + ']] and *[EventData[' + $cond + ']]'
+    foreach ($e in (Get-SysmonXPath $xp)) { $eventos.Add($e) }
+  }
+  return @{ eventos = $eventos; arbol = $arbol }
+}
+
+<# Los ProcessGuid del arbol de la muestra (desde el proceso cuya imagen es la muestra), y sus PID. #>
+# L3 (medido con 1 nucleo): leer el registro de Sysmon tarda mas que la ventana para ver arrancar la muestra, y el agente
+# la daba por no arrancada. Mientras corre, la muestra se SIGUE con la lista de procesos de Windows (instantanea): por la
+# ruta del ejecutable y despues sus hijos por proceso padre, creados despues de $desde (contra el reuso de PIDs). Devuelve
+# los procesos del arbol que siguen vivos; $conocidos acumula todos los PIDs que tuvo. Sysmon queda para el informe.
+function Update-ArbolVivo([string]$imagen, $conocidos, [datetime]$desde) {
+  $todos = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+  foreach ($p in $todos) {
+    if ($p.ExecutablePath -and $p.ExecutablePath -ieq $imagen -and $p.CreationDate -ge $desde) { [void]$conocidos.Add([int]$p.ProcessId) }
+  }
+  $cambio = $true
+  while ($cambio) {
+    $cambio = $false
+    foreach ($p in $todos) {
+      if ($conocidos.Contains([int]$p.ParentProcessId) -and $p.CreationDate -ge $desde -and $conocidos.Add([int]$p.ProcessId)) { $cambio = $true }
+    }
+  }
+  return @($todos | Where-Object { $conocidos.Contains([int]$_.ProcessId) })
+}
+
+function Get-Arbol($eventos, [string]$imagen) {
+  $guids = New-Object 'System.Collections.Generic.HashSet[string]'
+  $pids = New-Object System.Collections.Generic.List[int]
+  $creados = @($eventos | Where-Object { $_['_id'] -eq 1 })
+  foreach ($c in $creados) { if ($c['Image'] -ieq $imagen) { if ($guids.Add($c['ProcessGuid'])) { $pids.Add([int]$c['ProcessId']) } } }
+  $cambio = $true
+  while ($cambio) {
+    $cambio = $false
+    foreach ($c in $creados) { if ($guids.Contains($c['ParentProcessGuid']) -and $guids.Add($c['ProcessGuid'])) { $pids.Add([int]$c['ProcessId']); $cambio = $true } }
+  }
+  return @{ guids = $guids; pids = $pids }
+}
+
+# L4: lee el registro de FakeNet-NG. DNS: todas las consultas; HTTP: metodo, ruta, puerto y Host; conexiones: las que
+# redirigio el Diverter, con el proceso, solo las del arbol de la muestra si se conoce (pids vacio = todas).
+function Read-FakeNetLog([string]$archivo, $pidsMuestra) {
+  $dnsF = New-Object System.Collections.Generic.List[string]
+  $httpF = New-Object System.Collections.Generic.List[object]
+  $conF = New-Object System.Collections.Generic.List[object]
+  $vistosFn = New-Object 'System.Collections.Generic.HashSet[string]'
+  $ultimoHttp = $null
+  $hacia = $null
+  foreach ($l in (Get-Content -LiteralPath $archivo -ErrorAction Stop)) {
+    if ($l -match "Received (\w+) request for domain '([^']+)'") {
+      $q = Limit-Text ($Matches[1] + ' ' + $Matches[2]) 300
+      if ($dnsF.Count -lt $DLIM.simDns -and $vistosFn.Add('d|' + $q)) { $dnsF.Add($q) }
+      continue
+    }
+    if ($l -match '\[\s*HTTPListener(\d+)\]\s+(GET|POST|PUT|HEAD|DELETE|OPTIONS|PATCH|CONNECT)\s+(\S+)\s+HTTP/') {
+      $ultimoHttp = $null
+      if ($httpF.Count -lt $DLIM.simHttp) {
+        $ultimoHttp = [ordered]@{ metodo = $Matches[2]; host = $null; ruta = (Limit-Text $Matches[3] 300); puerto = [int]$Matches[1] }
+        $httpF.Add($ultimoHttp)
+      }
+      continue
+    }
+    if ($ultimoHttp -and -not $ultimoHttp.host -and $l -match '\[\s*HTTPListener\d+\]\s+Host:\s*(\S+)') { $ultimoHttp.host = Limit-Text $Matches[1] 300; continue }
+    # Formato real de FakeNet-NG 3.5 (medido en la VM): "[Diverter] proceso.exe (pid) requested TCP ip:puerto".
+    if ($l -match '\[\s*Diverter\]\s+(.+?)\s+\((\d+)\)\s+requested\s+(TCP|UDP)\s+(\S+)') {
+      $pidC = [int]$Matches[2]
+      $nombreC = $Matches[1].Trim()
+      $destinoC = $Matches[3] + ' ' + $Matches[4]
+      if (($pidsMuestra.Count -eq 0 -or $pidsMuestra.Contains($pidC)) -and $conF.Count -lt $DLIM.simConexiones -and $vistosFn.Add('c|' + $destinoC + '|' + $nombreC)) {
+        $conF.Add([ordered]@{ destino = (Limit-Text $destinoC 300); proceso = (Limit-Text ($nombreC + ' (' + $pidC + ')') 300) })
+      }
+      continue
+    }
+    # Formato del README de otras versiones: "from: a -> b" y despues "pid: N name: X".
+    if ($l -match '\sfrom:\s*\S+\s*->\s*(\S+)') { $hacia = $Matches[1]; continue }
+    if ($hacia -and $l -match 'pid:\s*(\d+)\s+name:\s*(.+)$') {
+      $pidC = [int]$Matches[1]
+      $nombreC = $Matches[2].Trim()
+      if (($pidsMuestra.Count -eq 0 -or $pidsMuestra.Contains($pidC)) -and $conF.Count -lt $DLIM.simConexiones -and $vistosFn.Add('c|' + $hacia + '|' + $nombreC)) {
+        $conF.Add([ordered]@{ destino = (Limit-Text $hacia 300); proceso = (Limit-Text ($nombreC + ' (' + $pidC + ')') 300) })
+      }
+      $hacia = $null
+      continue
+    }
+  }
+  return @{ dns = $dnsF.ToArray(); http = $httpF.ToArray(); conexiones = $conF.ToArray() }
+}
+
+Write-Progreso 'estatico: fin'
+if ($verificada -and $destino -and $orden -and $orden.ejecutar -eq $true) {
+  Write-Progreso 'dinamico: inicio'
+  $dHerramientas = New-Object System.Collections.Generic.List[object]
+  $dError = $null
+  $ejecutado = $false
+  $comoUsuario = 'estandar'
+  $terminoSolo = $false
+  $segundos = [int]$orden.segundos
+  if ($segundos -le 0) { $segundos = 60 }
+  $procmonEntrada = $null
+  $procmonResumen = $null
+  $antes = $null
+  $t0 = $null
+  $ejecutar = $null
+  # L4: red simulada (FakeNet-NG). Solo si la orden la pide: el arranque desde "limpio-red" y la aprobacion los hace main.
+  $conocidos = $null
+  $eventosFinales = $null
+  $fnEntrada = $null
+  $fnProc = $null
+  $fnLog = Join-Path $trabajo 'fakenet.log'
+  $fnStop = Join-Path $trabajo 'fakenet.stop'
+  $simulada = $null
+  try {
+    New-Item -ItemType Directory -Force $trabajo | Out-Null
+    $sysmon = Get-Service -Name Sysmon64 -ErrorAction SilentlyContinue
+    $dHerramientas.Add([ordered]@{ nombre = 'sysmon'; version = (Get-ToolVersion 'sysmon'); ok = [bool]($sysmon -and $sysmon.Status -eq 'Running'); ms = 0; error = $(if ($sysmon -and $sysmon.Status -eq 'Running') { $null } else { 'el servicio Sysmon64 no esta corriendo' }) })
+    $antes = Get-Persistencia
+
+    # L4: FakeNet-NG contesta adentro de la VM (DNS, HTTP, HTTPS...) y anota cada intento en su registro. Se para
+    # creando el archivo de parada (-f). Opciones confirmadas con la ayuda real de FakeNet-NG 3.5 en la VM (-c -v -l -s -f -n;
+    # no tiene -p, que si figura en el README de otras versiones).
+    if ($orden.redSimulada -eq $true) {
+      $fnEntrada = [ordered]@{ nombre = 'fakenet'; version = (Get-ToolVersion 'fakenet'); ok = $false; ms = 0; error = $null }
+      $fnExe = $null
+      if ($rutas) { $fnExe = $rutas['fakenet'] }
+      if ($fnExe -and (Test-Path -LiteralPath $fnExe)) {
+        Remove-Item -LiteralPath $fnLog, $fnStop -Force -ErrorAction SilentlyContinue
+        # En la red interna no hay nadie: el ARP de la puerta no se resuelve y Windows descarta los paquetes ANTES de que
+        # FakeNet los desvie (medido en L4: TCP a cualquier IP de afuera "no conecta"). Una entrada ARP fija con una MAC
+        # inventada los deja salir hacia la puerta y FakeNet los desvia. Si alguno se le escapara, iria a esa MAC que no
+        # existe en la red interna y la grabacion de la PC lo contaria como "fuera".
+        $rutaFn = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($rutaFn -and $rutaFn.NextHop -ne '0.0.0.0') {
+          New-NetNeighbor -InterfaceIndex $rutaFn.ifIndex -IPAddress $rutaFn.NextHop -LinkLayerAddress '02-00-00-00-00-01' -State Permanent -ErrorAction SilentlyContinue | Out-Null
+        }
+        $fnProc = Start-Process -FilePath $fnExe -ArgumentList ('-l "' + $fnLog + '" -f "' + $fnStop + '"') -WorkingDirectory (Split-Path -Parent $fnExe) -WindowStyle Hidden -PassThru
+        $relojFn = [Diagnostics.Stopwatch]::StartNew()
+        while ($relojFn.Elapsed.TotalSeconds -lt 60 -and -not $fnProc.HasExited) {
+          if ((Test-Path -LiteralPath $fnLog) -and ((Get-Content -LiteralPath $fnLog -Raw -ErrorAction SilentlyContinue) -match 'Diverter')) { break }
+          Start-Sleep -Seconds 1
+        }
+        Start-Sleep -Seconds 3
+        if ($fnProc.HasExited) { $fnEntrada.error = 'FakeNet-NG se cerro al arrancar' }
+      } else { $fnEntrada.error = 'FakeNet-NG no esta instalado (scripts/lab/herramientas-l4.ps1)' }
+    }
+
+    Write-Progreso ('dinamico: FakeNet ' + $(if ($fnProc) { 'arrancado' } else { 'no pedido' }))
+    # Process Monitor: captura en un archivo, desde la sesion de escritorio (tarea interactiva, elevada: UAC esta apagado).
+    $pml = Join-Path $trabajo 'captura.pml'
+    $procmonExe = $null
+    if ($rutas) { $procmonExe = $rutas['procmon'] }
+    if ($procmonExe -and (Test-Path -LiteralPath $procmonExe)) {
+      $accionPm = New-ScheduledTaskAction -Execute $procmonExe -Argument ('/AcceptEula /Quiet /Minimized /BackingFile "' + $pml + '"')
+      $principal = New-ScheduledTaskPrincipal -UserId 'lab' -LogonType Interactive -RunLevel Highest
+      Register-ScheduledTask -TaskName 'AmatistaProcmon' -Action $accionPm -Principal $principal -Force | Out-Null
+      Start-ScheduledTask -TaskName 'AmatistaProcmon'
+      Start-Sleep -Seconds 8
+    }
+
+    Write-Progreso 'dinamico: Procmon arrancado'
+    # La muestra, como usuario estandar, en la sesion de escritorio.
+    $carpetaEj = 'C:\lab\ejecutar'
+    New-Item -ItemType Directory -Force $carpetaEj | Out-Null
+    $ejecutar = Join-Path $carpetaEj $nombre
+    Copy-Item -LiteralPath $destino -Destination $ejecutar -Force
+    $t0 = (Get-Date).AddSeconds(-2)
+    $accion = New-ScheduledTaskAction -Execute 'C:\Windows\System32\runas.exe' -Argument ('/trustlevel:0x20000 "' + $ejecutar + '"')
+    $principalM = New-ScheduledTaskPrincipal -UserId 'lab' -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName 'AmatistaMuestra' -Action $accion -Principal $principalM -Force | Out-Null
+    Start-ScheduledTask -TaskName 'AmatistaMuestra'
+
+    # Ver arrancar la muestra (lista de procesos, hasta 60 s) y seguirla hasta el tope o hasta que su arbol termine solo.
+    # Una muestra que termina en menos de un segundo puede no llegar a verse viva: entonces la confirma Sysmon (abajo).
+    $conocidos = New-Object 'System.Collections.Generic.HashSet[int]'
+    $reloj = [Diagnostics.Stopwatch]::StartNew()
+    $vivos = @()
+    while ($reloj.Elapsed.TotalSeconds -lt 60 -and $conocidos.Count -eq 0) {
+      $vivos = Update-ArbolVivo $ejecutar $conocidos $t0
+      if ($conocidos.Count -eq 0) { Start-Sleep -Milliseconds 500 }
+    }
+    if ($conocidos.Count -eq 0 -and (Get-SysmonArbol $t0 $ejecutar).arbol.pids.Count -eq 0) {
+      # runas /trustlevel no estuvo disponible: se corre directo (con los permisos de lab).
+      $comoUsuario = 'administrador'
+      $accion = New-ScheduledTaskAction -Execute $ejecutar
+      Register-ScheduledTask -TaskName 'AmatistaMuestra' -Action $accion -Principal $principalM -Force | Out-Null
+      Start-ScheduledTask -TaskName 'AmatistaMuestra'
+      $reloj.Restart()
+      while ($reloj.Elapsed.TotalSeconds -lt 60 -and $conocidos.Count -eq 0) {
+        $vivos = Update-ArbolVivo $ejecutar $conocidos $t0
+        if ($conocidos.Count -eq 0) { Start-Sleep -Milliseconds 500 }
+      }
+    }
+    if ($conocidos.Count -gt 0 -or (Get-SysmonArbol $t0 $ejecutar).arbol.pids.Count -gt 0) {
+      $ejecutado = $true
+      $reloj.Restart()
+      while ($reloj.Elapsed.TotalSeconds -lt $segundos) {
+        $vivos = Update-ArbolVivo $ejecutar $conocidos $t0
+        if ($vivos.Count -eq 0) { $terminoSolo = $true; break }
+        Start-Sleep -Seconds 1
+      }
+      if (-not $terminoSolo) { foreach ($p in $conocidos) { & taskkill.exe /PID $p /T /F 2>&1 | Out-Null } }
+      $segundos = [int][Math]::Ceiling($reloj.Elapsed.TotalSeconds)
+    } else { $dError = 'la muestra no arranco (ni como usuario estandar ni directo)' }
+    Unregister-ScheduledTask -TaskName 'AmatistaMuestra' -Confirm:$false -ErrorAction SilentlyContinue
+  } catch {
+    $dError = Limit-Text $_.Exception.Message 300
+  }
+
+  Write-Progreso ('dinamico: muestra terminada (ejecutado=' + $ejecutado + ', segundos=' + $segundos + ')')
+  # L4: parar FakeNet (archivo de parada; si no responde, se corta).
+  if ($fnProc -and -not $fnProc.HasExited) {
+    try {
+      Set-Content -LiteralPath $fnStop -Value 'fin'
+      if (-not $fnProc.WaitForExit(60000)) { & taskkill.exe /PID $fnProc.Id /T /F 2>&1 | Out-Null }
+    } catch { }
+  }
+
+  Write-Progreso 'dinamico: FakeNet parado'
+  # Procmon: terminar la captura y resumir lo que hizo el arbol.
+  try {
+    if ($procmonExe -and (Test-Path -LiteralPath $procmonExe)) {
+      $relojPm = [Diagnostics.Stopwatch]::StartNew()
+      $procmonEntrada = [ordered]@{ nombre = 'procmon'; version = (Get-ToolVersion 'procmon'); ok = $false; ms = 0; error = $null }
+      $pt = Start-Process -FilePath $procmonExe -ArgumentList '/Terminate' -PassThru -WindowStyle Hidden
+      [void]$pt.WaitForExit(60000)
+      Unregister-ScheduledTask -TaskName 'AmatistaProcmon' -Confirm:$false -ErrorAction SilentlyContinue
+      Start-Sleep -Seconds 2
+      $csv = Join-Path $trabajo 'captura.csv'
+      if (Test-Path -LiteralPath $pml) {
+        $pc = Start-Process -FilePath $procmonExe -ArgumentList ('/AcceptEula /Quiet /Minimized /OpenLog "' + $pml + '" /SaveAs "' + $csv + '"') -PassThru -WindowStyle Hidden
+        if (-not $pc.WaitForExit(300000)) { try { $pc.Kill() } catch { }; throw 'pasar la captura a CSV se paso del tope de 300 s' }
+        # El arbol final (Sysmon, ya completo) mas los PIDs que se vieron vivos (L3, medido: antes se contaba con la lista
+        # de la deteccion y daba 0).
+        $pidsArbol = New-Object 'System.Collections.Generic.HashSet[int]'
+        # Los eventos de Sysmon se leen UNA vez despues de la muestra y se reusan abajo (con la red simulada el registro
+        # crece mucho y leerlo es lento con 1 nucleo).
+        if ($t0) { $eventosFinales = Get-SysmonArbol $t0 $ejecutar; foreach ($p in $eventosFinales.arbol.pids) { [void]$pidsArbol.Add([int]$p) } }
+        if ($conocidos) { foreach ($p in $conocidos) { [void]$pidsArbol.Add([int]$p) } }
+        $cuenta = @{ total = 0; archivo = 0; registro = 0; red = 0; proceso = 0 }
+        # Con tope de tiempo (L4, medido): con la red simulada la captura tiene muchisima mas actividad (FakeNet, el
+        # Diverter, Windows) y leer el CSV entero en PowerShell con 1 nucleo colgaba el ciclo. Pasado el tope, el conteo
+        # queda parcial y lo dice el informe.
+        $leer = [IO.File]::OpenText($csv)
+        $relojCsv = [Diagnostics.Stopwatch]::StartNew()
+        $parcial = $false
+        try {
+          $cabecera = $leer.ReadLine().TrimStart([char]0xFEFF) -split '","'
+          $iPid = [Array]::IndexOf($cabecera, 'PID'); $iOp = [Array]::IndexOf($cabecera, 'Operation')
+          while ($null -ne ($linea = $leer.ReadLine())) {
+            if ($relojCsv.Elapsed.TotalSeconds -gt 120) { $parcial = $true; break }
+            $campos = $linea -split '","'
+            if ($campos.Count -le [Math]::Max($iPid, $iOp)) { continue }
+            $pidL = 0
+            if (-not [int]::TryParse(($campos[$iPid] -replace '"', ''), [ref]$pidL) -or -not $pidsArbol.Contains($pidL)) { continue }
+            $op = $campos[$iOp] -replace '"', ''
+            $cuenta.total++
+            if ($op -like 'Reg*') { $cuenta.registro++ } elseif ($op -match '^(TCP|UDP)') { $cuenta.red++ } elseif ($op -match '^(Process|Thread|Load Image)') { $cuenta.proceso++ } else { $cuenta.archivo++ }
+          }
+        } finally { $leer.Close() }
+        $procmonResumen = [ordered]@{ total = $cuenta.total; archivo = $cuenta.archivo; registro = $cuenta.registro; red = $cuenta.red; proceso = $cuenta.proceso }
+        $procmonEntrada.ok = $true
+        if ($parcial) { $procmonEntrada.error = 'conteo parcial: se paso el tope de 120 s leyendo la captura' }
+      } else { throw 'no quedo la captura (captura.pml)' }
+    }
+  } catch { if ($procmonEntrada) { $procmonEntrada.error = Limit-Text $_.Exception.Message 300 } }
+  if ($procmonEntrada) { $procmonEntrada.ms = [int]$relojPm.ElapsedMilliseconds; $dHerramientas.Add($procmonEntrada) }
+
+  Write-Progreso 'dinamico: Procmon resumido'
+  # Lo que hizo el arbol, segun Sysmon.
+  $procesos = New-Object System.Collections.Generic.List[object]
+  $creadosArch = New-Object System.Collections.Generic.List[string]
+  $borradosArch = New-Object System.Collections.Generic.List[string]
+  $registro = New-Object System.Collections.Generic.List[object]
+  $red = New-Object System.Collections.Generic.List[object]
+  $dns = New-Object System.Collections.Generic.List[string]
+  $persistencia = New-Object System.Collections.Generic.List[object]
+  try {
+    if ($t0) {
+      if (-not $eventosFinales) { Start-Sleep -Seconds 3; $eventosFinales = Get-SysmonArbol $t0 $ejecutar }
+      $eventos = $eventosFinales.eventos
+      $arbol = $eventosFinales.arbol
+      $vistos = New-Object 'System.Collections.Generic.HashSet[string]'
+      foreach ($e in $eventos) {
+        if (-not $arbol.guids.Contains([string]$e['ProcessGuid'])) { continue }
+        switch ([int]$e['_id']) {
+          1 { if ($procesos.Count -lt $DLIM.procesos) { $procesos.Add([ordered]@{ imagen = (Limit-Text $e['Image'] 300); lineaComando = (Limit-Text $e['CommandLine'] 300); padre = (Limit-Text $e['ParentImage'] 300) }) } }
+          3 { if ($red.Count -lt $DLIM.red) { $puerto = 0; [void][int]::TryParse([string]$e['DestinationPort'], [ref]$puerto); $red.Add([ordered]@{ destino = (Limit-Text ($e['DestinationIp'] + ' ' + $e['DestinationHostname']).Trim() 300); puerto = $puerto; protocolo = (Limit-Text $e['Protocol'] 20) }) } }
+          11 { $f = Limit-Text $e['TargetFilename'] 300; if ($creadosArch.Count -lt $DLIM.archivos -and $vistos.Add('c|' + $f)) { $creadosArch.Add($f) } }
+          23 { $f = Limit-Text $e['TargetFilename'] 300; if ($borradosArch.Count -lt $DLIM.borrados -and $vistos.Add('b|' + $f)) { $borradosArch.Add($f) } }
+          26 { $f = Limit-Text $e['TargetFilename'] 300; if ($borradosArch.Count -lt $DLIM.borrados -and $vistos.Add('b|' + $f)) { $borradosArch.Add($f) } }
+          { $_ -in 12, 13, 14 } { $clave = Limit-Text $e['TargetObject'] 300; if ($registro.Count -lt $DLIM.registro -and $vistos.Add('r|' + $clave + '|' + $e['Details'])) { $registro.Add([ordered]@{ clave = $clave; detalle = (Limit-Text (([string]$e['EventType']) + ' ' + ([string]$e['Details'])).Trim() 300) }) } }
+          22 { $q = Limit-Text $e['QueryName'] 300; if ($q -and $dns.Count -lt $DLIM.dns -and $vistos.Add('d|' + $q)) { $dns.Add($q) } }
+        }
+      }
+    }
+    if ($antes) {
+      $despues = Get-Persistencia
+      foreach ($x in $despues) {
+        if ($antes.Contains($x) -or $persistencia.Count -ge $DLIM.persistencia) { continue }
+        $partes = $x.Split('|', 2)
+        $persistencia.Add([ordered]@{ tipo = $partes[0]; detalle = (Limit-Text $partes[1] 300) })
+      }
+    }
+  } catch { if (-not $dError) { $dError = 'leer lo que hizo la muestra: ' + (Limit-Text $_.Exception.Message 250) } }
+
+  Write-Progreso 'dinamico: Sysmon leido'
+  # L4: lo que contesto FakeNet. DNS: todas las consultas (Windows tambien pregunta); conexiones: solo las del arbol de
+  # la muestra si se conoce (el Diverter dice el pid y el nombre de cada una).
+  if ($fnEntrada) {
+    $simDns = New-Object System.Collections.Generic.List[string]
+    $simHttp = New-Object System.Collections.Generic.List[object]
+    $simCon = New-Object System.Collections.Generic.List[object]
+    try {
+      if (-not (Test-Path -LiteralPath $fnLog)) { throw 'FakeNet-NG no dejo su registro' }
+      $pidsMuestra = New-Object 'System.Collections.Generic.HashSet[int]'
+      if ($arbol) { foreach ($p in $arbol.pids) { [void]$pidsMuestra.Add([int]$p) } }
+      $leido = Read-FakeNetLog $fnLog $pidsMuestra
+      foreach ($x in $leido.dns) { $simDns.Add($x) }
+      foreach ($x in $leido.http) { $simHttp.Add($x) }
+      foreach ($x in $leido.conexiones) { $simCon.Add($x) }
+      $fnEntrada.ok = (-not $fnEntrada.error)
+    } catch { $fnEntrada.error = Limit-Text $_.Exception.Message 300 }
+    if ($fnProc) { $fnEntrada.ms = [int]((Get-Date) - $fnProc.StartTime).TotalMilliseconds }
+    $dHerramientas.Add($fnEntrada)
+    $simulada = [ordered]@{ ok = [bool]$fnEntrada.ok; error = $fnEntrada.error; dns = $simDns.ToArray(); http = $simHttp.ToArray(); conexiones = $simCon.ToArray() }
+  }
+
+  Write-Progreso 'dinamico: registro de FakeNet leido'
+  $dinamico = [ordered]@{
+    ejecutado = $ejecutado; comoUsuario = $comoUsuario; segundos = [int]$segundos; terminoSolo = $terminoSolo; error = $dError
+    herramientas = $dHerramientas.ToArray(); procesos = $procesos.ToArray()
+    archivos = [ordered]@{ creados = $creadosArch.ToArray(); borrados = $borradosArch.ToArray() }
+    registro = $registro.ToArray(); red = $red.ToArray(); dns = $dns.ToArray(); persistencia = $persistencia.ToArray(); procmon = $procmonResumen
+    simulada = $simulada
+  }
+  $notas.Add('L3: la muestra se ejecuto en la VM ' + $(if ($simulada) { 'con red simulada (L4)' } else { 'sin red' }) + ' (' + $comoUsuario + ', ' + $segundos + ' s)')
+}
 if (-not $estatico) { $notas.Add('L1: ciclo vacio; la muestra no se ejecuto ni se analizo') }
 
 $informe = [ordered]@{
@@ -417,7 +812,7 @@ $informe = [ordered]@{
   muestra = [ordered]@{ sha256 = $sha; nombre = $nombre; tamano = [int64]$tamano; verificada = $verificada }
   entorno = [ordered]@{ windows = [Environment]::OSVersion.VersionString; inicio = $inicio; fin = (Get-Date).ToString('o') }
   estatico = $estatico
-  dinamico = $null
+  dinamico = $dinamico
   notas = $notas.ToArray()
 }
 # ConvertTo-Json y no JavaScriptSerializer: los objetos que pasaron por el pipeline de PowerShell vienen envueltos

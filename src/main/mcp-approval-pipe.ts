@@ -120,6 +120,7 @@ import { createServer, type Server, type Socket } from 'node:net'
 import { MCP_APPROVAL_PIPE_PATH } from './mcp-pipe-name'
 import { isPrincipalChat } from './chat-store'
 import { isQChat, Q_TOOL_NAME_SET } from '../shared/q-assistant'
+import { isLabChat, LAB_TOOL_NAME_SET } from '../shared/lab-assistant'
 import {
   beginComputerUseAction,
   endComputerUseAction,
@@ -310,6 +311,15 @@ interface QToolRequest {
   args: Record<string, unknown>
 }
 
+/** Banco de pruebas L5: una herramienta del laboratorio desde Claude Code (servidor MCP amatista-lab). Solo el chat del
+ *  analista. */
+interface LabToolRequest {
+  panelId: string
+  action: 'labTool'
+  name: string
+  args: Record<string, unknown>
+}
+
 interface RunComposedToolRequest {
   panelId: string
   action: 'runComposedTool'
@@ -339,6 +349,7 @@ type PipeRequest =
   | ProposeComposedToolRequest
   | RunComposedToolRequest
   | QToolRequest
+  | LabToolRequest
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0
@@ -467,6 +478,11 @@ function parseRequest(raw: string): PipeRequest | null {
         const p = parsed as Partial<QToolRequest>
         if (!isNonEmptyString(p.name) || !isPlainRecord(p.args)) return null
         return { panelId: parsed.panelId, action: 'qTool', name: p.name, args: p.args }
+      }
+      case 'labTool': {
+        const p = parsed as Partial<LabToolRequest>
+        if (!isNonEmptyString(p.name) || !isPlainRecord(p.args)) return null
+        return { panelId: parsed.panelId, action: 'labTool', name: p.name, args: p.args }
       }
       case 'runComposedTool': {
         const p = parsed as Partial<RunComposedToolRequest>
@@ -1013,6 +1029,25 @@ async function handleQTool(request: QToolRequest): Promise<{ ok: boolean; text?:
   }
 }
 
+/** L5: el laboratorio por Claude Code. El mismo ToolRegistry.execute() que por API, con el contexto de la sesion viva:
+ *  el rol 'lab' sale del chatId (nunca de lo que diga el proceso hijo), asi que otro panel no puede usarlo. */
+async function handleLabTool(request: LabToolRequest): Promise<{ ok: boolean; text?: string; error?: string }> {
+  if (!isLabChat(request.panelId)) return { ok: false, error: 'El laboratorio es solo del analista del laboratorio.' }
+  if (!LAB_TOOL_NAME_SET.has(request.name)) return { ok: false, error: `Herramienta desconocida: ${request.name}` }
+  const session = sessionRegistry.get(request.panelId)
+  if (!session || !connectedSessionFor(request.panelId)) return { ok: false, error: NO_CONNECTED_SESSION_ERROR }
+  sendSessionEvent(request.panelId, { kind: 'notification', method: 'item/toolCall/status', params: { name: request.name, phase: 'start' } })
+  try {
+    const { buildSessionToolContext } = await import('./ipc-agent.js')
+    const result = await toolRegistry.execute(request.name, request.args, buildSessionToolContext(request.panelId, session))
+    return { ok: result.ok, text: result.output }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  } finally {
+    sendSessionEvent(request.panelId, { kind: 'notification', method: 'item/toolCall/status', params: { name: request.name, phase: 'done' } })
+  }
+}
+
 function handleConnection(socket: Socket): void {
   let buffer = ''
 
@@ -1073,7 +1108,9 @@ function handleConnection(socket: Socket): void {
                                         ? handleRunComposedTool(request)
                                         : request.action === 'qTool'
                                           ? handleQTool(request)
-                                          : handleBrowserScreenshot(request)
+                                          : request.action === 'labTool'
+                                            ? handleLabTool(request)
+                                            : handleBrowserScreenshot(request)
 
     handler
       .then(response => socket.end(JSON.stringify(response) + '\n'))

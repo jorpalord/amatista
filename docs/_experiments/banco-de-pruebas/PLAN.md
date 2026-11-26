@@ -1,6 +1,6 @@
 # Banco de pruebas — plan
 
-> **Estado:** decisiones de §3 tomadas por el usuario (2026-11-25, las ocho recomendadas). **L0, L1 y L2 hechos:** [L0.md](L0.md) · [L1.md](L1.md) · [L2.md](L2.md). Sigue L3. Fecha: 2026-11-25. Base propuesta: rama `experiment/amatista-cubic` @ `a3f5621` (Amatista 0.19.0).
+> **Estado:** decisiones de §3 tomadas por el usuario (2026-11-25, las ocho recomendadas). **L0, L1 y L2 hechos:** [L0.md](L0.md) · [L1.md](L1.md) · [L2.md](L2.md). **L3 a L6 hechos, aceptados con la VM real** (L3 14/14, L4 10/10, la app real 18/18; 89 mutaciones detectadas): [L3.md](L3.md) · [L4.md](L4.md) · [L5.md](L5.md) · [L6.md](L6.md). La prueba de inyección de L5 con un modelo real (Claude Code por suscripción) pasó 8/8 el 2026-11-26. Fecha: 2026-11-25. Base propuesta: rama `experiment/amatista-cubic` @ `a3f5621` (Amatista 0.19.0).
 > **Pedido del usuario (2026-11-25):** "un entorno seguro dentro de Amatista, como un banco de prueba para instalar aplicaciones y hacer ingeniería inversa".
 
 ## 1. Qué es y qué no es

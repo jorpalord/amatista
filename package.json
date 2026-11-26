@@ -9,15 +9,16 @@
   "main": "./out/main/index.js",
   "scripts": {
     "dev": "electron-vite dev",
-    "build": "npm run typecheck && electron-vite build && npm run mcp:lsp:bundle && npm run mcp:q:bundle && npm run model3d:bundle",
+    "build": "npm run typecheck && electron-vite build && npm run mcp:lsp:bundle && npm run mcp:q:bundle && npm run mcp:lab:bundle && npm run model3d:bundle",
     "dist": "npm run build && electron-builder --win nsis",
     "preview": "electron-vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "bench:bundle": "esbuild benchmark/run-instance.ts --bundle --platform=node --format=cjs --outfile=benchmark/dist/run-instance.cjs --alias:electron=./benchmark/electron-stub.cjs --external:@napi-rs/canvas --external:pdfjs-dist --log-level=warning",
     "mcp:lsp:bundle": "esbuild src/main/mcp-lsp-server.ts --bundle --platform=node --format=cjs --outfile=out/main/mcp-lsp-server.cjs --external:electron --log-level=warning",
     "mcp:q:bundle": "esbuild src/main/mcp-q-server.ts --bundle --platform=node --format=cjs --outfile=out/main/mcp-q-server.cjs --external:electron --log-level=warning",
+    "mcp:lab:bundle": "esbuild src/main/mcp-lab-server.ts --bundle --platform=node --format=cjs --outfile=out/main/mcp-lab-server.cjs --external:electron --log-level=warning",
     "model3d:bundle": "esbuild src/main/model-3d-viewer-bundle.js --bundle --minify --format=iife --outfile=out/main/model-3d-viewer-bundle.js --log-level=warning",
-    "test:regression": "esbuild \"tests/regression/*.test.ts\" --bundle --platform=node --format=cjs --alias:electron=./tests/regression/_support/electron-stub.cjs --external:@napi-rs/canvas --external:pdfjs-dist --outdir=tests/regression/.dist --log-level=warning && node tests/regression/_support/run.cjs"
+    "test:regression": "esbuild \"tests/regression/*.test.ts\" --bundle --platform=node --format=cjs --jsx=automatic --alias:electron=./tests/regression/_support/electron-stub.cjs --external:@napi-rs/canvas --external:pdfjs-dist --outdir=tests/regression/.dist --log-level=warning && node tests/regression/_support/run.cjs"
   },
   "build": {
     "appId": "com.amatista.agentstudio",
@@ -64,7 +65,8 @@
       "node_modules/@napi-rs/**/*",
       "node_modules/@nut-tree-fork/**/*",
       "out/main/mcp-lsp-server.cjs",
-      "out/main/mcp-q-server.cjs"
+      "out/main/mcp-q-server.cjs",
+      "out/main/mcp-lab-server.cjs"
     ],
     "extraResources": [
       {

@@ -771,6 +771,9 @@ export interface AppSettings {
   /** Q1: con que conexion y modelo piensa Q (el asistente personal). Ausente = Q sin modelo (pide elegir uno). */
   qProviderId?: string
   qModelId?: string
+  /** Banco de pruebas L5: con que conexion y modelo piensa el analista del laboratorio. Ausente = pide elegir uno. */
+  labProviderId?: string
+  labModelId?: string
   /** Presets simples (docs/_arch/verify_simple_presets_design.md): sin
    *  credenciales, sin composicion dinamica de plugins ni filtrado de
    *  tools -- solo nombre + texto de persona/instruccion + provider/modelo

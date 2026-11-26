@@ -38,6 +38,7 @@ import { issueSelfSignedCertificate, loadOrCreateRemoteIdentity } from './remote
 import { waitForSafeStorageKeyOnDisk } from './safe-storage-guard'
 import { sessionRegistry, settings } from './runtime-state'
 import type { ChatDatabaseSnapshot, RemoteAccessStatus } from '../shared/types'
+import { isLabChat } from '../shared/lab-assistant'
 
 export const MAX_OBSERVERS_TOTAL = 4
 export const MAX_OBSERVERS_PER_DEVICE = 2
@@ -335,10 +336,13 @@ const CHAT_PROCEDURE_RUN_ROUTE = /^\/api\/v1\/chats\/([^/]{1,240})\/procedures\/
 const GRANT_ID = /^[0-9a-f-]{36}$/
 type V1Route = 'me' | 'tasks' | 'task' | 'control-request' | 'control-status' | 'cancel' | 'message' | 'accept' | 'approvals' | 'approval' | 'procedures' | 'procedure-run' | 'panic'
 
+// Banco de pruebas L5: el chat del analista del laboratorio no existe para el telefono (ni se lee, ni se le escribe, ni
+// se aprueba nada suyo desde ahi): sus rutas dan 404 como un chat que no existe. El analista solo se maneja desde la
+// pantalla Laboratorio de la PC. Q SI se ve y se usa desde el telefono (decision del usuario: es su forma de interactuar).
 const decodeChatId = (raw: string): string | null => {
-  try { const value = decodeURIComponent(raw); return CHAT_ID.test(value) ? value : null } catch { return null }
+  try { const value = decodeURIComponent(raw); return CHAT_ID.test(value) && !isLabChat(value) ? value : null } catch { return null }
 }
-function matchV1(method: string, pathname: string): { route: V1Route; param: string; param2?: string } | null {
+export function matchV1(method: string, pathname: string): { route: V1Route; param: string; param2?: string } | null {
   if (method === 'GET' && pathname === '/api/v1/me') return { route: 'me', param: '' }
   if (method === 'GET' && pathname === '/api/v1/tasks') return { route: 'tasks', param: '' }
   if (method === 'GET') {
@@ -367,7 +371,7 @@ function matchV1(method: string, pathname: string): { route: V1Route; param: str
     if (action) {
       let chatId = ''
       try { chatId = decodeURIComponent(action[1]) } catch { return null }
-      if (CHAT_ID.test(chatId)) return { route: action[2] === 'cancel' ? 'cancel' : 'message', param: chatId }
+      if (CHAT_ID.test(chatId) && !isLabChat(chatId)) return { route: action[2] === 'cancel' ? 'cancel' : 'message', param: chatId }
     }
   }
   return null
@@ -597,12 +601,12 @@ function handleRemoteAccept(res: ServerResponse, device: PublicRemoteDevice, tas
 /** E5.3: `connected` = el chat tiene un agente conectado en la PC (solo a esos el telefono les puede escribir). */
 export function projectChats(snapshot: ChatDatabaseSnapshot): unknown {
   return {
-    sessions: snapshot.sessions.map(s => ({
+    sessions: snapshot.sessions.filter(s => !isLabChat(s.id)).map(s => ({
       id: s.id, title: s.title, workspaceName: s.workspaceName, createdAt: s.createdAt, updatedAt: s.updatedAt,
       providerId: s.providerId, modelId: s.modelId, runtime: s.runtime, parentChatId: s.parentChatId,
       connected: Boolean(sessionRegistry.get(s.id)?.activeRuntime)
     })),
-    messages: Object.fromEntries(Object.entries(snapshot.messages).map(([chatId, list]) => [chatId, list.map(projectStoredMessage)]))
+    messages: Object.fromEntries(Object.entries(snapshot.messages).filter(([chatId]) => !isLabChat(chatId)).map(([chatId, list]) => [chatId, list.map(projectStoredMessage)]))
   }
 }
 // ---- lectura 2/2: projects:list, solo nombres ----
@@ -617,9 +621,15 @@ function formatEvent(bootId: string, event: RemoteEvent): string {
 }
 const CHAT_ID = /^[A-Za-z0-9._:-]{1,80}$/
 
+/** Los chats que el telefono pide observar (`?chat=`), sin los reservados (Q, analista): ni siquiera al reanudar con
+ *  Last-Event-ID se le reenvia algo de ellos. */
+export function remoteStreamChatIds(url: URL): Set<string> {
+  return new Set(url.searchParams.getAll('chat').filter(id => CHAT_ID.test(id) && !isLabChat(id)).slice(0, 50))
+}
+
 function openEventStream(state: Running, req: IncomingMessage, res: ServerResponse, device: PublicRemoteDevice, url: URL): void {
   if (observerCount() >= MAX_OBSERVERS_TOTAL || observerCount(device.deviceId) >= MAX_OBSERVERS_PER_DEVICE) return sendJson(res, 429, { error: 'too_many_streams' })
-  const chatIds = new Set(url.searchParams.getAll('chat').filter(id => CHAT_ID.test(id)).slice(0, 50))
+  const chatIds = remoteStreamChatIds(url)
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Content-Type-Options': 'nosniff' })
   res.write('retry: 3000\n\n')
 

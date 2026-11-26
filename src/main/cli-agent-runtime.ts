@@ -17,6 +17,7 @@ import { TurnCancelledError } from './api-agent-runtime'
 import { classifyClaudeResult, isRejectedRateLimitEvent, RunFailure } from './run-error'
 import type { ChatAttachment, ProviderProfile, RuntimeContextEnvelope, SandboxMode } from '../shared/types'
 import { Q_TOOL_NAMES } from '../shared/q-assistant'
+import { LAB_TOOL_NAMES } from '../shared/lab-assistant'
 
 // Reintegracion de Claude Code CLI (docs/_arch/verify_claude_cli_reintegration.md):
 // restauracion casi literal del codigo retirado en dec378c -- 'claude' vuelve
@@ -105,8 +106,9 @@ interface ConfigureOptions {
    */
   browserControlActive: boolean
   /** Q1 (docs/_experiments/cubic-interface/Q1.md): 'q' en el chat de Q. Claude Code ve SOLO el servidor MCP de Q
-   *  (su memoria), con las herramientas propias del CLI bloqueadas. */
-  assistantRole?: 'q'
+   *  (su memoria), con las herramientas propias del CLI bloqueadas. Banco de pruebas L5: 'lab', igual con el servidor
+   *  del laboratorio (amatista-lab). */
+  assistantRole?: 'q' | 'lab'
 }
 
 export interface CliAgentResult {
@@ -366,16 +368,16 @@ function mcpLspServerSpawnSpec(
   }
 }
 
-function mcpQServerScriptPath(): string | null {
+function mcpAssistantServerScriptPath(bundle: 'mcp-q-server.cjs' | 'mcp-lab-server.cjs'): string | null {
   const appPath = app.getAppPath()
   const base = appPath.includes('app.asar') ? appPath.replace('app.asar', 'app.asar.unpacked') : appPath
-  const entry = path.join(base, 'out', 'main', 'mcp-q-server.cjs')
+  const entry = path.join(base, 'out', 'main', bundle)
   return existsSync(entry) ? entry : null
 }
 
-/** Q1: servidor MCP de Q (solo memoria). Mismo pipe por proceso que el de LSP. */
-function mcpQServerSpawnSpec(panelId: string): { command: string; args: string[]; env: Record<string, string> } | null {
-  const scriptPath = mcpQServerScriptPath()
+/** Q1: servidor MCP de Q (solo memoria); L5: el del analista (solo laboratorio). Mismo pipe por proceso que el de LSP. */
+function mcpAssistantServerSpawnSpec(bundle: 'mcp-q-server.cjs' | 'mcp-lab-server.cjs', panelId: string): { command: string; args: string[]; env: Record<string, string> } | null {
+  const scriptPath = mcpAssistantServerScriptPath(bundle)
   if (!scriptPath) return null
   return {
     command: process.execPath,
@@ -541,8 +543,12 @@ export class CliAgentRuntime extends EventEmitter {
   private claudeMcpArgs(): string[] {
     if (!this.config) return []
     if (this.config.assistantRole === 'q') {
-      const qSpec = mcpQServerSpawnSpec(this.config.panelId)
+      const qSpec = mcpAssistantServerSpawnSpec('mcp-q-server.cjs', this.config.panelId)
       return qSpec ? ['--mcp-config', JSON.stringify({ mcpServers: { 'amatista-q': qSpec } }), '--strict-mcp-config'] : ['--strict-mcp-config']
+    }
+    if (this.config.assistantRole === 'lab') {
+      const labSpec = mcpAssistantServerSpawnSpec('mcp-lab-server.cjs', this.config.panelId)
+      return labSpec ? ['--mcp-config', JSON.stringify({ mcpServers: { 'amatista-lab': labSpec } }), '--strict-mcp-config'] : ['--strict-mcp-config']
     }
     const mcpSpec = mcpLspServerSpawnSpec(this.config.workspace, this.config.panelId, this.config.isPrincipalChat, this.config.computerUseActive, this.config.browserControlActive)
     return mcpSpec ? ['--mcp-config', JSON.stringify({ mcpServers: { 'amatista-lsp': mcpSpec } })] : []
@@ -557,6 +563,14 @@ export class CliAgentRuntime extends EventEmitter {
         return [
           '--permission-mode', 'default',
           '--allowedTools', ...Q_TOOL_NAMES.map(name => `mcp__amatista-q__${name}`),
+          '--disallowedTools', ...Q_CLAUDE_BLOCKED_TOOLS
+        ]
+      }
+      // L5: el analista, solo el laboratorio (servidor amatista-lab), con las mismas herramientas del CLI bloqueadas.
+      if (this.config.assistantRole === 'lab') {
+        return [
+          '--permission-mode', 'default',
+          '--allowedTools', ...LAB_TOOL_NAMES.map(name => `mcp__amatista-lab__${name}`),
           '--disallowedTools', ...Q_CLAUDE_BLOCKED_TOOLS
         ]
       }

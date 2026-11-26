@@ -28,7 +28,7 @@ import type {
 } from '../shared/types'
 import type { QMemoryItem, QMemoryKind } from '../shared/q-assistant'
 import type { VoiceSummaryResult } from '../shared/voice-conversation'
-import type { LabCycleResult, LabSample, LabStatus } from '../shared/lab'
+import type { LabCycleResult, LabReportRecord, LabReportSummary, LabSample, LabStatus } from '../shared/lab'
 
 type QMemoryResult<T> = { ok: true; value: T } | { ok: false; error: string }
 
@@ -351,7 +351,14 @@ interface UniversalAgentApi {
   labSamples(): Promise<LabSample[]>
   labImportSample(): Promise<{ ok: true; sample: LabSample } | { ok: false; error?: string; cancelled?: boolean }>
   labRemoveSample(sha256: string): Promise<{ ok: boolean }>
-  labRun(sha256: string): Promise<LabCycleResult>
+  /** L3: con { ejecutar: true } main pide la aprobacion dura (dialogo nativo) antes de ejecutar la muestra en la VM. */
+  labRun(sha256: string, request?: { ejecutar?: boolean; segundos?: number; redSimulada?: boolean }): Promise<LabCycleResult>
+  /** L6: informes guardados, uno (validado otra vez al leerlo), una captura (PNG como data URL) y el modo manual. */
+  labReports(sha256?: string): Promise<LabReportSummary[]>
+  labReport(id: string): Promise<LabReportRecord | null>
+  labScreenshot(name: string): Promise<string | null>
+  labManual(sha256: string): Promise<{ ok: boolean; error?: string; cancelled?: boolean }>
+  labPrepareChat(providerId?: string, modelId?: string): Promise<{ workspacePath: string }>
   onVoiceScreenLock(callback: (event: { locked: boolean }) => void): () => void
   onVoiceInstallProgress(callback: (progress: VoiceInstallProgress | null) => void): () => void
   voiceTranscribe(wav: Uint8Array, partial: boolean): Promise<VoiceTranscribeResult>

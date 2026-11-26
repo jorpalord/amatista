@@ -58,6 +58,7 @@ import { isUnsupportedLocalModel, isUnsupportedLocalProvider } from './settings-
 import { isLikelyImageModel } from '../shared/model-capabilities'
 import type { PlanApprovalView, PlanModelOption, PlanNodeRole, PlanTarget, SandboxMode } from '../shared/types'
 import { isQChat } from '../shared/q-assistant'
+import { isLabChat } from '../shared/lab-assistant'
 
 export interface ParallelSubtaskAssignment {
   /** 1..N, en el orden del plan. */
@@ -137,6 +138,7 @@ const ROLE_TEXT: Record<PlanNodeRole, string> = {
 
 function originProblem(originChatId: string): string | null {
   if (isQChat(originChatId)) return 'Q no reparte sub-tareas del taller.'
+  if (isLabChat(originChatId)) return 'El analista del laboratorio no reparte sub-tareas del taller.'
   const origin = sessionRegistry.get(originChatId)
   if (!origin?.activeRuntime || !origin.provider || !origin.model || !origin.activeWorkspace) {
     return 'Este chat no está conectado: parallel_ask necesita su proveedor, su modelo y su carpeta.'
