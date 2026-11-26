@@ -75,12 +75,16 @@ export async function spawnTreeWithGrandchild(): Promise<{ parent: ChildProcessW
   return { parent, grandchildPid }
 }
 
-/** Nunca dejar huerfanos de los propios tests: mata lo que haya sobrevivido y borra la carpeta temporal. */
-export function cleanupFixture(): void {
+/** Nunca dejar huerfanos de los propios tests: mata lo que haya sobrevivido y borra la carpeta temporal.
+ *  En Windows un proceso que esta muriendo todavia tiene abierta la carpeta (su script o su cwd): se espera a cada
+ *  nieto y el borrado reintenta. La causa medida del EPERM (2026-11-26) era el cmd.exe de la terminal, que el test de
+ *  TerminalManager no esperaba; ahora lo espera ahi. Si aun asi no se puede borrar, falla: seria un huerfano real. */
+export async function cleanupFixture(): Promise<void> {
   for (const pid of grandchildren) {
     if (isAlive(pid)) {
       try { process.kill(pid) } catch { /* ya murio */ }
+      await waitUntilDead(pid)
     }
   }
-  fs.rmSync(dir, { recursive: true, force: true })
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
 }

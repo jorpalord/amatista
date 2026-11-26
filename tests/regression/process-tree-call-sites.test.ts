@@ -69,6 +69,12 @@ test('TerminalManager.stop(): mata tambien lo que un comando dejo corriendo en s
   const result = await terminal.runCommand(`start "" /b ${grandchildCommand(pidFile)}`)
   assert.equal(result.ok, true, result.output)
   const grandchildPid = await waitForPid(pidFile)
+  // El cmd.exe persistente de la terminal: su cwd es el workspace temporal. Sin esperarlo, el test terminaba con el
+  // taskkill todavia en curso y el after() no podia borrar la carpeta (EPERM en 1 de cada 2-3 corridas de la suite,
+  // medido 2026-11-26: quedaba justo ws-N). Igual que los otros tests de este archivo, el propio padre tiene que morir.
+  const shellPid = (terminal as unknown as { child: { pid?: number } | null }).child?.pid
+  assert.ok(shellPid, 'la terminal no arranco su cmd.exe')
   terminal.stop()
   assert.equal(await waitUntilDead(grandchildPid), true, `el proceso ${grandchildPid} lanzado desde la terminal sigue vivo: quedo huerfano`)
+  assert.equal(await waitUntilDead(shellPid), true, `el cmd.exe ${shellPid} de la terminal sigue vivo`)
 })
