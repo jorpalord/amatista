@@ -8004,6 +8004,18 @@ Detalle: `docs/_experiments/banco-de-pruebas/L5.md`.
 - **Regla 6 del banco de pruebas:** lo que sale de una muestra le llega envuelto como dato no confiable (`wrapUntrustedLabData`), con tope y sin que la muestra pueda cerrar la marca.
 - **Ejecutar** usa el mismo diálogo nativo que la pantalla (`confirmExecution`). Ni «confiar» ni el teléfono lo cubren.
 
+### Banco de pruebas L4 — los pedidos HTTP de la red simulada, por proceso
+
+Detalle: `docs/_experiments/banco-de-pruebas/L4.md` («HTTP por proceso»).
+
+- **Esquema** (`src/shared/lab.ts`): cada `dinamico.simulada.http[]` lleva `proceso: string | null` («nombre (pid)»). `null` = sin proceso. `validateDynamic` acepta texto con tope, `null`, vacío (→ `null`) o ausente (→ `null`, los informes de antes); cualquier otro tipo rechaza el informe.
+- **De dónde sale** (`Read-FakeNetLog` en `src/main/lab-agent.ts`): del resumen «Network-Based Indicators» que FakeNet-NG 3.5 imprime al pararse, cruzado con cada pedido del servidor HTTP por método, URI y Host recortados a 40 como el resumen.
+  - Se asigna solo si las cuentas coinciden y es un único proceso o pedidos idénticos.
+  - Si no, queda `null`. **Nunca** se inventa un proceso.
+- **Filtro:** se descartan solo los pedidos con un proceso conocido fuera del árbol de la muestra (Sysmon más `Update-ArbolVivo`). Los `null` se muestran. Sin árbol conocido, todos. El tope `simHttp` va después del filtro.
+- **Registro de FakeNet como dato no confiable:** cada línea se reconoce solo al principio, con fecha y registro (`$FN_PRE`; el Diverter con su ancho exacto, `$FN_DIV`), y se parte solo en LF. Así, lo que la muestra manda en cabeceras o cuerpos no se hace pasar por el Diverter ni por un servidor. Vale para DNS, HTTP, `requested`, `from:`/`pid:` y el resumen.
+- **Pantalla:** cada pedido con su proceso, o «sin proceso».
+
 ### VZ2 — Modo conversación por voz
 
 **Contrato:**

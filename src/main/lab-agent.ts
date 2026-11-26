@@ -508,32 +508,86 @@ function Get-Arbol($eventos, [string]$imagen) {
   return @{ guids = $guids; pids = $pids }
 }
 
-# L4: lee el registro de FakeNet-NG. DNS: todas las consultas; HTTP: metodo, ruta, puerto y Host; conexiones: las que
-# redirigio el Diverter, con el proceso, solo las del arbol de la muestra si se conoce (pids vacio = todas).
+# L4: lee el registro de FakeNet-NG. DNS: todas las consultas; HTTP: metodo, ruta, puerto, Host y proceso; conexiones: las
+# que redirigio el Diverter, con el proceso. HTTP y conexiones, solo las del arbol de la muestra si se conoce (pids vacio =
+# todas).
+# HTTP por proceso: el servidor HTTP de FakeNet 3.5 no anota ni el PID ni el puerto de origen, y la linea "requested" del
+# Diverter tampoco trae el puerto de origen. Lo que si hay (codigo de FakeNet 3.5, diverterbase.py): cada servidor le pasa
+# al Diverter el puerto de origen de cada pedido (logNbi), el Diverter lo cruza con su tabla puerto de origen -> proceso, y
+# AL PARARSE imprime el resumen "Network-Based Indicators" por proceso: "[n] Process ID: pid, Process Name: nombre",
+# "Protocol: http", "Source port", "Destination port" y "-Method", "-URI", "-Host"... recortados a 40 caracteres + "...".
+# Cada pedido del servidor HTTP se cruza con esas entradas por metodo, URI y Host (recortados igual). Si no se puede saber
+# de que proceso es (FakeNet cortado sin resumen, sin entrada, o pedidos distintos que el recorte vuelve iguales y son de
+# procesos distintos), el pedido queda "sin proceso" (null) y se muestra igual: nunca se le inventa uno.
+# Lineas ancladas al principio, con la fecha y el registro que las escribio: lo que manda la muestra (cabeceras, cuerpos)
+# tambien aparece en el registro, pero dentro de lineas de los servidores o en restos de menos de 40 caracteres (el recorte
+# del resumen), mas cortos que el prefijo de 42 del Diverter; asi no se puede hacer pasar por el Diverter ni por otro
+# servidor. Se parte solo en LF: un CR suelto en una cabecera no arma una linea nueva.
+$FN_PRE = '^\d\d/\d\d/\d\d \d\d:\d\d:\d\d [^\[]{1,8}\['
+$FN_DIV = $FN_PRE + ' {10}Diverter\] '
+$FN_TOPE = 5000
+
+function Get-NbiCorto([string]$v) {
+  if ($v.Length -gt 40) { return $v.Substring(0, 40) + '...' }
+  return $v
+}
+
 function Read-FakeNetLog([string]$archivo, $pidsMuestra) {
   $dnsF = New-Object System.Collections.Generic.List[string]
-  $httpF = New-Object System.Collections.Generic.List[object]
+  $httpTodos = New-Object System.Collections.Generic.List[object]
+  $nbis = New-Object System.Collections.Generic.List[object]
   $conF = New-Object System.Collections.Generic.List[object]
   $vistosFn = New-Object 'System.Collections.Generic.HashSet[string]'
   $ultimoHttp = $null
   $hacia = $null
-  foreach ($l in (Get-Content -LiteralPath $archivo -ErrorAction Stop)) {
-    if ($l -match "Received (\w+) request for domain '([^']+)'") {
+  $nbiProc = $null
+  $nbiProto = $null
+  $nbiAct = $null
+  $texto = [IO.File]::ReadAllText($archivo, [Text.Encoding]::Default)
+  foreach ($l in $texto.Split([char]10)) {
+    $l = $l.TrimEnd([char]13)
+    if ($l -match ($FN_PRE + " *DNS Server\] Received (\w+) request for domain '([^']+)'")) {
       $q = Limit-Text ($Matches[1] + ' ' + $Matches[2]) 300
       if ($dnsF.Count -lt $DLIM.simDns -and $vistosFn.Add('d|' + $q)) { $dnsF.Add($q) }
       continue
     }
-    if ($l -match '\[\s*HTTPListener(\d+)\]\s+(GET|POST|PUT|HEAD|DELETE|OPTIONS|PATCH|CONNECT)\s+(\S+)\s+HTTP/') {
+    if ($l -match ($FN_PRE + ' *HTTPListener(\d+)\]\s+(GET|POST|PUT|HEAD|DELETE|OPTIONS|PATCH|CONNECT) (\S+) HTTP/')) {
       $ultimoHttp = $null
-      if ($httpF.Count -lt $DLIM.simHttp) {
-        $ultimoHttp = [ordered]@{ metodo = $Matches[2]; host = $null; ruta = (Limit-Text $Matches[3] 300); puerto = [int]$Matches[1] }
-        $httpF.Add($ultimoHttp)
+      if ($httpTodos.Count -lt $FN_TOPE) {
+        $ultimoHttp = @{ metodo = $Matches[2]; host = $null; ruta = $Matches[3]; puerto = [int]$Matches[1]; pid = $null; proceso = $null }
+        $httpTodos.Add($ultimoHttp)
       }
       continue
     }
-    if ($ultimoHttp -and -not $ultimoHttp.host -and $l -match '\[\s*HTTPListener\d+\]\s+Host:\s*(\S+)') { $ultimoHttp.host = Limit-Text $Matches[1] 300; continue }
+    if ($ultimoHttp -and $null -eq $ultimoHttp.host -and $l -match ($FN_PRE + ' *HTTPListener\d+\]\s+Host:\s*(\S+)')) { $ultimoHttp.host = $Matches[1]; continue }
+    # Resumen NBI del Diverter (al pararse FakeNet): proceso, protocolo y cada pedido con sus campos.
+    if ($l -match ($FN_DIV + '\[\d+\] Process ID: (\S+), Process Name: (.*)$')) {
+      $pidN = 0
+      $nbiProc = @{ pid = $null; proceso = $null }
+      if ([int]::TryParse($Matches[1], [ref]$pidN)) { $nbiProc = @{ pid = $pidN; proceso = (Limit-Text ($Matches[2].Trim() + ' (' + $pidN + ')') 300) } }
+      $nbiProto = $null
+      $nbiAct = $null
+      continue
+    }
+    if ($nbiProc -and $l -match ($FN_DIV + '\s+Protocol: (\S+)$')) { $nbiProto = $Matches[1]; $nbiAct = $null; continue }
+    if ($nbiProc -and $l -match ($FN_DIV + '\s+\d+\.Transport Layer Protocol: ')) {
+      $nbiAct = $null
+      if ($nbiProto -eq 'http' -and $nbis.Count -lt $FN_TOPE) {
+        $nbiAct = @{ pid = $nbiProc.pid; proceso = $nbiProc.proceso; metodo = $null; uri = $null; host = '' }
+        $nbis.Add($nbiAct)
+      }
+      continue
+    }
+    if ($nbiAct -and $l -match ($FN_DIV + '\s+-([^:]+): (.*)$')) {
+      $clave = $Matches[1]
+      $valor = $Matches[2]
+      if ($clave -ceq 'Method') { $nbiAct.metodo = $valor }
+      elseif ($clave -ceq 'URI') { $nbiAct.uri = $valor }
+      elseif ($clave -ieq 'Host' -and $nbiAct.host -eq '') { $nbiAct.host = $valor.Trim() }
+      continue
+    }
     # Formato real de FakeNet-NG 3.5 (medido en la VM): "[Diverter] proceso.exe (pid) requested TCP ip:puerto".
-    if ($l -match '\[\s*Diverter\]\s+(.+?)\s+\((\d+)\)\s+requested\s+(TCP|UDP)\s+(\S+)') {
+    if ($l -match ($FN_DIV + '(.+?)\s+\((\d+)\)\s+requested\s+(TCP|UDP)\s+(\S+)')) {
       $pidC = [int]$Matches[2]
       $nombreC = $Matches[1].Trim()
       $destinoC = $Matches[3] + ' ' + $Matches[4]
@@ -543,8 +597,8 @@ function Read-FakeNetLog([string]$archivo, $pidsMuestra) {
       continue
     }
     # Formato del README de otras versiones: "from: a -> b" y despues "pid: N name: X".
-    if ($l -match '\sfrom:\s*\S+\s*->\s*(\S+)') { $hacia = $Matches[1]; continue }
-    if ($hacia -and $l -match 'pid:\s*(\d+)\s+name:\s*(.+)$') {
+    if ($l -match ($FN_DIV + '\s*from:\s*\S+\s*->\s*(\S+)')) { $hacia = $Matches[1]; continue }
+    if ($hacia -and $l -match ($FN_DIV + '\s*pid:\s*(\d+)\s+name:\s*(.+)$')) {
       $pidC = [int]$Matches[1]
       $nombreC = $Matches[2].Trim()
       if (($pidsMuestra.Count -eq 0 -or $pidsMuestra.Contains($pidC)) -and $conF.Count -lt $DLIM.simConexiones -and $vistosFn.Add('c|' + $hacia + '|' + $nombreC)) {
@@ -553,6 +607,40 @@ function Read-FakeNetLog([string]$archivo, $pidsMuestra) {
       $hacia = $null
       continue
     }
+  }
+
+  # HTTP: cada pedido con su proceso, por grupos de metodo + URI + Host tal como los recorta el resumen NBI.
+  # Diccionario de .NET (distingue mayusculas, a diferencia de @{}); separador LF, que no puede estar en una linea.
+  $sep = [string][char]10
+  $grupos = New-Object 'System.Collections.Generic.Dictionary[string,object]'
+  foreach ($h in $httpTodos) {
+    $k = $h.metodo + $sep + (Get-NbiCorto $h.ruta) + $sep + (Get-NbiCorto ([string]$h.host))
+    if (-not $grupos.ContainsKey($k)) { $grupos[$k] = @{ l = (New-Object System.Collections.Generic.List[object]); n = (New-Object System.Collections.Generic.List[object]) } }
+    $grupos[$k].l.Add($h)
+  }
+  foreach ($e in $nbis) {
+    if ($null -eq $e.metodo -or $null -eq $e.uri) { continue }
+    $k = $e.metodo + $sep + $e.uri + $sep + $e.host
+    if ($grupos.ContainsKey($k)) { $grupos[$k].n.Add($e) }
+  }
+  foreach ($g in $grupos.Values) {
+    if ($g.n.Count -ne $g.l.Count) { continue }
+    $procs = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($e in $g.n) { [void]$procs.Add([string]$e.proceso) }
+    $completos = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($h in $g.l) { [void]$completos.Add($h.ruta + $sep + [string]$h.host) }
+    # Un solo proceso: todos son suyos. Varios procesos: solo si los pedidos son identicos (entonces da igual cual es cual).
+    if ($procs.Count -eq 1 -or $completos.Count -eq 1) {
+      for ($i = 0; $i -lt $g.l.Count; $i++) { $g.l[$i].pid = $g.n[$i].pid; $g.l[$i].proceso = $g.n[$i].proceso }
+    }
+  }
+  $httpF = New-Object System.Collections.Generic.List[object]
+  foreach ($h in $httpTodos) {
+    if ($httpF.Count -ge $DLIM.simHttp) { break }
+    if ($null -ne $h.pid -and $pidsMuestra.Count -gt 0 -and -not $pidsMuestra.Contains([int]$h.pid)) { continue }
+    $hostF = $null
+    if ($null -ne $h.host) { $hostF = Limit-Text $h.host 300 }
+    $httpF.Add([ordered]@{ metodo = $h.metodo; host = $hostF; ruta = (Limit-Text $h.ruta 300); puerto = $h.puerto; proceso = $h.proceso })
   }
   return @{ dns = $dnsF.ToArray(); http = $httpF.ToArray(); conexiones = $conF.ToArray() }
 }
@@ -774,8 +862,9 @@ if ($verificada -and $destino -and $orden -and $orden.ejecutar -eq $true) {
   } catch { if (-not $dError) { $dError = 'leer lo que hizo la muestra: ' + (Limit-Text $_.Exception.Message 250) } }
 
   Write-Progreso 'dinamico: Sysmon leido'
-  # L4: lo que contesto FakeNet. DNS: todas las consultas (Windows tambien pregunta); conexiones: solo las del arbol de
-  # la muestra si se conoce (el Diverter dice el pid y el nombre de cada una).
+  # L4: lo que contesto FakeNet. DNS: todas las consultas (Windows tambien pregunta); HTTP y conexiones: solo las del
+  # arbol de la muestra si se conoce (el Diverter dice el pid de cada conexion y, en su resumen, el de cada pedido HTTP).
+  # El arbol: el de Sysmon mas los PIDs que se vieron vivos (Update-ArbolVivo), como en el resumen de Procmon.
   if ($fnEntrada) {
     $simDns = New-Object System.Collections.Generic.List[string]
     $simHttp = New-Object System.Collections.Generic.List[object]
@@ -784,6 +873,7 @@ if ($verificada -and $destino -and $orden -and $orden.ejecutar -eq $true) {
       if (-not (Test-Path -LiteralPath $fnLog)) { throw 'FakeNet-NG no dejo su registro' }
       $pidsMuestra = New-Object 'System.Collections.Generic.HashSet[int]'
       if ($arbol) { foreach ($p in $arbol.pids) { [void]$pidsMuestra.Add([int]$p) } }
+      if ($conocidos) { foreach ($p in $conocidos) { [void]$pidsMuestra.Add([int]$p) } }
       $leido = Read-FakeNetLog $fnLog $pidsMuestra
       foreach ($x in $leido.dns) { $simDns.Add($x) }
       foreach ($x in $leido.http) { $simHttp.Add($x) }

@@ -338,8 +338,11 @@ export interface LabSimulatedNet {
   error: string | null
   /** Consultas DNS ("A ejemplo.invalid"). */
   dns: string[]
-  /** Pedidos HTTP/HTTPS que llegaron a sus servidores falsos. */
-  http: Array<{ metodo: string; host: string; ruta: string; puerto: number }>
+  /**
+   * Pedidos HTTP/HTTPS que llegaron a sus servidores falsos, solo los del arbol de la muestra si se conoce. `proceso`
+   * ("nombre (pid)") sale del resumen de FakeNet; null = sin proceso (FakeNet no dio con que cruzarlo, o informes de antes).
+   */
+  http: Array<{ metodo: string; host: string; ruta: string; puerto: number; proceso: string | null }>
   /** Conexiones que el Diverter redirigio, con el proceso que las hizo (destino ip:puerto). */
   conexiones: Array<{ destino: string; proceso: string }>
 }
@@ -399,7 +402,7 @@ function validateDynamic(raw: unknown): LabDynamic {
         dns: list(s.dns, 'dinamico.simulada.dns', L.simDns, (x, f) => t(x, f)),
         http: list(s.http, 'dinamico.simulada.http', L.simHttp, (x, f) => {
           const h = record(x, f)
-          return { metodo: t(h.metodo, `${f}.metodo`), host: nullableText(h.host, `${f}.host`, L.texto) ?? '', ruta: t(h.ruta, `${f}.ruta`), puerto: int(h.puerto, `${f}.puerto`, 65535) }
+          return { metodo: t(h.metodo, `${f}.metodo`), host: nullableText(h.host, `${f}.host`, L.texto) ?? '', ruta: t(h.ruta, `${f}.ruta`), puerto: int(h.puerto, `${f}.puerto`, 65535), proceso: nullableText(h.proceso, `${f}.proceso`, L.texto) || null }
         }),
         conexiones: list(s.conexiones, 'dinamico.simulada.conexiones', L.simConexiones, (x, f) => {
           const c = record(x, f)

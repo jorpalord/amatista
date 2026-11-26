@@ -127,7 +127,7 @@ export function ReportView({ record, screenshots: given }: { record: LabReportRe
               {!d.simulada.ok && <p className="lab-high">FakeNet no pudo registrar los intentos: {d.simulada.error ?? ''}</p>}
               <List items={[
                 ...d.simulada.dns.map(q => `DNS ${q}`),
-                ...d.simulada.http.map(h => `${h.metodo} ${h.host || '?'}${h.ruta} (puerto ${h.puerto})`),
+                ...d.simulada.http.map(h => `${h.proceso ?? 'sin proceso'} -> ${h.metodo} ${h.host || '?'}${h.ruta} (puerto ${h.puerto})`),
                 ...d.simulada.conexiones.map(c => `${c.proceso} -> ${c.destino}`)
               ]} />
             </Section>

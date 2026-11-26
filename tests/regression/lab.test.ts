@@ -391,7 +391,8 @@ test('L3, seccion dinamico: el esquema, sus topes y sus tipos; procmon puede fal
     ['archivos sin su forma', d => { d.archivos = ['a'] }],
     ['L4: simulada sin ok booleano', d => { d.simulada = { ok: 'si', error: null, dns: [], http: [], conexiones: [] } }],
     ['L4: simulada con un puerto fuera de rango', d => { d.simulada = { ok: true, error: null, dns: [], http: [{ metodo: 'GET', host: 'a', ruta: '/', puerto: 99999 }], conexiones: [] } }],
-    ['L4: simulada sin listas', d => { d.simulada = { ok: true, error: null } }]
+    ['L4: simulada sin listas', d => { d.simulada = { ok: true, error: null } }],
+    ['L4: simulada con un proceso HTTP que no es texto', d => { d.simulada = { ok: true, error: null, dns: [], http: [{ metodo: 'GET', host: 'a', ruta: '/', puerto: 80, proceso: 8448 }], conexiones: [] } }]
   ]
   for (const [nombre, romper] of bad) {
     const d = dynamicSection()
@@ -403,12 +404,15 @@ test('L3, seccion dinamico: el esquema, sus topes y sus tipos; procmon puede fal
   conRed.simulada = {
     ok: true, error: null, extra: '<b>',
     dns: Array(150).fill('A x.invalid'),
-    http: [{ metodo: 'GET', host: null, ruta: '/a', puerto: 80, extra: 1 }],
+    // proceso: el de FakeNet, null (sin proceso), vacio (= null) o ausente (informes de antes: sin proceso).
+    http: [{ metodo: 'GET', host: null, ruta: '/a', puerto: 80, extra: 1 }, { metodo: 'GET', host: 'h', ruta: '/b', puerto: 80, proceso: 'red.exe (8448)' },
+      { metodo: 'GET', host: 'h', ruta: '/c', puerto: 80, proceso: null }, { metodo: 'GET', host: 'h', ruta: '/d', puerto: 80, proceso: '' }],
     conexiones: [{ destino: '203.0.113.77:80', proceso: 'x.exe (1)' }]
   }
   const red = validateLabReport({ ...goodReport(), dinamico: conRed }, SHA)
   assert.ok(red.ok, red.ok ? '' : red.error)
-  assert.deepEqual(red.report.dinamico!.simulada!.http, [{ metodo: 'GET', host: '', ruta: '/a', puerto: 80 }])
+  assert.deepEqual(red.report.dinamico!.simulada!.http, [{ metodo: 'GET', host: '', ruta: '/a', puerto: 80, proceso: null }, { metodo: 'GET', host: 'h', ruta: '/b', puerto: 80, proceso: 'red.exe (8448)' },
+    { metodo: 'GET', host: 'h', ruta: '/c', puerto: 80, proceso: null }, { metodo: 'GET', host: 'h', ruta: '/d', puerto: 80, proceso: null }])
   assert.equal(red.report.dinamico!.simulada!.dns.length, 100)
   assert.equal('extra' in red.report.dinamico!.simulada!, false)
   assert.equal(validateLabReport({ ...goodReport(), dinamico: dynamicSection() }, SHA).ok && ok.report.dinamico!.simulada, null)
@@ -503,7 +507,8 @@ test('L3, capturas: solo un PNG (firma) y con tope de tamano', () => {
   assert.equal(isValidScreenshot(png.subarray(0, 8)), false, 'solo la firma no')
 })
 
-test('L4, registro de FakeNet (Read-FakeNetLog del agente real): DNS, HTTP con su Host, y solo las conexiones de la muestra', () => {
+/** Corre Read-FakeNetLog del agente REAL (PowerShell 5.1) sobre un registro de FakeNet; `pids` = el arbol de la muestra. */
+function readFakeNet(dirName: string, log: string, pids: string): Record<string, unknown> {
   const piece = (from: string, to: string): string => {
     const a = LAB_AGENT_PS1.indexOf(from)
     const b = LAB_AGENT_PS1.indexOf(to, a)
@@ -513,8 +518,22 @@ test('L4, registro de FakeNet (Read-FakeNetLog del agente real): DNS, HTTP con s
   const script = [
     piece('function Limit-Text(', '\n}\n') + '\n}\n',
     piece('$DLIM = @{', '\n') + '\n',
-    piece('function Read-FakeNetLog(', '\nif ($verificada -and $destino -and $orden -and $orden.ejecutar -eq $true)')
+    piece('$FN_PRE = ', '\nif ($verificada -and $destino -and $orden -and $orden.ejecutar -eq $true)')
   ].join('\n')
+  const dir = path.join(temp, dirName)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'fakenet.log'), log, 'utf8')
+  const ps = script + '\n' +
+    `$p = New-Object 'System.Collections.Generic.HashSet[int]'; foreach ($x in @(${pids})) { [void]$p.Add($x) }\n` +
+    `$r = Read-FakeNetLog '${path.join(dir, 'fakenet.log')}' $p\n` +
+    '[Console]::Out.Write(($r | ConvertTo-Json -Depth 5 -Compress))\n'
+  fs.writeFileSync(path.join(dir, 'leer.ps1'), '﻿' + ps, 'utf8')
+  const out = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'leer.ps1')], { encoding: 'utf8', timeout: 60_000 })
+  assert.equal(out.status, 0, out.stderr)
+  return JSON.parse(out.stdout) as Record<string, unknown>
+}
+
+test('L4, registro de FakeNet (Read-FakeNetLog del agente real): DNS, HTTP con su Host, y solo las conexiones de la muestra', () => {
   // Formato de las lineas segun el README de FakeNet-NG 3.5 (con su prefijo de fecha).
   const log = [
     '11/25/26 04:30:01 PM [          FakeNet] Loaded configuration file: configs\\default.ini',
@@ -540,24 +559,13 @@ test('L4, registro de FakeNet (Read-FakeNetLog del agente real): DNS, HTTP con s
     '11/25/26 04:30:08 PM [   HTTPListener443]   POST /api HTTP/1.1',
     '11/25/26 04:30:08 PM [   HTTPListener443]   Host: api.ejemplo.invalid'
   ].join('\r\n')
-  const dir = path.join(temp, 'fakenet')
-  fs.mkdirSync(dir, { recursive: true })
-  fs.writeFileSync(path.join(dir, 'fakenet.log'), log, 'utf8')
-  const run = (pids: string): Record<string, unknown> => {
-    const ps = script + '\n' +
-      `$p = New-Object 'System.Collections.Generic.HashSet[int]'; foreach ($x in @(${pids})) { [void]$p.Add($x) }\n` +
-      `$r = Read-FakeNetLog '${path.join(dir, 'fakenet.log')}' $p\n` +
-      '[Console]::Out.Write(($r | ConvertTo-Json -Depth 5 -Compress))\n'
-    fs.writeFileSync(path.join(dir, 'leer.ps1'), '﻿' + ps, 'utf8')
-    const out = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'leer.ps1')], { encoding: 'utf8', timeout: 60_000 })
-    assert.equal(out.status, 0, out.stderr)
-    return JSON.parse(out.stdout) as Record<string, unknown>
-  }
+  const run = (pids: string): Record<string, unknown> => readFakeNet('fakenet', log, pids)
   const muestra = run('4321')
   assert.deepEqual(muestra.dns, ['A descargas.ejemplo.invalid', 'AAAA otro.ejemplo.invalid'], 'sin repetidos')
+  // Sin el resumen NBI (FakeNet cortado antes de pararse): los pedidos quedan, "sin proceso"; no se les inventa uno.
   assert.deepEqual(muestra.http, [
-    { metodo: 'GET', host: 'descargas.ejemplo.invalid', ruta: '/actualizar.bin', puerto: 80 },
-    { metodo: 'POST', host: 'api.ejemplo.invalid', ruta: '/api', puerto: 443 }
+    { metodo: 'GET', host: 'descargas.ejemplo.invalid', ruta: '/actualizar.bin', puerto: 80, proceso: null },
+    { metodo: 'POST', host: 'api.ejemplo.invalid', ruta: '/api', puerto: 443, proceso: null }
   ])
   assert.deepEqual(muestra.conexiones, [
     { destino: '203.0.113.77:80', proceso: 'muestra.exe (4321)' },
@@ -565,6 +573,135 @@ test('L4, registro de FakeNet (Read-FakeNetLog del agente real): DNS, HTTP con s
   ], 'las de svchost no son de la muestra (en los dos formatos)')
   const todas = run('')
   assert.equal((todas.conexiones as unknown[]).length, 4, 'sin arbol conocido, todas')
+})
+
+test('L4, HTTP por proceso (Read-FakeNetLog del agente real): con el resumen NBI de FakeNet 3.5, solo los pedidos del arbol de la muestra', () => {
+  // Formato EXACTO de FakeNet-NG 3.5 (su codigo, v3.5): registro '%(asctime)s [%(name)18s] %(message)s' con fecha
+  // '%m/%d/%y %I:%M:%S %p'. El servidor HTTP anota el pedido y sus cabeceras SIN pid ni puerto de origen; el Diverter
+  // anota "proceso (pid) requested ..." y, al pararse, el resumen NBI (prettyPrintNbi de diverterbase.py): por proceso,
+  // cada pedido con su puerto de origen y sus campos recortados a 40 caracteres + "...".
+  const pre = (nombre: string): string => `11/25/26 04:31:07 PM [${nombre.padStart(18)}] `
+  const D = pre('Diverter')
+  const corto = (v: string): string => (v.length > 40 ? v.slice(0, 40) + '...' : v)
+  const pedido = (puerto: number, metodo: string, ruta: string, host: string, extra: string[] = []): string[] => {
+    const L = pre(`HTTPListener${puerto}`)
+    return [`${L}Received a ${metodo} request.`, L + '-'.repeat(80), `${L}  ${metodo} ${ruta} HTTP/1.1`, `${L}  Host: ${host}`,
+      ...extra.map(x => `${L}  ${x}`), `${L}  Connection: Keep-Alive`, `${L}  `]
+  }
+  type Nbi = { sport: number; dport: number; metodo: string; ruta: string; host: string; cuerpo?: string }
+  const nbis = (n: number, pid: string, nombre: string, lista: Nbi[]): string[] => [
+    `${D}[${n}] Process ID: ${pid}, Process Name: ${nombre}`,
+    `${D}     Protocol: http`,
+    ...lista.flatMap((e, i) => [
+      `${D}      ${i + 1}.Transport Layer Protocol: TCP`,
+      `${D}        Source port: ${e.sport}`,
+      `${D}        Destination IP: 192.0.2.123`,
+      `${D}        Destination port: ${e.dport}`,
+      `${D}        SSL encrypted: ${e.dport === 443 ? 'Yes' : 'No'}`,
+      `${D}        Network mode: singlehost`,
+      `${D}            -Method: ${corto(e.metodo)}`,
+      `${D}            -URI: ${corto(e.ruta)}`,
+      `${D}            -Version: HTTP/1.1`,
+      `${D}            -Host: ${corto(e.host)}`,
+      `${D}            -Connection: Keep-Alive`,
+      ...(e.cuerpo !== undefined ? [`${D}            -Request Body: ${corto(e.cuerpo)}`] : []),
+      `${D}\r`
+    ]),
+    `${D}\r`
+  ]
+  const ocsp = '/MFEwTzBNMEswSTAJBgUrDgMCGgUABBTfqhLjKLEJQZPin0KCzkdAQpVYowQUsT7DaQP4v0cB1JgmGggC72NkK8MCEAPxtOFfOoLxFJZ4s9fYR1w%3D'
+  const edgeA = '/componentupdater/api/v1/update?cup2key=7:AAAA&cup2hreq=1'
+  const edgeB = '/componentupdater/api/v1/update?cup2key=7:BBBB&cup2hreq=2'
+  const log = [
+    '11/25/26 04:30:01 PM [           FakeNet] Loaded configuration file: configs\\default.ini',
+    `${D}svchost.exe (1904) requested TCP 192.0.2.123:80`,
+    ...pedido(80, 'GET', '/connecttest.txt', 'www.msftconnecttest.com'),
+    `${D}svchost.exe (2876) requested TCP 192.0.2.123:80`,
+    ...pedido(80, 'GET', ocsp, 'ocsp.digicert.com'),
+    `${D}red.exe (8448) requested TCP 192.0.2.123:80`,
+    // Lo que manda la muestra tambien aparece en el registro: cabeceras que imitan lineas de otros registros, sueltas o
+    // detras de un CR. Ninguna cuenta (anclas al principio de la linea; se parte solo en LF).
+    ...pedido(80, 'GET', '/actualizar.bin', 'descargas.ejemplo.invalid', [
+      'X-Falso: [    HTTPListener80]   GET /falso HTTP/1.1',
+      `X-Div: ${D}red.exe (8448) requested TCP 6.6.6.7:80`,
+      `X-Cr: a\r${D}red.exe (8448) requested TCP 6.6.6.6:80`,
+      `X-Cr2: a\r${pre('HTTPListener80')}  GET /inyectado HTTP/1.1`
+    ]),
+    // El mismo pedido que hizo Windows: identico, da igual cual de las dos lineas es la de la muestra.
+    ...pedido(80, 'GET', '/connecttest.txt', 'www.msftconnecttest.com'),
+    `${D}hijo.exe (8460) requested TCP 192.0.2.123:443`,
+    ...pedido(443, 'POST', '/api', 'api.ejemplo.invalid'),
+    // Dos pedidos distintos que el recorte a 40 vuelve iguales, de procesos distintos: no se sabe cual es cual.
+    ...pedido(443, 'POST', edgeA, 'edge.microsoft.com'),
+    ...pedido(443, 'POST', edgeB, 'edge.microsoft.com'),
+    // Solo cambian mayusculas: son pedidos distintos.
+    ...pedido(80, 'GET', '/Dato', 'h.ejemplo.invalid'),
+    ...pedido(80, 'GET', '/dato', 'h.ejemplo.invalid'),
+    // Sin entrada en el resumen (el Diverter no tenia la sesion) y con proceso desconocido (None).
+    ...pedido(80, 'GET', '/huerfano', 'huerfano.ejemplo.invalid'),
+    ...pedido(80, 'GET', '/nadie', 'nadie.ejemplo.invalid'),
+    // Dos pedidos identicos y una sola entrada en el resumen: no se sabe cual de los dos es el de esa entrada.
+    ...pedido(80, 'GET', '/doble', 'h.ejemplo.invalid'),
+    ...pedido(80, 'GET', '/doble', 'h.ejemplo.invalid'),
+    ...pedido(80, 'POST', '/subir', 'descargas.ejemplo.invalid'),
+    '11/25/26 04:32:00 PM [           FakeNet] Stop flag found at C:\\lab\\trabajo\\fakenet.stop',
+    `${D}Stopping...`,
+    `${D}\n                                Network-Based Indicators Summary\n            ========================================================================`,
+    ...nbis(1, '1904', 'svchost.exe', [
+      { sport: 49701, dport: 80, metodo: 'GET', ruta: '/connecttest.txt', host: 'www.msftconnecttest.com' },
+      { sport: 49720, dport: 80, metodo: 'GET', ruta: '/dato', host: 'h.ejemplo.invalid' },
+      { sport: 49726, dport: 80, metodo: 'GET', ruta: '/doble', host: 'h.ejemplo.invalid' }
+    ]),
+    ...nbis(2, '2876', 'svchost.exe', [{ sport: 49702, dport: 80, metodo: 'GET', ruta: ocsp, host: 'ocsp.digicert.com' }]),
+    ...nbis(3, '8448', 'red.exe', [
+      { sport: 49710, dport: 80, metodo: 'GET', ruta: '/actualizar.bin', host: 'descargas.ejemplo.invalid' },
+      { sport: 49711, dport: 80, metodo: 'GET', ruta: '/connecttest.txt', host: 'www.msftconnecttest.com' },
+      { sport: 49713, dport: 443, metodo: 'POST', ruta: edgeB, host: 'edge.microsoft.com' },
+      { sport: 49719, dport: 80, metodo: 'GET', ruta: '/Dato', host: 'h.ejemplo.invalid' },
+      // Un cuerpo con salto de linea: el resto (menos de 40 caracteres) no se hace pasar por una linea del Diverter.
+      { sport: 49730, dport: 80, metodo: 'POST', ruta: '/subir', host: 'descargas.ejemplo.invalid', cuerpo: 'a\n[          Diverter]  -URI: /otra' }
+    ]),
+    ...nbis(4, '8460', 'hijo.exe', [{ sport: 49712, dport: 443, metodo: 'POST', ruta: '/api', host: 'api.ejemplo.invalid' }]),
+    ...nbis(5, '5120', 'msedge.exe', [{ sport: 49714, dport: 443, metodo: 'POST', ruta: edgeA, host: 'edge.microsoft.com' }]),
+    ...nbis(6, 'None', 'None', [{ sport: 49725, dport: 80, metodo: 'GET', ruta: '/nadie', host: 'nadie.ejemplo.invalid' }]),
+    `${D}Generated new HTML report: report_20261125_163200.html`
+  ].join('\r\n')
+  const muestra = readFakeNet('fakenet-nbi', log, '8448, 8460')
+  assert.deepEqual(muestra.http, [
+    { metodo: 'GET', host: 'descargas.ejemplo.invalid', ruta: '/actualizar.bin', puerto: 80, proceso: 'red.exe (8448)' },
+    { metodo: 'GET', host: 'www.msftconnecttest.com', ruta: '/connecttest.txt', puerto: 80, proceso: 'red.exe (8448)' },
+    { metodo: 'POST', host: 'api.ejemplo.invalid', ruta: '/api', puerto: 443, proceso: 'hijo.exe (8460)' },
+    { metodo: 'POST', host: 'edge.microsoft.com', ruta: edgeA, puerto: 443, proceso: null },
+    { metodo: 'POST', host: 'edge.microsoft.com', ruta: edgeB, puerto: 443, proceso: null },
+    { metodo: 'GET', host: 'h.ejemplo.invalid', ruta: '/Dato', puerto: 80, proceso: 'red.exe (8448)' },
+    { metodo: 'GET', host: 'huerfano.ejemplo.invalid', ruta: '/huerfano', puerto: 80, proceso: null },
+    { metodo: 'GET', host: 'nadie.ejemplo.invalid', ruta: '/nadie', puerto: 80, proceso: null },
+    { metodo: 'GET', host: 'h.ejemplo.invalid', ruta: '/doble', puerto: 80, proceso: null },
+    { metodo: 'GET', host: 'h.ejemplo.invalid', ruta: '/doble', puerto: 80, proceso: null },
+    { metodo: 'POST', host: 'descargas.ejemplo.invalid', ruta: '/subir', puerto: 80, proceso: 'red.exe (8448)' }
+  ], 'los de Windows (svchost: connecttest, OCSP, /dato) no estan; lo que no se puede cruzar queda sin proceso')
+  assert.deepEqual(muestra.conexiones, [
+    { destino: 'TCP 192.0.2.123:80', proceso: 'red.exe (8448)' },
+    { destino: 'TCP 192.0.2.123:443', proceso: 'hijo.exe (8460)' }
+  ], 'ni las de svchost ni las que la muestra escribio en sus cabeceras')
+  const todas = readFakeNet('fakenet-nbi', log, '')
+  const procesos = (todas.http as Array<{ ruta: string; proceso: string | null }>).map(h => `${h.ruta.slice(0, 20)} ${h.proceso}`)
+  assert.deepEqual(procesos, [
+    '/connecttest.txt svchost.exe (1904)',
+    `${ocsp.slice(0, 20)} svchost.exe (2876)`,
+    '/actualizar.bin red.exe (8448)',
+    '/connecttest.txt red.exe (8448)',
+    '/api hijo.exe (8460)',
+    `${edgeA.slice(0, 20)} null`,
+    `${edgeB.slice(0, 20)} null`,
+    '/Dato red.exe (8448)',
+    '/dato svchost.exe (1904)',
+    '/huerfano null',
+    '/nadie null',
+    '/doble null',
+    '/doble null',
+    '/subir red.exe (8448)'
+  ], 'sin arbol conocido, todos, cada uno con su proceso')
 })
 
 test('L3, arbol de procesos (Get-Arbol del agente real): desde la imagen de la muestra, con sus hijos y nietos; nada mas', () => {

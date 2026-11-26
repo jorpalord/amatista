@@ -38,6 +38,12 @@ async function main(): Promise<void> {
   check('FakeNet contesto la consulta DNS de la muestra', Boolean(sim?.dns.some(q => /descargas\.ejemplo\.invalid/i.test(q))), sim?.dns.slice(0, 8).join(', ') || '(ninguna)')
   check('FakeNet recibio el GET de la muestra, con su ruta y su Host', Boolean(sim?.http.some(h => h.metodo === 'GET' && h.ruta === '/actualizar.bin' && /descargas\.ejemplo\.invalid/i.test(h.host))),
     JSON.stringify(sim?.http.slice(0, 4)))
+  // HTTP por proceso (resumen NBI de FakeNet): el GET dice que es de red.exe y no quedan los de Windows (OCSP, CRL,
+  // connecttest, Edge...), ni siquiera como "sin proceso" (FakeNet se paro bien y dejo su resumen).
+  check('el GET de la muestra dice su proceso (red.exe)', Boolean(sim?.http.some(h => h.ruta === '/actualizar.bin' && /^red\.exe \(\d+\)$/.test(h.proceso ?? ''))),
+    JSON.stringify(sim?.http.filter(h => h.ruta === '/actualizar.bin')))
+  check('HTTP solo del arbol de la muestra: ningun pedido de Windows ni sin proceso', Boolean(sim && sim.http.length > 0 && sim.http.every(h => /^red\.exe \(\d+\)$/.test(h.proceso ?? ''))),
+    `${sim?.http.length ?? 0} pedidos: ${JSON.stringify(sim?.http.filter(h => !/^red\.exe /.test(h.proceso ?? '')).slice(0, 4))}`)
   check('la muestra recibio la respuesta falsa (lo dice ella: archivo creado con el codigo HTTP)', Boolean(d?.archivos.creados.some(f => /amatista-l4-respuesta\.txt$/i.test(f))), d?.archivos.creados.filter(f => /amatista/i.test(f)).join(', '))
   check('la PC grabo la placa y NADA salio de la red simulada', Boolean(run.red && !run.red.ilegible && run.red.fuera === 0 && run.red.total > 0), JSON.stringify(run.red))
   const saved = listLabReports(s.sha256)[0]
