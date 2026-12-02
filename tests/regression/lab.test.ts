@@ -29,7 +29,21 @@ import {
   type KeyProtector
 } from '../../src/main/lab-quarantine'
 import { LAB_AGENT_PS1 } from '../../src/main/lab-agent'
-import { isValidScreenshot, listLabReports, MAX_SCREENSHOT_BYTES, readLabReport, readLabScreenshot } from '../../src/main/lab-vm'
+import {
+  isValidScreenshot,
+  LabTimeoutError,
+  listLabReports,
+  MAX_SCREENSHOT_BYTES,
+  probeVerdict,
+  readDpapiCredential,
+  readLabReport,
+  readLabScreenshot,
+  agentBudgetSeconds,
+  AGENT_REPORT_RESERVE_MS,
+  waitForGuest,
+  windowsPowerShellEnv,
+  type RunResult
+} from '../../src/main/lab-vm'
 import { confirmExecution, confirmManual } from '../../src/main/ipc-lab'
 import { getAppDataSubdir } from '../../src/main/app-paths'
 
@@ -728,4 +742,206 @@ test('L3, arbol de procesos (Get-Arbol del agente real): desde la imagen de la m
   const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'arbol.ps1')], { encoding: 'utf8', timeout: 60_000 })
   assert.equal(run.status, 0, run.stderr)
   assert.equal(run.stdout.trim(), 'g1,g2,g3|201,202,203', 'la muestra, su hijo y su nieto (sin mayusculas que importen); ni svchost ni el notepad de otro')
+})
+
+test('Espera a guestcontrol (waitForGuest): guarda el ultimo error, corta en el acto con una falla de la PC, respeta el tope del ciclo', async () => {
+  const NOT_READY: RunResult = { code: 1, stdout: '', stderr: 'VBoxManage.exe: error: Waiting for guest process failed\nVBoxManage.exe: error: The guest execution service is not ready (yet)\n' }
+  const VER: RunResult = { code: 0, stdout: '\r\nMicrosoft Windows [Version 10.0.19045.3803]\r\n', stderr: '' }
+  /** Reloj falso: cada intento tarda 500 ms y la pausa avanza el reloj; `answers` se consume en orden (el ultimo se repite). */
+  const run = async (answers: Array<RunResult | Error>, readyBy = 90_000, deadline = 600_000) => {
+    let t = 0
+    let calls = 0
+    const probe = async (): Promise<RunResult> => {
+      const a = answers[Math.min(calls, answers.length - 1)]
+      calls++
+      t += 500
+      if (a instanceof Error) throw a
+      return a
+    }
+    try {
+      const out = await waitForGuest(probe, readyBy, deadline, () => t, async ms => { t += ms })
+      return { out, calls, t, thrown: null as unknown }
+    } catch (error) {
+      return { out: null, calls, t, thrown: error }
+    }
+  }
+
+  // A. La VM nunca queda lista: se espera hasta readyBy (no antes) y el ultimo error de VBoxManage queda para el mensaje.
+  const a = await run([NOT_READY])
+  assert.equal(a.out?.ready, false)
+  assert.equal(a.out?.hostFailure, null, 'un error de VBoxManage es "todavia no", no una falla de la PC')
+  assert.match(a.out?.lastError ?? '', /^VBoxManage devolvio 1: .*Waiting for guest process failed .*not ready \(yet\)$/)
+  assert.ok(a.t >= 90_000 && a.calls === 60, `espera los 90 s completos, un intento por 1,5 s (hubo ${a.calls} en ${a.t} ms)`)
+
+  // B. Lista al tercer intento: la salida de `ver` con la version de Windows.
+  const b = await run([NOT_READY, NOT_READY, VER])
+  assert.deepEqual([b.out?.ready, b.calls], [true, 3])
+
+  // C. Falla de la PC (la clave de la VM): se corta al PRIMER intento, con su motivo; no se gastan los 90 s.
+  const c = await run([new Error('No se pudo leer la clave de la VM (credencial-vm.txt). Hay que rehacer la VM (L0).')])
+  assert.deepEqual([c.out?.ready, c.calls], [false, 1])
+  assert.match(c.out?.hostFailure ?? '', /clave de la VM \(credencial-vm\.txt\)/)
+  assert.equal(c.out?.lastError, c.out?.hostFailure)
+
+  // D. VBoxManage que no arranca (spawn ENOENT) tambien es de la PC.
+  const d = await run([NOT_READY, new Error('spawn D:\\VirtualBox\\VBoxManage.exe ENOENT')])
+  assert.deepEqual([d.calls, d.out?.hostFailure], [2, 'spawn D:\\VirtualBox\\VBoxManage.exe ENOENT'])
+
+  // E. El tope de UN intento (30 s) es "todavia no": se sigue esperando y queda como ultimo error.
+  const e = await run([new LabTimeoutError('tope de tiempo: VBoxManage.exe guestcontrol'), VER])
+  assert.deepEqual([e.out?.ready, e.out?.hostFailure, e.calls], [true, null, 2])
+  const e2 = await run([new LabTimeoutError('tope de tiempo: VBoxManage.exe guestcontrol')])
+  assert.deepEqual([e2.out?.ready, e2.out?.hostFailure, e2.out?.lastError], [false, null, 'tope de tiempo: VBoxManage.exe guestcontrol'])
+
+  // F. Pasado el tope del CICLO se corta con LabTimeoutError (por un intento que se paso, o entre intentos).
+  const f = await run([new LabTimeoutError('tope de tiempo: VBoxManage.exe guestcontrol')], 90_000, 400)
+  assert.ok(f.thrown instanceof LabTimeoutError && f.calls === 1, 'el tope del intento con el ciclo vencido sube tal cual')
+  assert.equal((f.thrown as Error).message, 'tope de tiempo: VBoxManage.exe guestcontrol', 'sube el error del intento, no uno nuevo')
+  const f2 = await run([NOT_READY], 90_000, 5_000)
+  assert.ok(f2.thrown instanceof LabTimeoutError && /tope de tiempo del ciclo/.test((f2.thrown as Error).message), String(f2.thrown))
+  assert.ok(f2.t < 7_000, 'no sigue intentando despues del tope del ciclo')
+
+  // G. Veredictos sueltos: codigo 0 sin version no es "lista"; sin stderr se usa la ultima linea de stdout; una linea, con tope.
+  assert.equal(probeVerdict({ code: 0, stdout: 'algo', stderr: '' }, null).ready, false)
+  assert.equal(probeVerdict({ code: 0, stdout: 'algo\nmas', stderr: '' }, null).error, 'VBoxManage devolvio 0: mas')
+  assert.equal(probeVerdict({ code: 5, stdout: '', stderr: '' }, null).error, 'VBoxManage devolvio 5')
+  assert.equal(probeVerdict(null, 'x'.repeat(1000)).error?.length, 300)
+  assert.equal(probeVerdict(null, new Error('')).error, 'error sin mensaje')
+  assert.equal(probeVerdict(null, new Error('a\r\n  b')).error, 'a b')
+
+  // H. El ciclo usa la espera y pone sus resultados en el mensaje (antes: "no respondio", sin motivo).
+  const src = fs.readFileSync(path.join(process.cwd(), 'src', 'main', 'lab-vm.ts'), 'utf8')
+  assert.match(src, /const wait = await waitForGuest\(\(\) => guestRun\('C:\\\\Windows\\\\System32\\\\cmd\.exe', \['\/c', 'ver'\]/)
+  assert.match(src, /, readyBy, deadline\)\r?\n {6}ready = wait\.ready\r?\n {6}lastProbeError = wait\.lastError \?\? lastProbeError\r?\n {6}hostFailure = wait\.hostFailure\r?\n/)
+  assert.match(src, /for \(let attempt = 1; attempt <= 2 && !ready && !hostFailure; attempt\+\+\)/, 'con una falla de la PC no se rearranca la VM')
+  assert.match(src, /if \(hostFailure\) throw new Error\(`no se pudo hablar con la VM desde la PC: \$\{hostFailure\}`\)/)
+  assert.match(src, /ni al arrancarla otra vez\$\{lastProbeError \? `\. Ultimo error: \$\{lastProbeError\}` : ''\}`\)/)
+})
+
+test('Clave de la VM con Amatista lanzado desde PowerShell 7: powershell.exe hijo sin el PSModulePath heredado', async () => {
+  // Lo que hereda Electron arrancado desde pwsh (asi lanza Codex): los modulos de PS7 primero. Aca, un
+  // Microsoft.PowerShell.Security que pide PowerShell 7 -- 5.1 da el mismo error medido con el pwsh real de Codex.
+  const dir = fs.mkdtempSync(path.join(temp, 'ps7-'))
+  const mod = path.join(dir, 'ps7mods', 'Microsoft.PowerShell.Security')
+  fs.mkdirSync(mod, { recursive: true })
+  fs.writeFileSync(path.join(mod, 'Microsoft.PowerShell.Security.psd1'),
+    "@{ ModuleVersion = '7.0.0.0'; PowerShellVersion = '7.0'; CompatiblePSEditions = @('Core'); CmdletsToExport = @('ConvertTo-SecureString','ConvertFrom-SecureString') }")
+  const cred = path.join(dir, 'credencial-prueba.txt')
+  const sealed = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', "ConvertTo-SecureString 'clave-de-prueba' -AsPlainText -Force | ConvertFrom-SecureString"], { encoding: 'utf8' })
+  assert.equal(sealed.status, 0, sealed.stderr)
+  fs.writeFileSync(cred, sealed.stdout.trim())
+  // Una sola PSModulePath: si el padre la trae con otra mayuscula (Python la pasa como PSMODULEPATH), un spread mas la
+  // nuestra dejaria dos en el entorno del hijo, y cual gana es azar (medido: el control fallaba a veces).
+  const polluted: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'PSMODULEPATH'))
+  polluted.PSModulePath = `${path.join(dir, 'ps7mods')};${process.env.PSModulePath ?? ''}`
+
+  // Control: con el PSModulePath contaminado, 5.1 no carga ConvertTo-SecureString (asi fallaron los tres ciclos).
+  const control = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Get-Content -LiteralPath '${cred}' | ConvertTo-SecureString | Out-Null`], { env: polluted, encoding: 'utf8' })
+  assert.notEqual(control.status, 0, 'el control tiene que fallar: si no, la prueba no reproduce el caso')
+
+  // La lectura real de la clave, con ese mismo entorno de padre: funciona.
+  assert.equal(await readDpapiCredential(cred, polluted), 'clave-de-prueba')
+  // Y el entorno que arma: sin la variable (con cualquier mayuscula), con todo lo demas.
+  const env = windowsPowerShellEnv({ PSModulePath: 'x', psmodulepath: 'y', Path: 'C:\\Windows', SystemRoot: 'C:\\Windows' })
+  assert.deepEqual(env, { Path: 'C:\\Windows', SystemRoot: 'C:\\Windows' })
+
+  // El ciclo lee la clave de la VM por aca (y no por otro powershell.exe con el entorno heredado).
+  const src = fs.readFileSync(path.join(process.cwd(), 'src', 'main', 'lab-vm.ts'), 'utf8')
+  assert.match(src, /async function labPassword\(\): Promise<string> \{\r?\n {2}if \(cachedPassword\) return cachedPassword\r?\n {2}cachedPassword = await readDpapiCredential\(labPath\('credencial-vm\.txt'\)\)\r?\n {2}return cachedPassword\r?\n\}/)
+  assert.equal(src.match(/runProcess\('powershell\.exe'/g)?.length, 1, 'un solo powershell.exe en la PC: el de readDpapiCredential')
+
+  // Si igual falla, el error dice que dijo PowerShell (antes: "hay que rehacer la VM", sin motivo).
+  fs.writeFileSync(path.join(dir, 'rota.txt'), 'no-es-una-credencial')
+  await assert.rejects(readDpapiCredential(path.join(dir, 'rota.txt')), (error: Error) =>
+    /^No se pudo leer la clave de la VM \(rota\.txt\): \S/.test(error.message) && !/rehacer/.test(error.message))
+})
+
+test('Plazo del agente (Invoke-Tool y Get-SegundosLibres reales): cada herramienta con lo que queda, el arbol muerto al pasarse, informe parcial', () => {
+  const cut = (from: string, to: string): string => {
+    const a = LAB_AGENT_PS1.indexOf(from)
+    const b = LAB_AGENT_PS1.indexOf(to, a)
+    assert.ok(a >= 0 && b > a, `no esta el bloque ${from}`)
+    return LAB_AGENT_PS1.slice(a, b)
+  }
+  const dir = path.join(temp, 'plazo')
+  fs.mkdirSync(path.join(dir, 'out'), { recursive: true })
+  const marca = path.join(dir, 'rapido-corrio.txt')
+  const header = cut('$PLAZO = 0', '$sinTiempo = New-Object') + '$sinTiempo = New-Object System.Collections.Generic.List[string]\n'
+  const nota = cut('if ($sinTiempo.Count -gt 0)', '\n')
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    `$salida = '${path.join(dir, 'out')}'`,
+    '$notas = New-Object System.Collections.Generic.List[string]',
+    '$orden = $null',
+    header,
+    '[Console]::Out.WriteLine("arg=" + $PLAZO)',
+    cut('function Limit-Text(', 'function Get-Entropy('),
+    // Herramientas de prueba: "lento" deja un nieto (ping) que tiene que morir con el arbol; "rapido" deja una marca.
+    "$rutas = @{ lento = 'C:\\Windows\\System32\\cmd.exe'; rapido = 'C:\\Windows\\System32\\cmd.exe' }",
+    'New-Item -ItemType Directory -Force $trabajo | Out-Null',
+    "function Get-Ping { @(Get-CimInstance Win32_Process -Filter \"Name='PING.EXE'\" | Where-Object { $_.CommandLine -match '-n 1177 ' }).Count }",
+    // 1. Sin plazo: el tope propio de la herramienta.
+    '$PLAZO = 0',
+    "[void](Invoke-Tool 'lento' '/c ping -n 1177 127.0.0.1 >nul' 3)",
+    'Start-Sleep -Milliseconds 500',
+    '$ping1 = Get-Ping',
+    // 0. Con las reservas reales: el plazo menos los 30 s de escribir el informe.
+    '$relojAgente.Restart(); $PLAZO = 100; $libres0 = Get-SegundosLibres',
+    // 2. Con plazo: corre con lo que queda y se corta ahi (y cuenta para el informe parcial).
+    '$RESERVA_INFORME = 0; $MIN_HERRAMIENTA = 2; $relojAgente.Restart(); $PLAZO = 5',
+    "[void](Invoke-Tool 'lento' '/c ping -n 1177 127.0.0.1 >nul' 600)",
+    'Start-Sleep -Milliseconds 500',
+    '$ping2 = Get-Ping',
+    // 3. Sin tiempo: ni se arranca.
+    `[void](Invoke-Tool 'rapido' '/c echo si> "${marca}"' 600)`,
+    `$marca3 = Test-Path -LiteralPath '${marca}'`,
+    // 4. Si se ejecuta la muestra, el estatico le deja sus segundos mas la reserva de esa parte.
+    '$orden = [pscustomobject]@{ ejecutar = $true; segundos = 60 }; $relojAgente.Restart(); $PLAZO = 60 + $RESERVA_DINAMICO + 100',
+    '$libres4 = Get-SegundosLibres',
+    '$orden = $null',
+    // 5. Con tiempo de sobra, la herramienta corre bien.
+    '$relojAgente.Restart(); $PLAZO = 1000',
+    `[void](Invoke-Tool 'rapido' '/c echo si> "${marca}"' 600)`,
+    `$marca5 = Test-Path -LiteralPath '${marca}'`,
+    nota,
+    '$r = [ordered]@{ libres0 = $libres0; ping1 = $ping1; ping2 = $ping2; marca3 = $marca3; libres4 = $libres4; marca5 = $marca5; sinTiempo = @($sinTiempo); notas = @($notas); herramientas = @($herramientas | ForEach-Object { [ordered]@{ nombre = $_.nombre; ok = $_.ok; error = $_.error; ms = $_.ms } }) }',
+    '[Console]::Out.WriteLine(($r | ConvertTo-Json -Depth 5 -Compress))'
+  ].join('\n')
+  fs.writeFileSync(path.join(dir, 'plazo.ps1'), '\uFEFF' + script, 'utf8')
+  const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'plazo.ps1'), '777'], { encoding: 'utf8', timeout: 90_000 })
+  assert.equal(run.status, 0, run.stderr)
+  const lines = run.stdout.trim().split(/\r?\n/)
+  assert.equal(lines[0], 'arg=777', 'el plazo llega como argumento del agente')
+  const r = JSON.parse(lines[lines.length - 1])
+  const h = r.herramientas as Array<{ nombre: string; ok: boolean; error: string | null; ms: number }>
+  assert.equal(h.length, 4)
+  // 1.
+  assert.equal(h[0].error, 'se paso el tope de 3 s')
+  assert.ok(h[0].ms >= 2900 && h[0].ms < 8000, `cortada a los 3 s (${h[0].ms} ms)`)
+  assert.equal(r.ping1, 0, 'el nieto de la herramienta murio con el arbol (antes Kill() mataba solo al padre)')
+  // 2.
+  assert.match(h[1].error ?? '', /^se paso de lo que quedaba del ciclo \([45] s\)$/)
+  assert.ok(h[1].ms >= 3900 && h[1].ms < 9000, `cortada con lo que quedaba (${h[1].ms} ms)`)
+  assert.equal(r.ping2, 0)
+  // 3.
+  assert.match(h[2].error ?? '', /^sin tiempo: al ciclo le quedaban 0 s$/)
+  assert.equal(r.marca3, false, 'sin tiempo no se arranca')
+  assert.ok(h[2].ms < 1000)
+  // 0.
+  assert.ok(r.libres0 >= 69 && r.libres0 <= 70, `100 s menos los 30 del informe (${r.libres0})`)
+  // 4.
+  assert.ok(r.libres4 >= 99 && r.libres4 <= 100, `le deja a la parte dinamica sus 60 s mas la reserva (${r.libres4})`)
+  // 5.
+  assert.deepEqual([h[3].ok, h[3].error, r.marca5], [true, null, true])
+  // El informe parcial lo dice, con las que no alcanzaron (no la del tope propio).
+  assert.deepEqual(r.sinTiempo, ['lento', 'rapido'])
+  assert.deepEqual(r.notas, ['parcial: el tiempo del ciclo no alcanzo para lento, rapido (plazo del agente: 1000 s)'])
+
+  // La PC: el plazo es lo que queda menos la salida del informe, nunca 0 (seria "sin plazo"), y va como argumento.
+  assert.equal(AGENT_REPORT_RESERVE_MS, 180_000)
+  assert.equal(agentBudgetSeconds(25 * 60_000), 1320)
+  assert.equal(agentBudgetSeconds(180_999), 1)
+  assert.equal(agentBudgetSeconds(10_000), 1)
+  const src = fs.readFileSync(path.join(process.cwd(), 'src', 'main', 'lab-vm.ts'), 'utf8')
+  assert.match(src, /`\$\{LAB_CONFIG\.guestIn\}\\\\\$\{LAB_AGENT_FILE\}`, String\(agentBudgetSeconds\(left\(\)\)\)\], left\(\)\)/)
 })

@@ -8004,6 +8004,22 @@ Detalle: `docs/_experiments/banco-de-pruebas/L5.md`.
 - **Regla 6 del banco de pruebas:** lo que sale de una muestra le llega envuelto como dato no confiable (`wrapUntrustedLabData`), con tope y sin que la muestra pueda cerrar la marca.
 - **Ejecutar** usa el mismo diálogo nativo que la pantalla (`confirmExecution`). Ni «confiar» ni el teléfono lo cubren.
 
+### Banco de pruebas — esperar a guestcontrol y leer la clave de la VM (2026-12-02)
+
+Detalle: `docs/_experiments/banco-de-pruebas/L1.md` («2026-12-02»).
+
+- **La clave de la VM** (`readDpapiCredential` en `src/main/lab-vm.ts`): el `powershell.exe` de la PC arranca sin `PSModulePath` (`windowsPowerShellEnv`, con cualquier mayúscula), para que funcione aunque Amatista se lance desde PowerShell 7. Si falla, el error trae lo que dijo PowerShell.
+- **La espera a guestcontrol** (`waitForGuest`, `probeVerdict`), un intento de `cmd /c ver` por segundo:
+  - lista solo con código 0 **y** la versión de Windows en la salida;
+  - un error de VBoxManage o el tope de 30 s de un intento son «todavía no»: sigue esperando y guarda el último;
+  - cualquier otra excepción es una falla de la PC: corta en el acto y **no** rearranca la VM (`no se pudo hablar con la VM desde la PC: <motivo>`);
+  - pasado el tope del ciclo, `LabTimeoutError`.
+- **Mensaje al agotar la espera:** `la VM no respondio a guestcontrol en N s, ni al arrancarla otra vez. Ultimo error: <una línea, hasta 300 caracteres>`.
+- **El plazo del agente:** la PC lo pasa como argumento de `lab-agent.ps1` (`agentBudgetSeconds`: lo que le queda al ciclo menos `AGENT_REPORT_RESERVE_MS` = 180 s; al menos 1). Sin argumento no hay plazo.
+  - Cada herramienta del estático corre con su tope o con lo que queda, lo que sea menor. Antes se descuentan 30 s para el informe y, si se ejecuta la muestra, sus segundos más 600.
+  - Con menos de 15 s libres no se arranca. Su `error` dice «sin tiempo» o «se paso de lo que quedaba del ciclo», y `notas` lleva `parcial: el tiempo del ciclo no alcanzo para <herramientas> (plazo del agente: N s)`.
+  - Al pasarse un tope se mata el árbol de la herramienta (`taskkill /T /F`).
+
 ### Banco de pruebas L4 — los pedidos HTTP de la red simulada, por proceso
 
 Detalle: `docs/_experiments/banco-de-pruebas/L4.md` («HTTP por proceso»).

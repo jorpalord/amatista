@@ -48,7 +48,7 @@ export const LAB_CONFIG = {
 
 const labPath = (...parts: string[]): string => path.join(LAB_CONFIG.root, ...parts)
 
-class LabTimeoutError extends Error {}
+export class LabTimeoutError extends Error {}
 
 /** Cuanto se espera que la VM responda a guestcontrol despues de arrancarla (retoma en unos 3 s; ver L2.md). */
 export const GUEST_READY_MS = 90_000
@@ -58,7 +58,7 @@ export const GUEST_READY_COLD_MS = 300_000
 /** Con arranque en frio, ademas de guestcontrol hay que esperar a que inicie sesion lab (la muestra corre en su escritorio). */
 export const GUEST_LOGON_MS = 180_000
 
-interface RunResult {
+export interface RunResult {
   code: number
   stdout: string
   stderr: string
@@ -120,9 +120,20 @@ async function vmInfo(timeoutMs = 30_000): Promise<Record<string, string> | null
 
 let cachedPassword: string | null = null
 
-/** La clave del usuario "lab" de la VM, descifrada con DPAPI (el mismo usuario de Windows que la cifro en L0). */
-async function labPassword(): Promise<string> {
-  if (cachedPassword) return cachedPassword
+/**
+ * El entorno para un powershell.exe (Windows PowerShell 5.1) hijo, SIN el PSModulePath heredado. Si Amatista arranca
+ * desde PowerShell 7 (pwsh; asi lanza todo Codex), hereda un PSModulePath con los modulos de PS7 primero, y 5.1 no puede
+ * cargar su Microsoft.PowerShell.Security: ConvertTo-SecureString falla y la clave de la VM no se lee (medido 2026-12-01,
+ * tres ciclos "la VM no respondio" con la VM sana). Sin la variable, 5.1 arma la suya por defecto.
+ */
+export function windowsPowerShellEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(base)) if (key.toUpperCase() !== 'PSMODULEPATH') env[key] = value
+  return env
+}
+
+/** Lee una credencial DPAPI (ConvertFrom-SecureString) con powershell.exe; el error trae lo que dijo PowerShell. */
+export async function readDpapiCredential(file: string, base: NodeJS.ProcessEnv = process.env): Promise<string> {
   const script = [
     '$ErrorActionPreference = "Stop"',
     '$s = Get-Content -LiteralPath $env:AMATISTA_LAB_CRED | ConvertTo-SecureString',
@@ -131,10 +142,19 @@ async function labPassword(): Promise<string> {
   ].join('; ')
   const result = await runProcess('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
     timeoutMs: 30_000,
-    env: { ...process.env, AMATISTA_LAB_CRED: labPath('credencial-vm.txt') }
+    env: { ...windowsPowerShellEnv(base), AMATISTA_LAB_CRED: file }
   })
-  if (result.code !== 0 || !result.stdout) throw new Error('No se pudo leer la clave de la VM (credencial-vm.txt). Hay que rehacer la VM (L0).')
-  cachedPassword = result.stdout
+  if (result.code !== 0 || !result.stdout) {
+    const detail = result.stderr.split(/\r?\n/).map(line => line.trim()).filter(Boolean).slice(0, 2).join(' ')
+    throw new Error(`No se pudo leer la clave de la VM (${path.basename(file)}): ${detail || `powershell.exe devolvio ${result.code}`}`)
+  }
+  return result.stdout
+}
+
+/** La clave del usuario "lab" de la VM, descifrada con DPAPI (el mismo usuario de Windows que la cifro en L0). */
+async function labPassword(): Promise<string> {
+  if (cachedPassword) return cachedPassword
+  cachedPassword = await readDpapiCredential(labPath('credencial-vm.txt'))
   return cachedPassword
 }
 
@@ -174,6 +194,68 @@ async function guestCopyFrom(guestFile: string, hostDir: string, timeoutMs: numb
 }
 
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
+
+/**
+ * Que significa un intento de `cmd /c ver` por guestcontrol mientras se espera a la VM. Antes el ciclo descartaba
+ * cualquier error del intento y, a los 90 s, decia solo "no respondio" (medido 2026-12-01: tres ciclos fallaron asi con
+ * la VM sana -- verificar-vm 21/21 antes y despues -- y la causa se perdio). Ahora:
+ *  - lista: VBoxManage termino bien y la salida trae la version de Windows;
+ *  - todavia no: un tope del intento o un error de VBoxManage (la VM arrancando); se sigue esperando, guardando el ultimo;
+ *  - falla de la PC: cualquier otra excepcion ANTES de llegar a VirtualBox (la clave de la VM, el archivo temporal,
+ *    VBoxManage que no arranca). Se repetiria igual: se corta en el acto, con su motivo.
+ */
+export function probeVerdict(result: RunResult | null, failure: unknown): { ready: boolean; error: string | null; hostFailure: boolean } {
+  const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim().slice(0, 300)
+  if (failure !== null && failure !== undefined) {
+    if (failure instanceof LabTimeoutError) return { ready: false, error: oneLine(failure.message), hostFailure: false }
+    return { ready: false, error: oneLine(failure instanceof Error ? failure.message : String(failure)) || 'error sin mensaje', hostFailure: true }
+  }
+  if (!result) return { ready: false, error: 'sin resultado', hostFailure: false }
+  if (result.code === 0 && /\d+\.\d+\.\d+/.test(result.stdout)) return { ready: true, error: null, hostFailure: false }
+  const detail = result.stderr.trim().split(/\r?\n/).filter(Boolean).slice(-2).join(' ') || result.stdout.trim().split(/\r?\n/).slice(-1)[0] || ''
+  return { ready: false, error: oneLine(`VBoxManage devolvio ${result.code}${detail ? `: ${detail}` : ''}`), hostFailure: false }
+}
+
+/** Lo que la PC se guarda despues del agente: sacar el informe (tope 120 s) y un margen. */
+export const AGENT_REPORT_RESERVE_MS = 180_000
+
+/** El plazo del agente en segundos: lo que le queda al ciclo menos la salida del informe; al menos 1 (0 seria "sin plazo"). */
+export function agentBudgetSeconds(leftMs: number): number {
+  return Math.max(1, Math.floor((leftMs - AGENT_REPORT_RESERVE_MS) / 1000))
+}
+
+/**
+ * Espera a que la VM conteste por guestcontrol hasta `readyBy`, un intento por segundo. Devuelve si quedo lista, el
+ * ultimo error visto (para el mensaje final) y, si fue una falla de la PC, su motivo: con esa se corta en el acto en vez
+ * de gastar los 90 s (dos veces) repitiendo algo que no va a cambiar. Pasado `deadline` (el tope del ciclo) tira
+ * LabTimeoutError. `now` y `pause` se inyectan solo para probarla sin VirtualBox.
+ */
+export async function waitForGuest(
+  probe: () => Promise<RunResult>,
+  readyBy: number,
+  deadline: number,
+  now: () => number = Date.now,
+  pause: (ms: number) => Promise<void> = sleep
+): Promise<{ ready: boolean; lastError: string | null; hostFailure: string | null }> {
+  let lastError: string | null = null
+  while (now() < readyBy) {
+    let result: RunResult | null = null
+    let failure: unknown = null
+    try {
+      result = await probe()
+    } catch (error) {
+      if (error instanceof LabTimeoutError && deadline - now() <= 0) throw error
+      failure = error
+    }
+    const verdict = probeVerdict(result, failure)
+    if (verdict.ready) return { ready: true, lastError, hostFailure: null }
+    lastError = verdict.error
+    if (verdict.hostFailure) return { ready: false, lastError, hostFailure: verdict.error }
+    if (deadline - now() <= 0) throw new LabTimeoutError('se paso el tope de tiempo del ciclo')
+    await pause(1000)
+  }
+  return { ready: false, lastError, hostFailure: null }
+}
 
 /**
  * L4: la placa de red tiene que ser EXACTAMENTE la esperada antes de que entre una muestra (falla cerrada). Sin red
@@ -305,7 +387,9 @@ export async function runLabCycle(sha256: string, options: CycleOptions = {}): P
       if (problem) throw new Error(`la red simulada no esta aislada: ${problem}`)
     }
     let ready = false
-    for (let attempt = 1; attempt <= 2 && !ready; attempt++) {
+    let lastProbeError: string | null = null
+    let hostFailure: string | null = null
+    for (let attempt = 1; attempt <= 2 && !ready && !hostFailure; attempt++) {
       if (!(await restoreClean(startSnapshot))) throw new Error(`la VM no pudo volver al snapshot "${startSnapshot}" antes de empezar`)
       // Falla cerrada: la placa tiene que ser exactamente la esperada ANTES de arrancar con una muestra.
       const nic = nicProblem((await vmInfo()) ?? {}, simulated)
@@ -319,20 +403,13 @@ export async function runLabCycle(sha256: string, options: CycleOptions = {}): P
         await vbox(['controlvm', LAB_CONFIG.vm, 'nictrace1', 'on'], 30_000)
       }
       const readyBy = Date.now() + (simulated ? GUEST_READY_COLD_MS : GUEST_READY_MS)
-      while (Date.now() < readyBy) {
-        const probe = await guestRun('C:\\Windows\\System32\\cmd.exe', ['/c', 'ver'], Math.min(left(), 30_000), true).catch(error => {
-          if (error instanceof LabTimeoutError && deadline - Date.now() <= 0) throw error
-          return null
-        })
-        if (probe && probe.code === 0 && /\d+\.\d+\.\d+/.test(probe.stdout)) {
-          ready = true
-          break
-        }
-        left()
-        await sleep(1000)
-      }
+      const wait = await waitForGuest(() => guestRun('C:\\Windows\\System32\\cmd.exe', ['/c', 'ver'], Math.min(left(), 30_000), true), readyBy, deadline)
+      ready = wait.ready
+      lastProbeError = wait.lastError ?? lastProbeError
+      hostFailure = wait.hostFailure
     }
-    if (!ready) throw new Error(`la VM no respondio a guestcontrol en ${(simulated ? GUEST_READY_COLD_MS : GUEST_READY_MS) / 1000} s, ni al arrancarla otra vez`)
+    if (hostFailure) throw new Error(`no se pudo hablar con la VM desde la PC: ${hostFailure}`)
+    if (!ready) throw new Error(`la VM no respondio a guestcontrol en ${(simulated ? GUEST_READY_COLD_MS : GUEST_READY_MS) / 1000} s, ni al arrancarla otra vez${lastProbeError ? `. Ultimo error: ${lastProbeError}` : ''}`)
     if (simulated) {
       // Arranque en frio: guestcontrol puede responder antes de que lab inicie sesion (y la muestra corre en su escritorio).
       const logonBy = Date.now() + GUEST_LOGON_MS
@@ -356,8 +433,10 @@ export async function runLabCycle(sha256: string, options: CycleOptions = {}): P
     await guestCopyTo([agent, order, sampleCopy], LAB_CONFIG.guestIn, Math.min(left(), 300_000))
     rmSync(order, { force: true })
     // 4. El agente. Si se ejecuta la muestra (L3), la PC captura la pantalla de la VM desde afuera mientras tanto.
+    // Con su plazo (lo que queda menos la salida del informe): reparte el tiempo y escribe el informe a tiempo, aunque
+    // sea parcial. Antes, una muestra de 150 MB se paso del tope del ciclo y se perdio todo (medido 2026-12-02).
     const agentRun = guestRun('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', `${LAB_CONFIG.guestIn}\\${LAB_AGENT_FILE}`], left())
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', `${LAB_CONFIG.guestIn}\\${LAB_AGENT_FILE}`, String(agentBudgetSeconds(left()))], left())
     if (options.execute) {
       let finished = false
       void agentRun.finally(() => { finished = true }).catch(() => undefined)

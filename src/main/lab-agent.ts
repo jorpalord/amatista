@@ -20,6 +20,16 @@ export const LAB_AGENT_FILE = 'agente.ps1'
 export const LAB_AGENT_PS1 = String.raw`# Agente del laboratorio de Amatista (L1 y L2). Corre dentro de la VM descartable.
 $ErrorActionPreference = 'Stop'
 $inicio = (Get-Date).ToString('o')
+# Plazo del agente en segundos: lo pasa la PC como argumento (lo que le queda al ciclo menos lo que necesita para sacar
+# el informe). El analisis estatico lo reparte: cada herramienta corre con su tope o con lo que quede, lo que sea menor, y
+# el informe sale siempre, aunque sea parcial. Sin argumento (modo manual), sin plazo.
+$PLAZO = 0
+if ($args.Count -ge 1) { $PLAZO = [int]$args[0] }
+$relojAgente = [Diagnostics.Stopwatch]::StartNew()
+$RESERVA_INFORME = 30
+$RESERVA_DINAMICO = 600
+$MIN_HERRAMIENTA = 15
+$sinTiempo = New-Object System.Collections.Generic.List[string]
 $notas = New-Object System.Collections.Generic.List[string]
 $entrada = 'C:\lab\in'
 $salida = 'C:\lab\out'
@@ -104,7 +114,18 @@ $herramientas = New-Object System.Collections.Generic.List[object]
 $versiones = $null
 $rutas = $null
 
-<# Corre una herramienta con tope de tiempo. Devuelve la salida (texto) o $null; anota el resultado en $herramientas. #>
+<# Segundos que el analisis estatico puede usar todavia: el plazo menos lo corrido, la escritura del informe y, si se
+   ejecuta la muestra, lo que necesita esa parte (sus segundos mas $RESERVA_DINAMICO). Sin plazo, sin limite. #>
+function Get-SegundosLibres {
+  if ($PLAZO -le 0) { return [int]::MaxValue }
+  $reserva = $RESERVA_INFORME
+  if ($orden -and $orden.ejecutar -eq $true) { $reserva += [int]$orden.segundos + $RESERVA_DINAMICO }
+  return [int][Math]::Floor($PLAZO - $relojAgente.Elapsed.TotalSeconds - $reserva)
+}
+
+<# Corre una herramienta con tope de tiempo (el suyo o lo que quede del plazo, lo que sea menor). Devuelve la salida
+   (texto) o $null; anota el resultado en $herramientas. Al pasarse mata el ARBOL: capa y FLOSS (PyInstaller) corren en
+   un proceso hijo que, si no, seguiria usando el unico nucleo de la VM. #>
 function Invoke-Tool([string]$clave, [string]$argumentos, [int]$topeSeg) {
   $exe = $null
   if ($rutas) { $exe = $rutas[$clave] }
@@ -114,11 +135,24 @@ function Invoke-Tool([string]$clave, [string]$argumentos, [int]$topeSeg) {
   $entradaLista = [ordered]@{ nombre = $clave; version = $version; ok = $false; ms = 0; error = $null }
   try {
     if (-not $exe -or -not (Test-Path -LiteralPath $exe)) { throw 'la herramienta no esta en la VM' }
+    $libres = Get-SegundosLibres
+    $tope = [int][Math]::Min($topeSeg, $libres)
+    if ($libres -lt $MIN_HERRAMIENTA) {
+      $sinTiempo.Add($clave)
+      throw ('sin tiempo: al ciclo le quedaban ' + [Math]::Max(0, $libres) + ' s')
+    }
     $out = Join-Path $trabajo ($clave + '.out')
     $err = Join-Path $trabajo ($clave + '.err')
     $p = Start-Process -FilePath $exe -ArgumentList $argumentos -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err -WorkingDirectory $trabajo
-    if (-not $p.WaitForExit($topeSeg * 1000)) {
-      try { $p.Kill() } catch { }
+    # Sin leer el handle ya, PowerShell 5.1 deja ExitCode vacio al terminar y una salida limpia sin texto parecia error.
+    $null = $p.Handle
+    if (-not $p.WaitForExit($tope * 1000)) {
+      try { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null } catch { }
+      try { if (-not $p.HasExited) { $p.Kill() } } catch { }
+      if ($tope -lt $topeSeg) {
+        $sinTiempo.Add($clave)
+        throw ('se paso de lo que quedaba del ciclo (' + $tope + ' s)')
+      }
       throw ('se paso el tope de ' + $topeSeg + ' s')
     }
     $texto = Read-ToolText $out
@@ -896,6 +930,7 @@ if ($verificada -and $destino -and $orden -and $orden.ejecutar -eq $true) {
   $notas.Add('L3: la muestra se ejecuto en la VM ' + $(if ($simulada) { 'con red simulada (L4)' } else { 'sin red' }) + ' (' + $comoUsuario + ', ' + $segundos + ' s)')
 }
 if (-not $estatico) { $notas.Add('L1: ciclo vacio; la muestra no se ejecuto ni se analizo') }
+if ($sinTiempo.Count -gt 0) { $notas.Add('parcial: el tiempo del ciclo no alcanzo para ' + ($sinTiempo -join ', ') + ' (plazo del agente: ' + $PLAZO + ' s)') }
 
 $informe = [ordered]@{
   version = 1
