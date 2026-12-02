@@ -945,3 +945,188 @@ test('Plazo del agente (Invoke-Tool y Get-SegundosLibres reales): cada herramien
   const src = fs.readFileSync(path.join(process.cwd(), 'src', 'main', 'lab-vm.ts'), 'utf8')
   assert.match(src, /`\$\{LAB_CONFIG\.guestIn\}\\\\\$\{LAB_AGENT_FILE\}`, String\(agentBudgetSeconds\(left\(\)\)\)\], left\(\)\)/)
 })
+
+/** Un instalador de Advanced Installer sintetico, con el formato medido en MVCI_PRO-J2534.exe (2026-12-02): el stub,
+ *  los archivos, el indice (3 uint32, tamano, offset, largo del nombre, nombre UTF-16) y el pie de 74 bytes. */
+function advancedInstaller(files: Array<{ name: string; cod: number; data: Buffer }>): { sample: Buffer; entries: Array<{ pos: number; off: number; size: number }>; foot: number } {
+  const stub = Buffer.alloc(4096, 0x90)
+  stub.write('MZ', 0, 'ascii')
+  const parts: Buffer[] = [stub]
+  let off = stub.length
+  const placed: Array<{ name: string; cod: number; off: number; size: number }> = []
+  for (const f of files) {
+    const stored = Buffer.from(f.data)
+    if (f.cod === 2) for (let i = 0; i < Math.min(512, stored.length); i++) stored[i] ^= 0xff
+    parts.push(stored)
+    placed.push({ name: f.name, cod: f.cod, off, size: stored.length })
+    off += stored.length
+  }
+  const indexStart = off
+  const entries: Array<{ pos: number; off: number; size: number }> = []
+  for (const e of placed) {
+    const name = Buffer.from(e.name, 'utf16le')
+    const h = Buffer.alloc(24)
+    ;[5, 12, e.cod, e.size, e.off, e.name.length].forEach((v, i) => h.writeUInt32LE(v, i * 4))
+    entries.push({ pos: off, off: e.off, size: e.size })
+    parts.push(h, name)
+    off += 24 + name.length
+  }
+  const foot = Buffer.alloc(74)
+  ;[0, off, placed.length, 100, off, indexStart, stub.length].forEach((v, i) => foot.writeUInt32LE(v, i * 4))
+  foot.write('1914AF56DE394476B791719967346589', 28, 'ascii')
+  foot.writeUInt32LE(0x263a, 60)
+  foot.write('ADVINSTSFX', 64, 'ascii')
+  parts.push(foot)
+  return { sample: Buffer.concat(parts), entries, foot: off }
+}
+
+test('Contenido de un instalador de Advanced Installer (Read-AdvInst, Export-AdvInstEntrada, ConvertFrom-Lista7z y la seccion de contenido reales)', () => {
+  const cut = (from: string, to: string): string => {
+    const a = LAB_AGENT_PS1.indexOf(from)
+    const b = LAB_AGENT_PS1.indexOf(to, a)
+    assert.ok(a >= 0 && b > a, `no esta el bloque ${from}`)
+    return LAB_AGENT_PS1.slice(a, b)
+  }
+  const dir = path.join(temp, 'advinst')
+  const fake = path.join(dir, 'falso7z')
+  fs.mkdirSync(path.join(dir, 'out'), { recursive: true })
+  fs.mkdirSync(fake, { recursive: true })
+  const seven = Buffer.concat([Buffer.from('377abcaf271c0004', 'hex'), randomBytes(1500)])
+  const zip = Buffer.concat([Buffer.from('504b0304', 'hex'), randomBytes(300)])
+  const dll = Buffer.concat([Buffer.from('MZ'), randomBytes(200)])
+  const ini = Buffer.from('﻿[GeneralOptions]\r\n', 'utf16le')
+  const good = advancedInstaller([
+    { name: '1033.dll', cod: 0, data: dll },
+    { name: '72B24DB\\FILES.7z', cod: 2, data: seven },
+    { name: 'extra.zip', cod: 0, data: zip },
+    { name: 'MVCI PRO-J2534_2.2.1.ini', cod: 0, data: ini }
+  ])
+  const variant = (name: string, edit: (b: Buffer) => void): string => {
+    const b = Buffer.from(good.sample)
+    edit(b)
+    const file = path.join(dir, `${name}.exe`)
+    fs.writeFileSync(file, b)
+    return file
+  }
+  const L = good.sample.length
+  const files = {
+    bueno: variant('bueno', () => {}),
+    sinPie: variant('sin-pie', b => b.write('XDVINSTSFX', L - 10, 'ascii')),
+    deMas: variant('de-mas', b => b.writeUInt32LE(5, L - 74 + 8)),
+    deMenos: variant('de-menos', b => b.writeUInt32LE(3, L - 74 + 8)),
+    fuera: variant('fuera', b => b.writeUInt32LE(good.entries[0].pos, good.entries[1].pos + 16)),
+    nombreLargo: variant('nombre-largo', b => b.writeUInt32LE(9999, good.entries[0].pos + 20)),
+    finCorrido: variant('fin-corrido', b => b.writeUInt32LE(good.foot - 2, L - 74 + 4))
+  }
+  // Cinco comprimidos anidados: se listan 4 (el tope) y el quinto queda anotado.
+  const many = advancedInstaller([1, 2, 3, 4, 5].map(i => ({ name: `p${i}.7z`, cod: 2, data: Buffer.concat([Buffer.from('377abcaf271c0004', 'hex'), randomBytes(40)]) })))
+  fs.writeFileSync(path.join(dir, 'cinco.exe'), many.sample)
+  // 7-Zip falso: guarda una copia de lo que recibe (para ver que llega decodificado) y devuelve una lista fija.
+  fs.writeFileSync(path.join(fake, '7z.cmd'), '@echo off\r\ncopy /y %3 "%~dp0visto%~x3" >nul\r\ntype "%~dp0lista%~x3.txt"\r\n')
+  const slt7z = [
+    '', '7-Zip 26.06 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-11-06', '', 'Listing archive: X', '', '--', 'Path = X', 'Type = 7z', 'Physical Size = 147862108', '',
+    '----------', 'Path = versionInfo', 'Size = 132', 'Packed Size = 147858879', 'Attributes = A', 'Method = LZMA2:22', '',
+    'Path = Installer\\J2534PageInstallerFORD.exe', 'Size = 21405184', 'Packed Size = ', 'Attributes = A', '',
+    'Path = Config', 'Size = 0', 'Packed Size = 0', 'Attributes = D', ''
+  ].join('\r\n')
+  const sltZip = ['', 'Listing archive: Y', '', '--', 'Path = Y', 'Type = zip', '', '----------', 'Path = docs', 'Folder = +', 'Size = 0', '', 'Path = docs\\leeme.txt', 'Folder = -', 'Size = 10', ''].join('\r\n')
+  fs.writeFileSync(path.join(fake, 'lista.7z.txt'), slt7z)
+  fs.writeFileSync(path.join(fake, 'lista.zip.txt'), sltZip)
+  fs.writeFileSync(path.join(dir, 'slt.txt'), slt7z)
+  fs.writeFileSync(path.join(dir, 'slt-zip.txt'), sltZip)
+
+  const header = cut('$PLAZO = 0', '$sinTiempo = New-Object') + '$sinTiempo = New-Object System.Collections.Generic.List[string]\n'
+  const contenido = cut('  # Contenido: instaladores y comprimidos', "  } catch { Add-ErrorSeccion 'el contenido") + "  } catch { Add-ErrorSeccion 'el contenido (7-Zip o lessmsi)' $_ }\n"
+  const json = (expr: string): string => `[Console]::Out.WriteLine($((${expr}) | ConvertTo-Json -Depth 6 -Compress))`
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    `$salida = '${path.join(dir, 'out')}'`,
+    '$notas = New-Object System.Collections.Generic.List[string]',
+    '$orden = $null',
+    header,
+    cut('function Limit-Text(', 'function Get-Entropy('),
+    cut('<# Advanced Installer:', '$patrones = [ordered]@{'),
+    '$LIM = @{ contenido = 200; nombre = 200 }',
+    `$rutas = @{ '7z' = '${path.join(fake, '7z.cmd')}' }`,
+    "function Add-ErrorSeccion([string]$seccion, $err) { $notas.Add('ERROR ' + $seccion + ': ' + $err.Exception.Message) }",
+    'New-Item -ItemType Directory -Force $trabajo | Out-Null',
+    `function Get-Muestra([string]$n) { return ,[IO.File]::ReadAllBytes((Join-Path '${dir}' ($n + '.exe'))) }`,
+    'function Get-Leido([string]$n) { $r = Read-AdvInst (Get-Muestra $n); if ($null -eq $r) { return "null" }; return [ordered]@{ error = $r.error; entradas = @($r.entradas) } }',
+    // 1. El indice.
+    ...Object.keys(files).map(k => json(`[ordered]@{ caso = '${k}'; r = (Get-Leido '${path.basename(files[k as keyof typeof files], '.exe')}') }`)),
+    // 2. Escribir cada entrada (decodificada) y su tipo; un codigo desconocido no se toca.
+    '$b = Get-Muestra "bueno"; $leido = Read-AdvInst $b; $tipos = @()',
+    `for ($i = 0; $i -lt $leido.entradas.Count; $i++) { $tipos += [string](Export-AdvInstEntrada $b $leido.entradas[$i] (Join-Path '${dir}' ('export' + $i + '.bin'))) }`,
+    // El .zip esta tal cual: con un codigo desconocido no se toca aunque su firma sea de un comprimido.
+    '$raro = $leido.entradas[2]; $raro.cod = 1',
+    json(`[ordered]@{ tipos = $tipos; codRaro = [string](Export-AdvInstEntrada $b $raro (Join-Path '${dir}' 'raro.bin')) }`),
+    // 3. La lista de 7-Zip (formato medido; CRLF; carpetas de 7z y de ZIP afuera) y su tope.
+    json(`[ordered]@{ l7z = @(ConvertFrom-Lista7z ([IO.File]::ReadAllText('${path.join(dir, 'slt.txt')}')) 200); lzip = @(ConvertFrom-Lista7z ([IO.File]::ReadAllText('${path.join(dir, 'slt-zip.txt')}')) 200); tope = @(ConvertFrom-Lista7z ([IO.File]::ReadAllText('${path.join(dir, 'slt.txt')}')) 1).Count; nada = @(ConvertFrom-Lista7z 'sin lista' 200).Count }`),
+    // 4. La seccion de contenido real.
+    'function Invoke-Contenido([string]$n) {',
+    '  $plano = Get-Muestra $n; $nombre = $n + ".exe"; $q = "x"; $tipo = $null; $pe = [ordered]@{ maquina = "x86" }',
+    '  $notas.Clear(); $herramientas.Clear()',
+    contenido,
+    '  $resto = @(Get-ChildItem -LiteralPath (Join-Path $trabajo "advinst") -Force -ErrorAction SilentlyContinue).Count',
+    '  return [ordered]@{ contenido = $(if ($null -eq $contenido) { "null" } else { @($contenido) }); notas = @($notas); herramientas = @($herramientas | ForEach-Object { $_.nombre + ":" + $_.ok }); resto = $resto }',
+    '}',
+    json("Invoke-Contenido 'bueno'"),
+    `Copy-Item '${path.join(fake, 'visto.7z')}' '${path.join(fake, 'visto-bueno.7z')}'`,
+    json("Invoke-Contenido 'cinco'"),
+    json("Invoke-Contenido 'de-menos'"),
+    json("Invoke-Contenido 'sin-pie'")
+  ].join('\n')
+  fs.writeFileSync(path.join(dir, 'advinst.ps1'), '﻿' + script, 'utf8')
+  const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'advinst.ps1')], { encoding: 'utf8', timeout: 90_000 })
+  assert.equal(run.status, 0, run.stderr)
+  const out = run.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line))
+
+  // 1. El indice: entradas con nombre, tamano, offset y codigo; sin pie, null; cualquier cosa que no cierre, nada y el motivo.
+  const byCase = Object.fromEntries(out.slice(0, 7).map(o => [o.caso, o.r]))
+  assert.equal(byCase.bueno.error, null)
+  assert.deepEqual(byCase.bueno.entradas.map((e: { nombre: string }) => e.nombre), ['1033.dll', '72B24DB\\FILES.7z', 'extra.zip', 'MVCI PRO-J2534_2.2.1.ini'])
+  assert.deepEqual(byCase.bueno.entradas.map((e: { tamano: number; offset: number; cod: number }) => [e.tamano, e.offset, e.cod]), [
+    [dll.length, good.entries[0].off, 0], [seven.length, good.entries[1].off, 2], [zip.length, good.entries[2].off, 0], [ini.length, good.entries[3].off, 0]
+  ])
+  assert.equal(byCase.sinPie, 'null', 'sin "ADVINSTSFX" al final no es Advanced Installer')
+  assert.deepEqual([byCase.deMas.error, byCase.deMas.entradas], ['el indice se corta en la entrada 4', []])
+  assert.deepEqual([byCase.deMenos.error, byCase.deMenos.entradas], ['el indice no termina donde dice el pie', []])
+  assert.deepEqual([byCase.fuera.error, byCase.fuera.entradas], ['la entrada 1 sale de los datos', []])
+  assert.deepEqual([byCase.nombreLargo.error, byCase.nombreLargo.entradas], ['nombre invalido en la entrada 0', []])
+  assert.deepEqual([byCase.finCorrido.error, byCase.finCorrido.entradas], ['nombre invalido en la entrada 3', []])
+
+  // 2. Lo que se escribe es el comprimido original (el XOR deshecho solo en los primeros 512 bytes); lo demas no se escribe.
+  assert.deepEqual(out[7].tipos, ['', '7z', 'zip', ''])
+  assert.equal(out[7].codRaro, '', 'un codigo desconocido no se decodifica ni se escribe')
+  assert.ok(fs.readFileSync(path.join(dir, 'export1.bin')).equals(seven), 'el .7z decodificado es identico al original')
+  assert.ok(fs.readFileSync(path.join(dir, 'export2.bin')).equals(zip))
+  assert.deepEqual(['export0.bin', 'export3.bin', 'raro.bin'].map(f => fs.existsSync(path.join(dir, f))), [false, false, false])
+
+  // 3. La lista de 7-Zip: solo archivos, con su tamano.
+  assert.deepEqual(out[8].l7z, [{ ruta: 'versionInfo', tamano: 132 }, { ruta: 'Installer\\J2534PageInstallerFORD.exe', tamano: 21405184 }])
+  assert.deepEqual(out[8].lzip, [{ ruta: 'docs\\leeme.txt', tamano: 10 }])
+  assert.deepEqual([out[8].tope, out[8].nada], [1, 0])
+
+  // 4. La seccion: el indice y, adentro de cada comprimido, sus archivos; 7-Zip recibe el comprimido ya decodificado.
+  const [bueno, cinco, roto, normal] = out.slice(9)
+  assert.deepEqual(bueno.contenido, [
+    { ruta: '1033.dll', tamano: dll.length },
+    { ruta: '72B24DB\\FILES.7z', tamano: seven.length },
+    { ruta: 'extra.zip', tamano: zip.length },
+    { ruta: 'MVCI PRO-J2534_2.2.1.ini', tamano: ini.length },
+    { ruta: '72B24DB\\FILES.7z\\versionInfo', tamano: 132 },
+    { ruta: '72B24DB\\FILES.7z\\Installer\\J2534PageInstallerFORD.exe', tamano: 21405184 },
+    { ruta: 'extra.zip\\docs\\leeme.txt', tamano: 10 }
+  ])
+  assert.deepEqual(bueno.notas, ['L2: instalador de Advanced Installer (su indice lo lee el agente: DIE no lo reconoce y 7-Zip no lo abre): 4 archivos; listados por dentro con 7-Zip: 72B24DB\\FILES.7z, extra.zip'])
+  assert.deepEqual(bueno.herramientas, ['7z:True', '7z:True'])
+  assert.equal(bueno.resto, 0, 'lo extraido se borra')
+  assert.ok(fs.readFileSync(path.join(fake, 'visto-bueno.7z')).equals(seven), '7-Zip recibe el .7z decodificado')
+  assert.ok(fs.readFileSync(path.join(fake, 'visto.zip')).equals(zip))
+  assert.equal(cinco.herramientas.length, 4, 'hasta 4 comprimidos por dentro (el informe guarda hasta 10 herramientas)')
+  assert.match(cinco.notas[0], /: 5 archivos; listados por dentro con 7-Zip: p1\.7z, p2\.7z, p3\.7z, p4\.7z; sin listar \(tope\): p5\.7z$/)
+  assert.equal(cinco.contenido.length, 5 + 4 * 2)
+  assert.equal(roto.contenido, 'null', 'un indice que no cierra no da contenido')
+  assert.deepEqual(roto.notas, ['L2: tiene el pie de Advanced Installer (ADVINSTSFX), pero su indice no se reconoce: el indice no termina donde dice el pie'])
+  assert.deepEqual([normal.contenido, normal.notas, normal.herramientas], ['null', [], []], 'un PE comun: ni nota ni 7-Zip')
+})

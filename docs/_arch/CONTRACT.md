@@ -8020,6 +8020,17 @@ Detalle: `docs/_experiments/banco-de-pruebas/L1.md` («2026-12-02»).
   - Con menos de 15 s libres no se arranca. Su `error` dice «sin tiempo» o «se paso de lo que quedaba del ciclo», y `notas` lleva `parcial: el tiempo del ciclo no alcanzo para <herramientas> (plazo del agente: N s)`.
   - Al pasarse un tope se mata el árbol de la herramienta (`taskkill /T /F`).
 
+### Banco de pruebas L2 — el contenido de un instalador de Advanced Installer (2026-12-02)
+
+Detalle: `docs/_experiments/banco-de-pruebas/L2.md` («2026-12-02»).
+
+- **Cuándo:** la muestra es un PE, no es MSI y termina en `ADVINSTSFX` (`Read-AdvInst` en `src/main/lab-agent.ts`). Va antes de la rama de 7-Zip de siempre.
+- **El índice:** pie de 74 bytes (fin del índice en +4, cantidad en +8, inicio en +20); cada entrada con 3 `uint32` (el tercero: 0 = tal cual, 2 = primeros 512 bytes en XOR 0xFF), tamaño, offset, largo y nombre UTF-16. Hasta 4096 entradas, nombres de 1 a 260 caracteres sin controles, los datos antes del índice y el recorrido termina exacto en el fin. Si algo no cuadra: ninguna entrada y la nota `L2: tiene el pie de Advanced Installer (ADVINSTSFX), pero su indice no se reconoce: <motivo>`.
+- **`estatico.contenido`:** primero las entradas del índice (`ruta` = el nombre, `tamano`); después, por cada entrada que sea 7z, ZIP o CAB (firma ya decodificada; solo códigos 0 y 2), sus archivos como `<entrada>\<ruta>`, sin carpetas. Hasta 4 comprimidos (cada uno es una `herramientas[]` `7z`) y el tope de siempre, 200 entradas.
+- **En la VM:** cada comprimido se escribe decodificado en `C:\lab\out\trabajo\advinst\` y se borra al listarlo; 7-Zip corre con `Invoke-Tool` (tope de 180 s y el plazo del agente).
+- **Nota:** `L2: instalador de Advanced Installer (su indice lo lee el agente: DIE no lo reconoce y 7-Zip no lo abre): N archivos; listados por dentro con 7-Zip: <entradas>[; sin listar (tope): <entradas>]`.
+- **La lista de 7-Zip** (`ConvertFrom-Lista7z`, también la de los comprimidos comunes) ya no incluye las carpetas.
+
 ### Banco de pruebas L4 — los pedidos HTTP de la red simulada, por proceso
 
 Detalle: `docs/_experiments/banco-de-pruebas/L4.md` («HTTP por proceso»).

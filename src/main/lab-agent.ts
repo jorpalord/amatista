@@ -10,7 +10,8 @@
 //  3. Calcula su SHA-256 y lo compara con el de la orden.
 //  4. L2, analisis estatico (sin ejecutar la muestra), con las herramientas de C:\lab\herramientas (versiones.json):
 //     Detect It Easy (tipo), Sigcheck (firma), el PE leido aca mismo (cabecera, secciones con entropia, importaciones),
-//     capa (capacidades y ATT&CK), FLOSS (cadenas), y 7-Zip o lessmsi (contenido de instaladores y comprimidos).
+//     capa (capacidades y ATT&CK), FLOSS (cadenas), y 7-Zip o lessmsi (contenido de instaladores y comprimidos; el
+//     indice de Advanced Installer, que ninguna de las dos abre, lo lee el agente).
 //     Cada herramienta tiene su tope de tiempo; si falla o se pasa, el informe lo dice y se sigue con la siguiente.
 //  5. Escribe C:\lab\out\informe.json (esquema de src/shared/lab.ts), con los topes de STATIC_LIMITS.
 // Nota: el texto va en una plantilla de TypeScript; por eso el PowerShell no usa el acento grave ni la secuencia
@@ -276,6 +277,87 @@ function Read-Pe([byte[]]$b) {
   return [ordered]@{ maquina = $maquina; subsistema = $subsistema; compilado = $compilado; dll = [bool](($caract -band 0x2000) -ne 0); dotnet = [bool]($clr[0] -ne 0); secciones = $secciones.ToArray(); importaciones = $importaciones.ToArray() }
 }
 
+<# Advanced Installer: un EXE con sus archivos pegados despues del PE y un indice al final, que DIE no reconoce y 7-Zip no
+   abre (medido 2026-12-02 con un instalador de 150 MB: el 98,8 % del archivo era overlay). Formato, medido en esa muestra:
+   - pie (los ultimos 74 bytes): uint32 0, fin del indice, cantidad de entradas, 100, fin del indice, inicio del indice,
+     inicio del overlay, 32 caracteres (un hash), uint32 y "ADVINSTSFX";
+   - cada entrada: 3 uint32 (el tercero: 2 = codificada, con los primeros 512 bytes en XOR 0xFF), tamano, offset, largo
+     del nombre y el nombre en UTF-16.
+   Devuelve $null si no hay pie. Si el indice no cierra exacto (cantidad, nombres, datos dentro del archivo y antes del
+   indice, el recorrido termina en el fin que dice el pie), ninguna entrada y el motivo: nada se adivina. #>
+function Read-AdvInst([byte[]]$b) {
+  $L = [int64]$b.Length
+  if ($L -lt 98) { return $null }
+  if ([Text.Encoding]::ASCII.GetString($b, $L - 10, 10) -ne 'ADVINSTSFX') { return $null }
+  # Las entradas se devuelven como arreglo: un List[object] adentro de un [ordered] rompe @($r.entradas) en PowerShell 5.1
+  # ("Los tipos de argumentos no coinciden", medido).
+  $res = [ordered]@{ entradas = @(); error = $null }
+  $lista = New-Object System.Collections.Generic.List[object]
+  $pie = $L - 74
+  $fin = [int64][BitConverter]::ToUInt32($b, $pie + 4)
+  $n = [int64][BitConverter]::ToUInt32($b, $pie + 8)
+  $inicio = [int64][BitConverter]::ToUInt32($b, $pie + 20)
+  if ($n -lt 1 -or $n -gt 4096 -or $inicio -ge $fin -or $fin -gt $pie) { $res.error = 'el pie no cierra'; return $res }
+  $p = $inicio
+  for ($i = 0; $i -lt $n; $i++) {
+    if ($p + 24 -gt $fin) { $res.error = 'el indice se corta en la entrada ' + $i; break }
+    $cod = [int64][BitConverter]::ToUInt32($b, $p + 8)
+    $tam = [int64][BitConverter]::ToUInt32($b, $p + 12)
+    $off = [int64][BitConverter]::ToUInt32($b, $p + 16)
+    $largo = [int64][BitConverter]::ToUInt32($b, $p + 20)
+    if ($largo -lt 1 -or $largo -gt 260 -or ($p + 24 + $largo * 2) -gt $fin) { $res.error = 'nombre invalido en la entrada ' + $i; break }
+    $nombreAi = [Text.Encoding]::Unicode.GetString($b, $p + 24, $largo * 2)
+    if ($nombreAi -match '[\x00-\x1f]') { $res.error = 'nombre invalido en la entrada ' + $i; break }
+    if ($off + $tam -gt $inicio) { $res.error = 'la entrada ' + $i + ' sale de los datos'; break }
+    $lista.Add([ordered]@{ nombre = $nombreAi; tamano = $tam; offset = $off; cod = $cod })
+    $p += 24 + $largo * 2
+  }
+  if (-not $res.error -and $p -ne $fin) { $res.error = 'el indice no termina donde dice el pie' }
+  if (-not $res.error) { $res.entradas = $lista.ToArray() }
+  return $res
+}
+
+<# El tipo de comprimido de una entrada del indice por su firma, ya decodificada ('7z', 'zip', 'cab'), o $null. Con
+   $destino, ademas la escribe ahi (decodificada). Solo codigos conocidos: 0 (tal cual) y 2 (XOR 0xFF en 512 bytes). #>
+function Export-AdvInstEntrada([byte[]]$b, $e, [string]$destino) {
+  if ($e.cod -ne 0 -and $e.cod -ne 2) { return $null }
+  $cab = [int][Math]::Min(512, $e.tamano)
+  if ($cab -lt 6) { return $null }
+  $primeros = New-Object byte[] $cab
+  [Array]::Copy($b, [int64]$e.offset, $primeros, [int64]0, [int64]$cab)
+  if ($e.cod -eq 2) { for ($k = 0; $k -lt $cab; $k++) { $primeros[$k] = $primeros[$k] -bxor 0xFF } }
+  $tipoAi = $null
+  $cabeceraHex = (($primeros[0..5] | ForEach-Object { $_.ToString('x2') }) -join '')
+  if ($cabeceraHex -eq '377abcaf271c') { $tipoAi = '7z' }
+  elseif ($cabeceraHex.StartsWith('504b0304')) { $tipoAi = 'zip' }
+  elseif ($cabeceraHex.StartsWith('4d534346')) { $tipoAi = 'cab' }
+  if (-not $tipoAi -or -not $destino) { return $tipoAi }
+  $fs = [IO.File]::Create($destino)
+  try {
+    $fs.Write($primeros, 0, $cab)
+    if ($e.tamano -gt $cab) { $fs.Write($b, [int]($e.offset + $cab), [int]($e.tamano - $cab)) }
+  } finally { $fs.Dispose() }
+  return $tipoAi
+}
+
+<# Los archivos (sin carpetas) de la salida de "7z l -slt": [ordered]@{ ruta; tamano }, hasta $max. #>
+function ConvertFrom-Lista7z([string]$t, [int]$max) {
+  $lista = New-Object System.Collections.Generic.List[object]
+  $partes = $t -split '(?m)^----------\s*$'
+  if ($partes.Count -lt 2) { return }
+  foreach ($bloque in ($partes[1] -split '(\r?\n){2,}')) {
+    if ($lista.Count -ge $max) { break }
+    if ($bloque -match '(?m)^(Folder = \+|Attributes = D)') { continue }
+    if ($bloque -match '(?m)^Path = (.+)$') {
+      $ruta = $Matches[1].Trim()
+      $tam = 0L
+      if ($bloque -match '(?m)^Size = (\d+)') { $tam = [int64]$Matches[1] }
+      $lista.Add([ordered]@{ ruta = $ruta; tamano = $tam })
+    }
+  }
+  return $lista.ToArray()
+}
+
 $patrones = [ordered]@{
   url = '(?i)\b(?:https?|ftp)://[^\s"''<>]{3,}'
   ip = '\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b'
@@ -412,6 +494,9 @@ if ($verificada -and $destino -and -not ($orden -and $orden.soloDescifrar -eq $t
     $esInstalador = $false
     if ($tipo) { foreach ($dd in $tipo.detecciones) { if ($dd -match '(?i)installer|sfx|nsis|inno|wix|archive') { $esInstalador = $true } } }
     $esMsi = ($nombre -match '(?i)\.msi$') -or ($tipo -and $tipo.formato -match '(?i)msi')
+    $advinst = $null
+    if (-not $esMsi -and $pe) { $advinst = Read-AdvInst $plano }
+    if ($advinst -and $advinst.error) { $notas.Add('L2: tiene el pie de Advanced Installer (ADVINSTSFX), pero su indice no se reconoce: ' + $advinst.error) }
     if ($esMsi) {
       $t = Invoke-Tool 'lessmsi' ('l -t File ' + $q) 180
       if ($t) {
@@ -426,6 +511,40 @@ if ($verificada -and $destino -and -not ($orden -and $orden.soloDescifrar -eq $t
         }
         $contenido = $lista.ToArray()
       }
+    } elseif ($advinst -and -not $advinst.error) {
+      # Advanced Installer: las entradas del indice y, adentro de las que son comprimidos (7z, ZIP o CAB), sus archivos
+      # con 7-Zip ("<entrada>\<ruta>"). Cada comprimido se escribe decodificado en la carpeta de trabajo y se borra al
+      # listarlo. Hasta $MAX_ANIDADOS (cada uno es una herramienta mas en el informe, que guarda hasta 10).
+      $MAX_ANIDADOS = 4
+      $lista = New-Object System.Collections.Generic.List[object]
+      foreach ($entAi in $advinst.entradas) { if ($lista.Count -lt $LIM.contenido) { $lista.Add([ordered]@{ ruta = (Limit-Text $entAi.nombre $LIM.nombre); tamano = [int64]$entAi.tamano }) } }
+      $intentos = 0
+      $listados = New-Object System.Collections.Generic.List[string]
+      $sinListar = New-Object System.Collections.Generic.List[string]
+      $dirAi = Join-Path $trabajo 'advinst'
+      New-Item -ItemType Directory -Force $dirAi | Out-Null
+      foreach ($entAi in $advinst.entradas) {
+        $tipoAi = Export-AdvInstEntrada $plano $entAi $null
+        if (-not $tipoAi) { continue }
+        if ($intentos -ge $MAX_ANIDADOS -or $lista.Count -ge $LIM.contenido) { $sinListar.Add($entAi.nombre); continue }
+        $archivoAi = Join-Path $dirAi ('anidado' + $intentos + '.' + $tipoAi)
+        $intentos++
+        try {
+          [void](Export-AdvInstEntrada $plano $entAi $archivoAi)
+          $t = Invoke-Tool '7z' ('l -slt "' + $archivoAi + '"') 180
+          if ($t) {
+            $listados.Add($entAi.nombre)
+            foreach ($c in (ConvertFrom-Lista7z $t ($LIM.contenido - $lista.Count))) {
+              $lista.Add([ordered]@{ ruta = (Limit-Text ($entAi.nombre + '\' + $c.ruta) $LIM.nombre); tamano = $c.tamano })
+            }
+          }
+        } finally { Remove-Item -LiteralPath $archivoAi -Force -ErrorAction SilentlyContinue }
+      }
+      $contenido = $lista.ToArray()
+      $notaAi = 'L2: instalador de Advanced Installer (su indice lo lee el agente: DIE no lo reconoce y 7-Zip no lo abre): ' + $advinst.entradas.Count + ' archivos'
+      if ($listados.Count -gt 0) { $notaAi += '; listados por dentro con 7-Zip: ' + ($listados -join ', ') }
+      if ($sinListar.Count -gt 0) { $notaAi += '; sin listar (tope): ' + ($sinListar -join ', ') }
+      $notas.Add((Limit-Text $notaAi 500))
     } elseif (-not $pe -or $esInstalador) {
       $t = Invoke-Tool '7z' ('l -slt ' + $q) 180
       if ($t) {
@@ -433,18 +552,7 @@ if ($verificada -and $destino -and -not ($orden -and $orden.soloDescifrar -eq $t
         if ($t -match '(?m)^Type = (.+)$') { $tipoArchivo = $Matches[1].Trim() }
         if ($tipoArchivo -and $tipoArchivo -notmatch '^(?i)(PE|COFF|ELF|MachO|TE)$') {
           $lista = New-Object System.Collections.Generic.List[object]
-          $partes = $t -split '(?m)^----------\s*$'
-          $cuerpo = ''
-          if ($partes.Count -gt 1) { $cuerpo = $partes[1] }
-          foreach ($bloque in ($cuerpo -split '(\r?\n){2,}')) {
-            if ($lista.Count -ge $LIM.contenido) { break }
-            if ($bloque -match '(?m)^Path = (.+)$') {
-              $ruta = $Matches[1].Trim()
-              $tam = 0L
-              if ($bloque -match '(?m)^Size = (\d+)') { $tam = [int64]$Matches[1] }
-              $lista.Add([ordered]@{ ruta = (Limit-Text $ruta $LIM.nombre); tamano = $tam })
-            }
-          }
+          foreach ($c in (ConvertFrom-Lista7z $t $LIM.contenido)) { $lista.Add([ordered]@{ ruta = (Limit-Text $c.ruta $LIM.nombre); tamano = $c.tamano }) }
           $contenido = $lista.ToArray()
         }
       }
