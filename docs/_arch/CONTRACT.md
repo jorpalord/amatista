@@ -8243,6 +8243,35 @@ Pedido del usuario (2026-11-24): "que escuche siempre y se despierte con «oye Q
 
 Archivos: `src/shared/voice-wake.ts`, `src/main/voice-wake.ts`, `src/renderer/src/WakeWord.tsx`, `src/renderer/src/vendor/vosk-browser/` (`vosk.js`, `vosk.d.ts`, `NOTICE.md`), `scripts/patch-vosk-browser.py`, `tests/regression/voice-wake.test.ts` (nuevos); `src/main/ipc-voice.ts`, `src/main/index.ts`, `src/preload/index.ts`, `src/preload/index.d.ts`, `src/shared/types.ts`, `src/renderer/src/Voice.tsx`, `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`.
 
+### Q3 — Q en modo cursor
+
+Pedido del usuario (2026-12-03): mientras Q ejecuta un comando, que la mascota se convierta en un cursor con los colores de Automan, rápido y errático. Decisión, tras una vista previa con el robot real: toda la ventana, con estela.
+
+**Contrato:**
+- **`src/renderer/public/mascot/mascot-cursor.js`** (nuevo, script global como los otros de la mascota; `App.tsx` lo inyecta en quinto lugar, después de `mascot-drag.js`):
+  - `createCursorEngine(env)`, sin DOM. `env = { random(), bounds(): { x0, y0, x1, y1 }, origin(): { x, y }, poi(rand): [x, y] | null, speed? }`. Devuelve `{ state, start(now): 'birth' | 'continue', finish(): boolean, update(now, dt): 'roam' | 'arrive' | 'off' | null }`.
+  - **Estados:** `off → birth → roam → home → death → off`. `start` desde `off` o `death` es `'birth'`; desde `birth`, `roam` o `home` es `'continue'` (desde `home` vuelve a `roam`). `finish` con `off` o `death` devuelve `false`.
+  - **`TIMING`:** `BIRTH_MS = 300`, `MIN_ROAM_MS = 1200`, `HOME_MS = 230`, `DEATH_MS = 220`, `TRAIL_MS = 240`, `MARGIN = 26`.
+  - **Movimientos:** `dash` (85–200 ms, frenada exponencial), `hover` (temblor de ±3,5 px), `zig` (3 a 5 quiebres de 30–90 px) y `orbit`. Tras un `dash`: 45 % `hover`, 30 % `zig`, 13 % `orbit`, 12 % `dash`; si no, 28 % al punto de interés y si no un `dash` al azar. En `roam` la posición se recorta a `bounds()`; `home` sigue a `origin()` en cada cuadro.
+  - `module.exports = { createCursorEngine, TIMING }` solo si existe `module` (Node).
+  - **`window.MascotCursor = { start(): boolean, finish(): boolean, isActive(): boolean }`.** `start` devuelve `false` con `prefers-reduced-motion: reduce` y no hace nada. Con `'birth'` agrega `q-cursor` al `.mascot-container`; el evento `'arrive'` la quita.
+  - **Capa:** `canvas#mascot-cursor-layer` (`aria-hidden`), creada la primera vez y reusada. El bucle de `requestAnimationFrame` corre solo mientras hay cursor, chispas o anillos.
+  - **Punto de interés:** `.q-drawer .live-status-line`, o `.q-drawer .composer`, si está a la vista.
+- **`App.tsx`:** `Window.MascotCursor?`; en el efecto de `qMascotState`, `start()` con `'working'` y `finish()` con cualquier otro estado.
+- **`main.css`:** `#mascot-canvas` con `transform-origin: 50% 42%` y transiciones; `.mascot-container.q-cursor #mascot-canvas` (`scale(.04)`, opacidad 0); `.mascot-container.q-cursor .mascot-q-bubble` (borde `#6ff6ff`); `#mascot-cursor-layer` (`position: fixed; inset: 0; z-index: 36; pointer-events: none`).
+- **Invariantes:**
+  - **El cursor no recibe el puntero** y queda debajo de los diálogos (80 en adelante) y de las aprobaciones (120).
+  - **El botón Q sigue a la vista** mientras dura el cursor.
+  - **Con «reducir movimiento» no hay cursor.**
+  - **No dibuja en reposo:** el bucle se detiene al apagarse.
+  - **Decorativo:** no cambia el estado de Q ni el de la mascota (`Mascot.setState` sigue en `App.tsx`), y el robot 3D (`mascot.js`) no cambió.
+
+**Verificación:** `tests/regression/mascot-cursor.test.ts` (8; el archivo entero también en un contexto con un DOM falso); **24 mutaciones**, todas detectadas; app real con almacenamiento aislado, sin acceso a cuentas y un modelo falso: **16/16**; Q1 31/31 y Q2 20/20 con el build nuevo; suite **530/530** (en otra corrida, `remote-messages.test.js` terminó sin salida, el caso abierto del runner); typecheck y build limpios. Detalle en [Q3.md](../_experiments/cubic-interface/Q3.md).
+
+**No verificado:** un turno de un modelo real; la fluidez en otro equipo; el cubo; «reducir movimiento» real de Windows (se emuló).
+
+Archivos: `src/renderer/public/mascot/mascot-cursor.js`, `tests/regression/mascot-cursor.test.ts` (nuevos); `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`.
+
 ## Fix — el resumen de pasos no cuenta como hecho lo que no se completó (rama experiment/amatista-cubic)
 
 Encontrado en la prueba de VZ2 (2026-11-22) y anterior a la rama. Una escritura **rechazada** por el usuario aparecía como "Editó 1 archivo" en la respuesta, aunque el archivo no existiera.

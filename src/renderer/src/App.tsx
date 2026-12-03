@@ -62,6 +62,13 @@ declare global {
     initMascotDrag?: (container: HTMLElement) => (() => void) | null
     /** Q1: true mientras Q escucha, piensa, trabaja o habla (mascot-embed.js no pisa ese estado con animaciones al azar). */
     __mascotHold?: boolean
+    /** mascot-cursor.js, 5to script inyectado -- Q en modo cursor mientras ejecuta una herramienta. `start` devuelve
+     *  false si el sistema pide reducir el movimiento (no hay cursor); `finish` lo hace volver (tras un minimo de 1,2 s). */
+    MascotCursor?: {
+      start(): boolean
+      finish(): boolean
+      isActive(): boolean
+    }
   }
 }
 
@@ -4416,7 +4423,7 @@ export default function App() {
     openPanelsRef.current = openPanels
   }, [openPanels])
 
-  // Mascota Q (decorativa): 4 scripts globales (no ES modules -- exponen
+  // Mascota Q (decorativa): 5 scripts globales (no ES modules -- exponen
   // window.THREE/window.Mascot/window.initMascotDrag como efecto secundario
   // de ejecutarse, no via export) servidos tal cual desde public/mascot/
   // (Vite los copia verbatim a out/renderer/mascot/, nunca pasan por el
@@ -4441,7 +4448,8 @@ export default function App() {
       el.onload = () => loadNext(rest)
       document.body.appendChild(el)
     }
-    loadNext(['mascot/three.min.js', 'mascot/mascot.js', 'mascot/mascot-embed.js', 'mascot/mascot-drag.js'])
+    // 5to: mascot-cursor.js (window.MascotCursor, Q en modo cursor; no depende de los otros).
+    loadNext(['mascot/three.min.js', 'mascot/mascot.js', 'mascot/mascot-embed.js', 'mascot/mascot-drag.js', 'mascot/mascot-cursor.js'])
   }, [])
 
   // Mascota Q, arrastre real (mascot-drag.js): posicion inicial abajo a la
@@ -4943,6 +4951,9 @@ export default function App() {
   useEffect(() => {
     window.__mascotHold = Boolean(qMascotState)
     window.Mascot?.setState(qMascotState ?? 'idle')
+    // Q en modo cursor: mientras Q ejecuta una herramienta, la mascota se vuelve el cursor que recorre la ventana.
+    if (qMascotState === 'working') window.MascotCursor?.start()
+    else window.MascotCursor?.finish()
   }, [qMascotState])
   // Al abrir el chat de Q, el foco va a su composer.
   useEffect(() => {

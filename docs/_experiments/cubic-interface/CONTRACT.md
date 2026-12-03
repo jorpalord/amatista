@@ -175,6 +175,15 @@ Implementado en Q1 ([Q1.md](Q1.md)). Diseño: §4d.
 
 Implementado en Q2 ([Q2.md](Q2.md)), salvo la prueba de cancelar a mitad de una delegación. Diseño: §4d.
 
+## C15 — Q en modo cursor
+
+- Mientras Q ejecuta una herramienta (de la primera herramienta del turno al final del turno), la mascota se vuelve un cursor de luz que recorre la ventana rápido y errático, con estela, y vuelve al robot al terminar (al menos 1,2 s afuera).
+- Es decorativo: no recibe el puntero, queda debajo de los diálogos y de las aprobaciones, y no cambia el estado de Q.
+- El botón Q sigue a la vista mientras dura.
+- Con «reducir movimiento» no hay cursor, y en reposo no dibuja.
+
+Implementado en Q3 ([Q3.md](Q3.md)).
+
 ## Estado de implementación (2026-11-22)
 
 Rama `experiment/amatista-cubic`. Cada etapa tiene su doc en esta carpeta; el contrato de interfaces está en [`docs/_arch/CONTRACT.md`](../../_arch/CONTRACT.md). Las pruebas del mockup ([VERIFICATION.md](VERIFICATION.md)) no cuentan para la app.
@@ -196,6 +205,7 @@ Rama `experiment/amatista-cubic`. Cada etapa tiene su doc en esta carpeta; el co
 | C12 · Voz | Cumplido en escritorio | VZ1, VZ2, VZ3, VZ5 | VZ1: `voice.test.ts` (14; 18 mutaciones detectadas); app real 34/34 y 6/6 sin motor, con micrófono, motor y ElevenLabs falsos. VZ2: `voice-conversation.test.ts` (17; 18 mutaciones detectadas); app real 34/34 con micrófono sintético. VZ3: `voice-navigation.test.ts` (7; 9 mutaciones detectadas); app real 18/18 con 3 paneles en el cubo. Falta Whisper real, ElevenLabs real, un micrófono físico y el eco real con parlantes. VZ5 («oye Q»): `voice-wake.test.ts` (9; 20 mutaciones detectadas) y 9 mutaciones de la ventana detectadas en la app real; app real 15/15 con el modelo real de Vosk, también minimizada. Falta una voz humana, la PC bloqueada en la práctica y más de 5 minutos minimizada |
 | C13 · Q y su memoria | Cumplido | Q1, VZ2 | `q-memory.test.ts` (14; 21 mutaciones detectadas); servidor MCP por stdio; app real 31/31 con un modelo falso. La compactación del chat de Q con otra conexión se corrigió en VZ2. Falta un modelo real y Claude Code real |
 | C14 · Q delega | Cumplido | Q2 | `q-workshop.test.ts` (6; 14 mutaciones detectadas); app real 20/20 (al panel no le llega la memoria de Q). Falta cancelar a mitad de una delegación y la delegación en el cubo con el panel atrás |
+| C15 · Q en modo cursor | Cumplido en la grilla | Q3 | `mascot-cursor.test.ts` (8; 24 mutaciones detectadas); app real 16/16 con un modelo falso (el diálogo de aprobación queda encima; sin cursor con «reducir movimiento» emulado). Falta un modelo real, el cubo y otro equipo |
 | V1 · Inicio | Pendiente | — | Ajustado por §6. Hay capturas de K1 (`k1-cubo-frente.png`, `k1-vista-general.png`), sin comparación documentada con la referencia |
 | V2 · Seis caras | Cumplido | K1, K4 | Ajustado por §6. Barra de controles (K1), vista general con 6 tapas (K1; Enter en una tapa, K4) y teclas 1 a 6 (K4, 32/32). Arriba y abajo derechas desde cualquier giro (K1, prueba pura en rojo antes del arreglo) |
 | V3 · Estado | Parcial | K1 | Borrador intacto al pasar a cubo, girar y volver a la grilla, con 3 y 4 paneles (K1, 36/36). Falta con 1 panel (§6) y al volver de "Ampliar" (M1) |

@@ -4,7 +4,7 @@
 
 ## ABIERTO — Espacio cúbico (rama experiment/amatista-cubic): lo no verificado y lo que sigue (2026-11-22)
 
-La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2, VZ2 y VZ3 sobre `master`. **No está integrada en `master`.** Contrato: `CONTRACT.md` → "Espacio cúbico (rama experiment/amatista-cubic)". Diseño y plan: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` §5. Lo que sigue quedó sin verificar o abierto (fuente: la sección "No verificado" o "Sigue" del doc de cada etapa).
+La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2, VZ2, VZ3, VZ5 y Q3 sobre `master`. **No está integrada en `master`.** Contrato: `CONTRACT.md` → "Espacio cúbico (rama experiment/amatista-cubic)". Diseño y plan: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` §5. Lo que sigue quedó sin verificar o abierto (fuente: la sección "No verificado" o "Sigue" del doc de cada etapa).
 
 **No verificado, por etapa:**
 - **K1:** el navegador integrado al girar (la prueba no lo activó); un turno real de un modelo mientras se gira (V4).
@@ -16,6 +16,7 @@ La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2,
 - **Q1:** Claude Code real como modelo de Q (probados el servidor MCP por stdio, los argumentos y el pipe, no un turno); un modelo real por API (cómo usa la memoria, si propone recuerdos útiles y cuándo); un mouse físico sobre la mascota; el dictado y la lectura dentro del chat de Q.
 - **Hallazgo sobre Q1 (2026-11-22, al diseñar VZ2), corregido en VZ2:** la compactación del chat de Q podía mandar su texto (que puede repetir la memoria personal) al modelo barato de Configuración o a otra conexión con API key. Ahora usa solo la conexión de Q, si es por API.
 - **Q2:** un modelo real como Q delegando (cómo elige el panel, calidad del pedido y del resumen); Claude Code real como modelo de Q; la delegación en el cubo con el panel en una cara de atrás (la aprobación iría al aviso "Traer al frente" de K2); cancelar a Q a mitad de una delegación (usa la cascada de E3.0, probada para `send_to_window`, no para Q).
+- **Q3 (Q en modo cursor):** un turno de un modelo real (se probó con uno falso); la fluidez en otro equipo o con la ventana tapada (un canvas 2D a pantalla completa mientras dura el cursor); el cursor con el cubo (se probó en la grilla); «reducir movimiento» real de Windows (se emuló la preferencia).
 - **VZ2:**
   - Whisper real y un micrófono físico: la detección por nivel y sus umbrales se probaron solo con audio sintético.
   - El eco real con parlantes: las voces de Windows no pasan por la cancelación de eco del navegador. Una lectura fuerte puede cortarse sola, aunque lo que repite no se manda. Con auriculares no pasa.
@@ -69,7 +70,8 @@ La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2,
   - **Para usarlo en la PC del usuario** hay que instalar las dos cosas en Configuración > Voz: el dictado local (Whisper, para entender el pedido) y el detector de «oye Q». Después se marca la casilla.
 - **Encontrado en la verificación de VZ5, anterior a la rama, abierto:** el runner de la suite (`tests/regression/_support/run.cjs`) falla a veces con los 65 archivos en paralelo sin que falle ningún test. En 2 de 6 corridas pasó esto:
   - un archivo terminó sin salida (`remote-panic.test.js`, 7 tests sin correr);
-  - el runner se cayó con `EPERM` al borrar el storage temporal de un archivo (`rmSync` sin reintentos).
+  - el runner se cayó con `EPERM` al borrar el storage temporal de un archivo (`rmSync` sin reintentos);
+  - **2026-12-03 (Q3), 1 de 2 corridas:** `remote-messages.test.js` terminó sin salida y sus 10 tests no corrieron; solo pasó 10/10.
 
   Solos, pasan 5 de 5. Propuesta: borrar con `maxRetries`, y reintentar una vez un archivo que termine sin salida.
 - **Encontrado en la prueba de VZ2, anterior a la rama, resuelto:** la etiqueta de pasos de una respuesta contaba cada `write_file` como "editó 1 archivo", aunque la escritura se hubiera rechazado y el archivo no existiera. Ahora lo que no se completó se dice aparte ("1 archivo no se editó"). Ver CONTRACT.md, "Fix — el resumen de pasos no cuenta como hecho lo que no se completó".

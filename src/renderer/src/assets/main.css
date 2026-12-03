@@ -2327,6 +2327,14 @@ body,
 .mascot-q-bubble:hover { background: #7d52e6; }
 .mascot-q-bubble.active { background: #3a2a63; color: #d9c8ff; }
 .mascot-q-bubble:focus-visible { outline: 2px solid #e6dcff; outline-offset: 2px; }
+/* Q en modo cursor (mascot-cursor.js): mientras Q ejecuta una herramienta, el robot se encoge hasta un punto de luz
+   (a la altura de los ojos) y lo reemplaza el cursor; al volver se rearma con un rebote. El boton Q queda a la vista,
+   con borde cian. La capa del cursor cubre la ventana sin recibir el puntero: sobre la mascota (35), el globo de Q (30)
+   y el laboratorio (31); debajo de los dialogos (80 en adelante). */
+#mascot-canvas { transform-origin: 50% 42%; transition: transform .42s cubic-bezier(.2,1.6,.4,1), opacity .2s ease-out, filter .6s ease-out; }
+.mascot-container.q-cursor #mascot-canvas { transform: scale(.04); opacity: 0; filter: brightness(4) saturate(0); transition: transform .26s cubic-bezier(.7,0,.9,.5), opacity .26s ease-in, filter .16s; }
+.mascot-container.q-cursor .mascot-q-bubble { border-color: #6ff6ff; box-shadow: 0 0 14px rgba(111,246,255,.75); }
+#mascot-cursor-layer { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 36; pointer-events: none; }
 /* VZ5: el indicador de "oye Q", con la mascota (un clic lo apaga). */
 .wake-indicator { position: absolute; bottom: 4px; left: 50%; transform: translateX(-50%); display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border: 1px solid #4b3d73; border-radius: 10px; background: rgba(29,27,34,.92); color: #d9c8ff; font-size: 11px; white-space: nowrap; cursor: pointer; pointer-events: auto; }
 .wake-indicator:hover { border-color: #b796ff; }
