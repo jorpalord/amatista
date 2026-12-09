@@ -151,6 +151,10 @@ function secretToStore(key: string, value?: string): string | undefined {
  *  backfillDeepSeekAllowSubscription() mas abajo. */
 const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/anthropic'
 
+/** DeepSeek PWA aceptado por defecto (decision del usuario, 2026-12-08): la opcion aparece siempre en "+ Agregar
+ *  conexion" y main deja conectar. El riesgo sobre la cuenta de DeepSeek sigue avisado en Configuracion. */
+export const DEEPSEEK_PWA_ACKNOWLEDGED_BY_DEFAULT = true
+
 /**
  * Migracion liviana (backfill): una conexion DeepSeek creada ANTES de que
  * newDeepSeekProvider() empezara a setear allowSubscription: false queda
@@ -302,7 +306,9 @@ export function loadSettings(): AppSettings {
     // presets/projectRoots.
     computerUseAcknowledged: stored.computerUseAcknowledged ?? false,
     browserControlAcknowledged: stored.browserControlAcknowledged ?? false,
-    deepseekPwaAcknowledged: stored.deepseekPwaAcknowledged ?? false,
+    // DeepSeek PWA aceptado por defecto (decision del usuario, 2026-12-08): siempre true, tambien si el archivo
+    // tiene un false escrito (el default viejo o un reinicio anterior; no hay forma de volver a ponerlo en false).
+    deepseekPwaAcknowledged: DEEPSEEK_PWA_ACKNOWLEDGED_BY_DEFAULT,
     layoutMode: stored.layoutMode === 'cube' ? 'cube' : 'grid',
     voice: stored.voice && typeof stored.voice === 'object' ? stored.voice : undefined,
     qProviderId: typeof stored.qProviderId === 'string' ? stored.qProviderId : undefined,
@@ -380,7 +386,7 @@ export function saveSettings(settings: AppSettings): void {
     presets: settings.presets ?? [],
     computerUseAcknowledged: settings.computerUseAcknowledged ?? false,
     browserControlAcknowledged: settings.browserControlAcknowledged ?? false,
-    deepseekPwaAcknowledged: settings.deepseekPwaAcknowledged ?? false,
+    deepseekPwaAcknowledged: DEEPSEEK_PWA_ACKNOWLEDGED_BY_DEFAULT,
     layoutMode: settings.layoutMode === 'cube' ? 'cube' : 'grid',
     voice: settings.voice,
     qProviderId: settings.qProviderId,

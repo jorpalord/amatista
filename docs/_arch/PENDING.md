@@ -2,6 +2,12 @@
 
 > Tareas identificadas pero no ejecutadas todavía. El arquitecto las prioriza.
 
+## ABIERTO — Configuración: reinicio y modelo del laboratorio (2026-12-08)
+
+- **No verificado:** el reinicio con la instalación real del usuario (se probó en la app real con un storage aislado de la misma forma, con DeepSeek en `false`).
+- **El modelo del laboratorio no se guarda:** `labProviderId`/`labModelId` están en `AppSettings` y `settings:save` los acepta, pero `loadSettings`/`saveSettings` (`settings-store.ts`) no los leen ni los escriben. Se pierde al cerrar la app. Encontrado al revisar el reinicio; no se corrigió en ese fix.
+- **Los trabones que reportó el usuario** («se traba o no responde como se debe» en chats y workspaces): el fix de la mascota explica los clicks sobre la esquina del compositor. Falta un caso concreto del usuario para buscar el resto. En su base real del 2026-12-08: ningún mensaje guardado ese día, chats vacíos creados y borrados en minutos, 3 sin carpeta, y uno que apunta a una conexión que ya no existe.
+
 ## ABIERTO — Espacio cúbico (rama experiment/amatista-cubic): lo no verificado y lo que sigue (2026-11-22)
 
 La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2, VZ2, VZ3, VZ5 y Q3 sobre `master`. **No está integrada en `master`.** Contrato: `CONTRACT.md` → "Espacio cúbico (rama experiment/amatista-cubic)". Diseño y plan: `docs/_experiments/cubic-interface/DISENO_V2_PANELES_Y_XR.md` §5. Lo que sigue quedó sin verificar o abierto (fuente: la sección "No verificado" o "Sigue" del doc de cada etapa).
@@ -71,7 +77,8 @@ La rama `experiment/amatista-cubic` implementó K1, K2, K3, K4, M1, VZ1, Q1, Q2,
 - **Encontrado en la verificación de VZ5, anterior a la rama, abierto:** el runner de la suite (`tests/regression/_support/run.cjs`) falla a veces con los 65 archivos en paralelo sin que falle ningún test. En 2 de 6 corridas pasó esto:
   - un archivo terminó sin salida (`remote-panic.test.js`, 7 tests sin correr);
   - el runner se cayó con `EPERM` al borrar el storage temporal de un archivo (`rmSync` sin reintentos);
-  - **2026-12-03 (Q3), 1 de 2 corridas:** `remote-messages.test.js` terminó sin salida y sus 10 tests no corrieron; solo pasó 10/10.
+  - **2026-12-03 (Q3), 1 de 2 corridas:** `remote-messages.test.js` terminó sin salida y sus 10 tests no corrieron; solo pasó 10/10;
+  - **2026-12-08, 1 de 3 corridas:** `process-tree-call-sites` con `EPERM` al borrar su carpeta en `after()`, y `remote-procedures` con «la aprobacion de la corrida quedo pendiente» (`waitPending`). Solos pasaron 4/4 y 10/10; la corrida siguiente, 538/538.
 
   Solos, pasan 5 de 5. Propuesta: borrar con `maxRetries`, y reintentar una vez un archivo que termine sin salida.
 - **Encontrado en la prueba de VZ2, anterior a la rama, resuelto:** la etiqueta de pasos de una respuesta contaba cada `write_file` como "editó 1 archivo", aunque la escritura se hubiera rechazado y el archivo no existiera. Ahora lo que no se completó se dice aparte ("1 archivo no se editó"). Ver CONTRACT.md, "Fix — el resumen de pasos no cuenta como hecho lo que no se completó".

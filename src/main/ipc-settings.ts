@@ -15,6 +15,7 @@ import { getAppDataSubdir } from './app-paths'
 import { saveSettings } from './settings-store'
 import { waitForSafeStorageKeyOnDisk } from './safe-storage-guard'
 import { sanitizeSettings } from './settings-provisioning'
+import { resetLocalSettings } from './settings-reset'
 import { disconnectAllSessions, sessionRegistry, settings, setSettings } from './runtime-state'
 import type { AppSettings } from '../shared/types'
 
@@ -34,13 +35,10 @@ export function registerSettingsIpc(): void {
     disconnectAllSessions()
     for (const session of sessionRegistry.values()) session.activeWorkspace = null
 
-    setSettings({
-      providers: [],
-      projectRoots: [],
-      activeProviderId: undefined,
-      activeModelId: undefined,
-      activeProjectPath: undefined
-    })
+    // Fix 2026-12-08: vacia solo conexiones, modelos y carpetas raiz (settings-reset.ts); antes reemplazaba la
+    // configuracion entera y se perdian aceptaciones, claves de integraciones, voz, presets y vista. Las conexiones
+    // de fabrica vuelven en el acto (sanitizeSettings con el mismo criterio del arranque), sin reiniciar la app.
+    setSettings(sanitizeSettings(resetLocalSettings(settings), true))
 
     try {
       unlinkSync(path.join(getAppDataSubdir('config'), 'settings.json'))

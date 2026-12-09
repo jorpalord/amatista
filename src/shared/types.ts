@@ -808,6 +808,7 @@ export interface AppSettings {
    * explicitamente la advertencia de riesgo de ToS (uso no oficial de la sesion web, seccion 3.5(3), posible
    * restriccion/suspension de la cuenta). Guard DOBLE: sin esto la UI no ofrece crear la conexion Y main
    * (connectSessionForWindow) rechaza conectar aunque la conexion exista por otra via.
+   * Desde 2026-12-08 (decision del usuario) settings-store lo carga y lo guarda siempre en true: aceptado por defecto.
    */
   deepseekPwaAcknowledged?: boolean
   /** Espacio cubico (K1): como se muestran los paneles. Ausente = grilla (la vista de siempre). */

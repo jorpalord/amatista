@@ -811,8 +811,7 @@ body,
   text-overflow: ellipsis;
 }
 
-.root-remove,
-.reset-local {
+.root-remove {
   border: 0;
   background: transparent;
   color: #9b7272;
@@ -820,16 +819,25 @@ body,
   font-size: 10px;
 }
 
-.root-remove:hover,
-.reset-local:hover {
+.root-remove:hover {
   color: #d38d8d;
 }
 
-.reset-local {
-  width: 100%;
-  text-align: left;
-  padding: 8px 10px;
-  margin-top: 8px;
+/* Configuracion > Reiniciar configuracion local (fix 2026-12-08): mismo tono destructivo que .root-remove. */
+.reset-local-arm,
+.reset-local-now {
+  color: #d38d8d !important;
+  border-color: #6b4646 !important;
+}
+
+.reset-local-arm:hover,
+.reset-local-now:hover {
+  color: #f0b0b0 !important;
+  border-color: #9b7272 !important;
+}
+
+.reset-local-confirm {
+  align-items: center;
 }
 
 @media (max-width: 1080px) {
@@ -1158,8 +1166,7 @@ body,
 
 .new-chat,
 .project,
-.add-root,
-.reset-local {
+.add-root {
   border-radius: 8px !important;
   font-size: 13px !important;
 }

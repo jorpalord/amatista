@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type Dispatch, type SetStateAction } from 'react'
+import { createMascotPointerHandlers } from './mascot-pointer'
 import { createPortal } from 'react-dom'
 import type {
   AppSettings,
@@ -4358,6 +4359,10 @@ export default function App() {
   // colapsado) sin el riesgo/costo de introducir navegacion nueva. Mismo
   // patron visual que expandedModelsProviderIds de arriba.
   const [expandedSettingsSections, setExpandedSettingsSections] = useState<Set<string>>(new Set())
+  /** Configuracion > Reiniciar configuracion local: true tras el primer click (muestra que se borra y que no). */
+  const [resetArmed, setResetArmed] = useState(false)
+  // Cerrar Configuracion desarma el reinicio: al volver a abrir, hace falta empezar de nuevo por el primer paso.
+  useEffect(() => { if (!settingsOpen) setResetArmed(false) }, [settingsOpen])
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [defaultWorkspace, setDefaultWorkspace] = useState<{ path: string; name: string } | null>(null)
   const [editingChatId, setEditingChatId] = useState<string | null>(null)
@@ -4538,63 +4543,20 @@ export default function App() {
   // elemento real de abajo (mismo truco de ocultar+elementFromPoint+
   // restaurar que ya se prueba, sin tocar mascot-drag.js).
   useEffect(() => {
-    function forwardClickToRealTarget(clientX: number, clientY: number): void {
-      const container = mascotContainerRef.current
-      if (!container) return
-      const previousPointerEvents = container.style.pointerEvents
-      container.style.pointerEvents = 'none'
-      const target = document.elementFromPoint(clientX, clientY) as HTMLElement | null
-      container.style.pointerEvents = previousPointerEvents
-      if (!target || target === container || container.contains(target)) return
-      if (typeof target.focus === 'function') target.focus()
-      target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX, clientY, view: window }))
-    }
-
-    function onWindowPointerDown(event: PointerEvent): void {
-      const container = mascotContainerRef.current
-      if (!container) return
-      // Q1: el boton de globo recibe su propio click (si se reenviara, la captura del arrastre se lo quitaria).
-      if (event.target instanceof Element && event.target.closest('.mascot-q-bubble')) return
-      const rect = container.getBoundingClientRect()
-      const inside = event.clientX >= rect.left && event.clientX <= rect.right &&
-        event.clientY >= rect.top && event.clientY <= rect.bottom
-      if (!inside) return
-      container.dispatchEvent(new PointerEvent('pointerdown', {
-        bubbles: true,
-        cancelable: true,
-        pointerId: event.pointerId,
-        clientX: event.clientX,
-        clientY: event.clientY,
-        button: event.button,
-        buttons: event.buttons,
-        pointerType: event.pointerType
-      }))
-    }
-
-    function onWindowPointerUp(event: PointerEvent): void {
-      const container = mascotContainerRef.current
-      if (!container) return
-      if (event.target instanceof Element && event.target.closest('.mascot-q-bubble')) return
-      if (container.classList.contains('mascot-dragging')) return
-      const rect = container.getBoundingClientRect()
-      const inside = event.clientX >= rect.left && event.clientX <= rect.right &&
-        event.clientY >= rect.top && event.clientY <= rect.bottom
-      if (!inside) return
-      // Q1: un click sobre el cuerpo del robot (elipse central) abre Q; fuera de el, el click sigue pasando a lo de abajo.
-      const nx = (event.clientX - (rect.left + rect.width / 2)) / (rect.width * 0.17)
-      const ny = (event.clientY - (rect.top + rect.height * 0.52)) / (rect.height * 0.42)
-      if (nx * nx + ny * ny <= 1) {
-        openQRef.current('chat')
-        return
-      }
-      forwardClickToRealTarget(event.clientX, event.clientY)
-    }
-
-    window.addEventListener('pointerdown', onWindowPointerDown, true)
-    window.addEventListener('pointerup', onWindowPointerUp, true)
+    // Los handlers viven en mascot-pointer.ts (extraidos el 2026-12-08 para probarlos en Node; ver ahi el fix de la
+    // recursion del pointerdown reenviado).
+    const { onPointerDown, onPointerUp } = createMascotPointerHandlers({
+      container: () => mascotContainerRef.current,
+      openQ: () => openQRef.current('chat'),
+      elementFromPoint: (x, y) => document.elementFromPoint(x, y),
+      createPointerDown: init => new PointerEvent('pointerdown', init),
+      createClick: init => new MouseEvent('click', { ...init, view: window })
+    })
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('pointerup', onPointerUp, true)
     return () => {
-      window.removeEventListener('pointerdown', onWindowPointerDown, true)
-      window.removeEventListener('pointerup', onWindowPointerUp, true)
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('pointerup', onPointerUp, true)
     }
   }, [])
 
@@ -6188,13 +6150,9 @@ export default function App() {
     }
   }
 
+  /** Lo llama solo el segundo paso de Configuracion > Reiniciar configuracion local (el primero arma resetArmed). */
   async function resetLocalState(): Promise<void> {
-    const ok = window.confirm(
-      'Esto borrara conexiones, modelos y carpetas raiz guardadas por Electron. No borra archivos del disco. Continuar?'
-    )
-
-    if (!ok) return
-
+    setResetArmed(false)
     const next = await window.universalAgent.resetLocalState()
     setSettings(next)
     setProjects([])
@@ -6926,9 +6884,9 @@ export default function App() {
             </div>
           ))}
           <button className="add-root" onClick={() => void addProjectRoot()}>+ Agregar raiz</button>
-          <button className="reset-local" onClick={() => void resetLocalState()}>
-            Reiniciar configuracion local
-          </button>
+          {/* "Reiniciar configuracion local" ya no vive aca (fix 2026-12-08): estaba pegado a "+ Agregar raiz" y se
+              apretaba sin querer. Ahora esta en Configuracion > Reiniciar configuracion local, con confirmacion en
+              dos pasos. */}
 
           {/* Papelera real (soft-delete): solo visible si hay algo borrado
               -- nunca una seccion vacia permanente en el sidebar. */}
@@ -7681,9 +7639,12 @@ export default function App() {
                 {expandedSettingsSections.has('deepseekPwa') && (
                   <>
                     {settings.deepseekPwaAcknowledged ? (
-                      <p className="settings-hint">
-                        Advertencia ya aceptada -- la opcion "DeepSeek PWA" aparece en "+ Agregar conexion". El riesgo
-                        sobre tu cuenta de DeepSeek sigue vigente mientras la uses.
+                      <p className="settings-hint computer-use-warning deepseek-pwa-warning">
+                        <strong>Habilitado por defecto</strong> -- la opcion "DeepSeek PWA" aparece siempre en "+ Agregar
+                        conexion". Maneja tu sesion web real de chat.deepseek.com y no es una integracion oficial: va en
+                        contra de sus terminos de servicio (articulo 3.5(3)) y tu cuenta de DeepSeek podria ser
+                        restringida, suspendida o cerrada (articulo 8.2). Si DeepSeek pide iniciar sesion o una
+                        verificacion humana, la resolves vos en el panel ("Ver DeepSeek").
                       </p>
                     ) : (
                       <>
@@ -8150,6 +8111,36 @@ export default function App() {
                       Los turnos de CLI no pausan el watchdog automáticamente: si subís este límite, puede que también necesites
                       subir el timeout del watchdog de arriba. Más turnos = más consumo de tu suscripción.
                     </p>
+                  </>
+                )}
+              </section>
+
+              {/* Fix 2026-12-08: el reinicio vive aca (antes, en la barra lateral pegado a "+ Agregar raiz") y pide
+                  dos pasos. Vacia solo conexiones, modelos y carpetas raiz (settings-reset.ts); el resto se conserva. */}
+              <section className="settings-section reset-local-section">
+                <button className="settings-section-toggle" onClick={() => toggleSettingsSection('reiniciarLocal')}>
+                  <h3>Reiniciar configuracion local</h3>
+                  <span className={expandedSettingsSections.has('reiniciarLocal') ? 'settings-section-chevron expanded' : 'settings-section-chevron'}>›</span>
+                </button>
+                {expandedSettingsSections.has('reiniciarLocal') && (
+                  <>
+                    <p className="settings-hint">
+                      Borra tus conexiones (y sus modelos) y las carpetas raiz guardadas. Vuelven solas las conexiones de
+                      fabrica (Claude Pro y Antigravity). Se conservan: los chats, las aceptaciones de riesgo (DeepSeek
+                      PWA, control del escritorio, navegador), las claves de Tavily y ElevenLabs, la voz, los presets, la
+                      vista y los limites. No borra archivos del disco.
+                    </p>
+                    {resetArmed ? (
+                      <div className="settings-actions-row reset-local-confirm">
+                        <span className="computer-use-warning">¿Seguro? Vas a tener que volver a agregar tus conexiones y carpetas.</span>
+                        <button className="reset-local-now" onClick={() => void resetLocalState()}>Si, reiniciar ahora</button>
+                        <button onClick={() => setResetArmed(false)}>Cancelar</button>
+                      </div>
+                    ) : (
+                      <div className="settings-actions-row">
+                        <button className="reset-local-arm" onClick={() => setResetArmed(true)}>Reiniciar configuracion local…</button>
+                      </div>
+                    )}
                   </>
                 )}
               </section>

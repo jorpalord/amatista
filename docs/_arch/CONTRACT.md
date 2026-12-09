@@ -5658,7 +5658,7 @@ Runtime `'deepseek-pwa'` con un branch propio en `dispatchTurnForWindow()`, sin 
 | Runtime | `src/main/deepseek-pwa-runtime.ts` (nuevo) | Una `WebContentsView` **por sesión** (partición `persist:deepseek-pwa`), creada en `connect()` y destruida en `stop()`, mismo ciclo que el navegador embebido. Escribe por DOM (toggles por posición con `textContent`, textarea, enviar/detener), lee por red (`TextDecoder` en modo stream). `DeltaCoalescer` (120 ms, nunca emite deltas que sean solo espacios). Timeout de inactividad 90 s. Login/captcha: `onNeedsHuman`/`onHumanResolved`. |
 | Sesión (F0) | `runtime-state.ts` | `SessionRuntimeState.pwaRuntime`; tope = `MAX_CONCURRENT_SESSIONS` (8), común a todos los runtimes. |
 | Turno | `ipc-agent.ts` → `dispatchTurnForWindow()` | `item/agentMessage/delta` en vivo, "Pensamiento profundo (DeepThink)" como paso que pausa el watchdog, `item/completed` como reemplazo final. Al cancelar, el parcial con su marca y sin mensaje duplicado. Guarda `remote_session_id`. Primer mensaje de una conversación nueva: persona + resumen acotado del historial, como texto. |
-| Conexión | `ipc-agent.ts` → `connectSessionForWindow()` | **Guard de main:** rechaza sin `deepseekPwaAcknowledged` antes de cualquier efecto. |
+| Conexión | `ipc-agent.ts` → `connectSessionForWindow()` | **Guard de main:** rechaza sin `deepseekPwaAcknowledged` antes de cualquier efecto. Desde 2026-12-08 el flag es siempre `true` (aceptado por defecto, decisión del usuario; ver «Fix — Reiniciar configuración local…»). |
 | Persistencia / Settings / UI | `chat-store.ts`, `settings-store.ts`, `ipc-settings.ts`, `App.tsx`, `main.css`, preload | Columna `remote_session_id`. Flag `deepseekPwaAcknowledged` con guard doble (UI + main). Advertencia completa **solo en Configuración** (ToS §3.5(3), posible suspensión); en el chat, un recordatorio mínimo de una línea + el botón "Ver/Ocultar DeepSeek". DeepThink en el selector de esfuerzo existente. |
 
 ### Verificación real 7/7 (build real, login manual del usuario en el panel, 5 reinicios reales)
@@ -8271,6 +8271,66 @@ Pedido del usuario (2026-12-03): mientras Q ejecuta un comando, que la mascota s
 **No verificado:** un turno de un modelo real; la fluidez en otro equipo; el cubo; «reducir movimiento» real de Windows (se emuló).
 
 Archivos: `src/renderer/public/mascot/mascot-cursor.js`, `tests/regression/mascot-cursor.test.ts` (nuevos); `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`.
+
+## Fix — cada click sobre la zona de la mascota desbordaba la pila (rama experiment/amatista-cubic)
+
+Encontrado el 2026-12-08 por la prueba en la app real del fix anterior, mientras se investigaban los trabones que reportó el usuario. Venía de `6cddaf6` (2026-09-17).
+
+**Causa:** un listener de `pointerdown` en `window`, en fase de captura, reenvía al contenedor de la mascota el `pointerdown` real que cae dentro de su rectángulo (para que `mascot-drag.js` pueda arrastrar aunque la mascota no reciba el puntero). El evento reenviado volvía a pasar por el mismo listener: captura en `window`, dentro del rectángulo. Se reenviaba otra vez, hasta desbordar la pila. Como un error en un listener no corta el `dispatchEvent`, cada nivel le llegaba igual al contenedor.
+
+Medido en la app real, con un click sobre la esquina de la mascota, que queda encima de `composer-zone`: **43** `pointerdown` al contenedor y **5** `RangeError: Maximum call stack size exceeded` por click.
+
+**Contrato:**
+- **`src/renderer/src/mascot-pointer.ts`** (nuevo): `createMascotPointerHandlers(env): { onPointerDown, onPointerUp }`.
+  - Inyecta `env = { container(), openQ(), elementFromPoint(x, y), createPointerDown(init), createClick(init) }`.
+  - Es la lógica que vivía en un `useEffect` de `App.tsx`, sacada para probarla en Node.
+- **`onPointerDown`** reenvía solo si:
+  - el evento es real (`isTrusted`);
+  - su destino no está ya dentro de la mascota (eso incluye el botón de globo de Q1);
+  - cae dentro del rectángulo.
+- **`onPointerUp`** queda como estaba (Q1): sobre el cuerpo del robot abre Q; fuera de él, sin arrastre, reenvía un click a lo de abajo; el botón de globo y el arrastre no.
+- **`App.tsx`** registra los dos handlers como listeners de captura en `window`, como antes.
+
+**Verificación:**
+- `tests/regression/mascot-pointer.test.ts` (4): el contenedor falso vuelve a llamar al listener de captura al despachar, como el navegador.
+- **11 mutaciones**, todas detectadas. Una sobrevivía al principio: nada probaba el `pointerup` del botón Q; se agregó.
+- **App real:** después del fix, **1** `pointerdown` al contenedor y **0** errores por click, y el click llega a lo que está debajo. Q1 31/31, Q2 20/20 y Q3 16/16 con el build nuevo.
+- Suite **538/538**.
+
+**No verificado:** si esto explica todos los trabones que reportó el usuario. Explica los clicks sobre la esquina del compositor; no se reprodujo otro caso.
+
+Archivos: `src/renderer/src/mascot-pointer.ts`, `tests/regression/mascot-pointer.test.ts` (nuevos); `src/renderer/src/App.tsx`.
+
+## Fix — «Reiniciar configuración local» borraba más de lo que decía; DeepSeek PWA aceptado por defecto (rama experiment/amatista-cubic)
+
+Reportado por el usuario el 2026-12-08: no le aparecía la opción de suscripción de DeepSeek. Causa: había apretado «Reiniciar configuracion local», que estaba en la barra lateral justo debajo de «+ Agregar raiz». El aviso decía «conexiones, modelos y carpetas raiz», pero `settings:resetLocalState` reemplazaba la configuración entera por 5 campos: se perdían la aceptación de DeepSeek PWA (sin ella la opción no aparece), la de control del escritorio y la del navegador, las claves de Tavily y ElevenLabs, la voz, los presets, la vista y los límites. El usuario pidió además que DeepSeek PWA quede aceptado por defecto.
+
+**Contrato:**
+- **`src/main/settings-reset.ts`** (nuevo, puro):
+  - `RESET_FIELD: Record<keyof AppSettings, 'reset' | 'keep'>`. Clasifica cada campo; uno nuevo sin clasificar no compila (mismo patrón que `SETTINGS_FIELD_OWNER`). `'reset'`: `providers`, `projectRoots`, `activeProviderId`, `activeModelId`, `activeProjectPath`. El resto, `'keep'`, incluidas las elecciones de modelo de Q, compactación, imágenes y laboratorio: si su conexión ya no existe, sus lectores la descartan con `find()`; si es de fábrica, vuelve con el mismo id.
+  - `resetLocalSettings(current: AppSettings): AppSettings`: conexiones y carpetas raíz vacías, sin nada activo, el resto igual. No muta la entrada.
+- **`settings:resetLocalState`** (`ipc-settings.ts`): `setSettings(sanitizeSettings(resetLocalSettings(settings), true))`. Las conexiones de fábrica (Claude Pro y Antigravity) vuelven en el acto y la activa es Claude Pro, igual que tras un arranque. Sigue borrando `settings.json` y guardando de nuevo.
+- **Interfaz** (`App.tsx`):
+  - El botón sale de la barra lateral. Pasa a **Configuración › Reiniciar configuracion local**, antes de «Acerca de».
+  - **Dos pasos:** «Reiniciar configuracion local…» solo arma (`resetArmed`) y muestra «Si, reiniciar ahora» y «Cancelar». Cerrar Configuración desarma. Ya no hay `window.confirm`.
+  - El texto dice qué se borra y qué se conserva.
+- **DeepSeek PWA aceptado por defecto** (`settings-store.ts`): `DEEPSEEK_PWA_ACKNOWLEDGED_BY_DEFAULT = true`. `loadSettings` y `saveSettings` escriben siempre `true`, también si el archivo tenía `false` (el default viejo o un reinicio anterior; no hay forma de ponerlo en `false`). Los dos guards (`App.tsx` y `connectSessionForWindow`) quedan, siempre pasan. La sección de Configuración de DeepSeek ya no pide aceptar: dice «Habilitado por defecto» y mantiene el aviso de riesgo (§3.5(3) y §8.2).
+- **CSS:** fuera `.reset-local`; `.reset-local-arm` y `.reset-local-now` con el tono destructivo de `.root-remove`.
+
+**Invariantes:**
+- **El reinicio borra exactamente lo que dice:** conexiones (con sus modelos), carpetas raíz y lo activo.
+- **No se reinicia con un solo click.**
+- **DeepSeek PWA siempre aparece en «+ Agregar conexion»,** pero no se conecta solo: hay que agregar la conexión.
+
+**Verificación:**
+- `tests/regression/settings-reset.test.ts` (4), con el handler real y `settings.json` en disco.
+- **22 mutaciones**, todas detectadas.
+- App real con almacenamiento aislado, sin cuentas y sin enviar mensajes, con clicks reales: **19/19**.
+- Suite **538/538**; typecheck y build limpios.
+
+**No verificado:** con la instalación real del usuario (se probó con un `settings.json` de la misma forma, con DeepSeek en `false`).
+
+Archivos: `src/main/settings-reset.ts`, `tests/regression/settings-reset.test.ts` (nuevos); `src/main/ipc-settings.ts`, `src/main/settings-store.ts`, `src/shared/types.ts`, `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`.
 
 ## Fix — el resumen de pasos no cuenta como hecho lo que no se completó (rama experiment/amatista-cubic)
 
