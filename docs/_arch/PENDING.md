@@ -2,6 +2,14 @@
 
 > Tareas identificadas pero no ejecutadas todavía. El arquitecto las prioriza.
 
+## ABIERTO — Claude con proceso vivo y DeepSeek tolerante: lo no verificado (2026-12-13)
+
+- **Claude:** un turno real en la ventana de la app; Q y el analista del laboratorio con Claude real por este camino; una aprobación por el pipe MCP con el proceso reusado.
+- **Claude, configuración que se lee al arrancar:** si el usuario agrega un MCP o un plugin propio de Claude Code, un chat con el proceso vivo lo ve recién cuando ese proceso se reemplaza (10 min sin uso, cambio de permisos o reconectar).
+- **Claude, primer mensaje:** todavía paga el arranque (2,4 s medidos). Se podría arrancar el proceso al conectar el chat.
+- **DeepSeek:** una conversación larga con la cuenta real, para ver si aparece una quinta forma y cuántas correcciones hacen falta.
+- **Q, iniciativa propia** (conversación del 2026-12-13, a raíz de Claude Duet): agenda, recordatorios y el detector de patrones siguen pendientes (ver «Después de Q2» y «Detector de patrones de Q»). Sin decisión todavía.
+
 ## ABIERTO — Configuración: reinicio y modelo del laboratorio (2026-12-08)
 
 - **No verificado:** el reinicio con la instalación real del usuario (se probó en la app real con un storage aislado de la misma forma, con DeepSeek en `false`).

@@ -207,8 +207,9 @@ export const TOOL_STEP_LABELS: Record<string, { one: string; many: string; faile
   q_buscar_memoria: { one: 'buscó en su memoria', many: 'buscó en su memoria ({n}x)', failedOne: 'la búsqueda en la memoria falló', failedMany: 'la búsqueda en la memoria falló ({n}x)' },
   q_recordar: { one: 'recordó 1 dato', many: 'recordó {n} datos', failedOne: '1 recuerdo no se guardó', failedMany: '{n} recuerdos no se guardaron' },
   q_olvidar: { one: 'olvidó 1 recuerdo', many: 'olvidó {n} recuerdos', failedOne: '1 recuerdo no se olvidó', failedMany: '{n} recuerdos no se olvidaron' },
-  // Pasos que no son una herramienta: se reconocen por la primera palabra de su nombre (FORMAT_CORRECTION_STEP de
-  // ipc-agent.ts).
+  // Pasos que no son una herramienta: se reconocen por la primera palabra de su nombre (BACKGROUND_TASK_STEP de
+  // claude-live-session.ts y FORMAT_CORRECTION_STEP de ipc-agent.ts).
+  Tarea: { one: 'esperó 1 tarea en segundo plano', many: 'esperó {n} tareas en segundo plano', failedOne: '1 tarea en segundo plano falló', failedMany: '{n} tareas en segundo plano fallaron' },
   Llamada: { one: 'repitió 1 llamada ilegible', many: 'repitió {n} llamadas ilegibles', failedOne: '1 llamada ilegible', failedMany: '{n} llamadas ilegibles' },
   // Q2: el taller.
   q_ver_taller: { one: 'miró el taller', many: 'miró el taller ({n}x)', failedOne: 'no pudo mirar el taller', failedMany: 'no pudo mirar el taller ({n}x)' },

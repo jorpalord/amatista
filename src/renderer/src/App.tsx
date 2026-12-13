@@ -2329,13 +2329,10 @@ function ChatPanel(props: ChatPanelProps) {
    *  timer sin rearmarlo, a diferencia de startTurnWatch() (que rearma
    *  con una ventana fresca completa). turnStartRef/turnActive quedan
    *  intactos: el turno en si sigue activo, solo el reloj de "sin
-   *  actividad" se detiene. Alcance: SOLO runtimes API -- el evento real
-   *  que dispara esto (item/toolCall/status) lo emite unicamente
-   *  wireApi()/runTool() (runtime-state.ts/api-agent-runtime.ts); wireCli()
-   *  no lo emite (solo 'log'), asi que un turno CLI nunca llama a esto --
-   *  queda cubierto solo por el watchdog normal + el backstop, sin
-   *  cambios de comportamiento para CLI (fuera de alcance de este fix,
-   *  ver el propio documento de diseño). */
+   *  actividad" se detiene. Alcance: los runtimes que emiten
+   *  item/toolCall/status (API, DeepSeek y, desde el proceso vivo, Claude).
+   *  Antigravity no lo emite por sus tools nativas: queda cubierto por el
+   *  watchdog normal + el backstop. */
   function pauseTurnWatch(): void {
     if (pendingTurnTimerRef.current) {
       clearTimeout(pendingTurnTimerRef.current)

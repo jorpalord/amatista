@@ -5,11 +5,11 @@
 // confirmado en sus propias descriptions de tool-registry.ts).
 //
 // Spawneado por claude-cli/codex/agy como SU PROPIO proceso hijo, via la
-// config MCP efimera armada en cli-agent-runtime.ts para CADA turno -- corre
-// AFUERA de Electron, un proceso `node` (o el execPath de Electron con
-// ELECTRON_RUN_AS_NODE, mismo patron real ya usado por geminiCommand()) por
-// turno, mismo espiritu que sendClaude()/sendAntigravity() ya spawnean un
-// proceso nuevo por turno.
+// config MCP efimera armada en cli-agent-runtime.ts -- corre AFUERA de
+// Electron, un proceso `node` (o el execPath de Electron con
+// ELECTRON_RUN_AS_NODE, mismo patron real ya usado por geminiCommand()) que
+// vive lo mismo que el CLI que lo arranco: un turno con Antigravity, todo el
+// proceso vivo del chat con Claude (claude-live-session.ts).
 //
 // Reusa LspManager (lsp-manager.ts) TAL CUAL -- la misma clase ya construida
 // y probada para los 4 runtimes API, instanciada aca scopeada al workspace

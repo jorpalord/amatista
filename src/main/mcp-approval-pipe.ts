@@ -106,15 +106,13 @@
 // backstop real que nunca se puede saltear.
 //
 // Watchdog (Tarea 6): un origen CLI esperando una orquestacion en curso no
-// tiene forma de emitir 'item/toolCall/status' el mismo (CliAgentRuntime
-// nunca emite 'toolStatus', ver PENDING.md) -- este handler lo emite DIRECTO
+// emite 'item/toolCall/status' por las tools de Amatista (Claude si lo hace
+// por las suyas nativas, claude-live-session.ts; Antigravity por ninguna) -- este handler lo emite DIRECTO
 // via sendSessionEvent() en los puntos reales de inicio/fin de cada flujo,
 // mismo evento real que ya pausa/reanuda el watchdog del renderer para
-// runtimes API (wireApi() -> runtime.on('toolStatus', ...)). Cierra
-// UNICAMENTE el caso puntual de "orquestacion en curso" -- el gap general
-// de actividad interna del propio CLI (sus tools nativas Read/Bash/etc,
-// invisibles para Amatista) sigue documentado y fuera de alcance en
-// PENDING.md, sin tocar wireCli()/CliAgentRuntime en absoluto.
+// runtimes API (wireApi() -> runtime.on('toolStatus', ...)). Para
+// Antigravity cierra UNICAMENTE el caso de "orquestacion en curso": sus
+// tools nativas siguen invisibles para Amatista (PENDING.md).
 import { unlinkSync } from 'node:fs'
 import { createServer, type Server, type Socket } from 'node:net'
 import { MCP_APPROVAL_PIPE_PATH } from './mcp-pipe-name'

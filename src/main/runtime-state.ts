@@ -1060,8 +1060,8 @@ export function setComputerUseActive(chatId: string, active: boolean): void {
   session.computerUseActive = active
   // Mismo patron real que applySandboxOverride() (mas abajo en este
   // archivo) -- CliAgentRuntime.updateComputerUseActive() muta el config
-  // ya guardado, sin reconectar (cada turno CLI spawnea un proceso nuevo,
-  // el proximo turno ya ve el env AMATISTA_COMPUTER_USE_ACTIVE correcto).
+  // ya guardado, sin reconectar (el proximo turno ya ve el env
+  // AMATISTA_COMPUTER_USE_ACTIVE correcto: si cambia, Claude reemplaza su proceso).
   // ApiAgentRuntime no necesita un equivalente: el toolExecutor
   // (ipc-agent.ts) ya lee `session.computerUseActive` fresco en cada
   // llamada via ExecuteContext.computerUseActive, sin ningun config propio
@@ -1185,8 +1185,8 @@ export function setBrowserControlActive(chatId: string, active: boolean): void {
   session.browserControlActive = active
   // Mismo patron real que setComputerUseActive() -- CliAgentRuntime.
   // updateBrowserControlActive() muta el config ya guardado sin reconectar
-  // (cada turno CLI spawnea un proceso nuevo, el proximo turno ya ve el
-  // env AMATISTA_BROWSER_CONTROL_ACTIVE correcto).
+  // (el proximo turno ya ve el env AMATISTA_BROWSER_CONTROL_ACTIVE
+  // correcto: si cambia, Claude reemplaza su proceso).
   session.cliRuntime?.updateBrowserControlActive(active)
   sendToChatWindow(chatId, 'agent:browserControl', { active })
 

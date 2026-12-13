@@ -8272,6 +8272,52 @@ Pedido del usuario (2026-12-03): mientras Q ejecuta un comando, que la mascota s
 
 Archivos: `src/renderer/public/mascot/mascot-cursor.js`, `tests/regression/mascot-cursor.test.ts` (nuevos); `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`.
 
+## Fix — Claude lento: un proceso vivo por chat, con el texto en vivo (2026-12-13, rama experiment/amatista-cubic)
+
+Pedido del usuario: «Claude super lenta en respuesta, no entiendo por qué si acá la misma va súper bien y fluida».
+
+**Causa, medida:** cada mensaje arrancaba un `claude` nuevo, le mandaba el historial entero otra vez y la respuesta aparecía recién al final (`--output-format json`). Las conexiones MCP del usuario **no** eran la causa (prueba A/B con `--strict-mcp-config`: sin diferencia).
+
+**Antes y ahora, binario real (claude 2.1.332, Sonnet), los mismos 4 mensajes en una carpeta temporal:**
+
+| Mensaje | Primer texto antes | Primer texto ahora | Costo estimado por el CLI |
+|---|---|---|---|
+| 1. Saludo | 6,5 s | 2,4 s | 0,077 → 0,077 |
+| 2. Leer un archivo | 7,4 s | 5,6 s | 0,086 → 0,079 |
+| 3. Pregunta corta | 6,6 s | 0,7 s | 0,073 → 0,010 |
+| 4. Respuesta larga | 14,0 s | 2,9 s | 0,084 → 0,022 |
+
+Una corrida de cada una: sirve para el orden de magnitud, no como promedio. El tiempo **total** de una respuesta larga casi no cambia (14,0 → 14,5 s): lo que cambia es que se lee mientras se escribe.
+
+**Contrato (`claude-live-session.ts`, `cli-agent-runtime.ts`, `context-envelope.ts`):**
+- **Un proceso por chat**, con `--input-format`/`--output-format stream-json` e `--include-partial-messages`. Un solo camino: con y sin imágenes. Sigue `--no-session-persistence`: nada en disco.
+- **Permisos:** los flags se fijan al arrancar, así que el proceso lleva una huella (flags, carpeta, credenciales y recetas aprobadas). Si algo cambia (sandbox, modo plan, control de escritorio, navegador, límite, esfuerzo, modelo), se reemplaza antes del turno. Si el CLI informa otro modo de permisos en el camino, no se reusa.
+- **Memoria:** se reusa solo si el historial del chat es el que el proceso tiene en memoria. Editado, regenerado, limpiado o sin su última respuesta: proceso nuevo con el contexto completo. Si sigue, viaja el mensaje nuevo, los mensajes del chat que no vio y lo que cambió (persona y recuerdos de Q, AGENTS.md, skills, tareas, fin del modo plan).
+- **Nada sin un mensaje del usuario:** un proceso vivo se despierta solo cuando termina una tarea en segundo plano (confirmado real). Actividad del modelo sin turno abierto: se corta el proceso.
+- **Tareas en segundo plano:** igual que antes, el turno espera y trae su resultado. Se cierra la entrada del proceso y el CLI termina solo; el mensaje siguiente arranca otro.
+- **Consumo:** `total_cost_usd` y `duration_api_ms` son acumulados del proceso; se guarda solo la parte del turno.
+- **Detener** mata el proceso con su árbol, como antes, y ahora conserva lo que ya se había escrito.
+- **Proceso muerto mientras esperaba:** se reintenta una vez, solo si no había llegado nada del modelo.
+- **Topes:** 10 minutos sin uso, y 4 procesos en espera en toda la app.
+- **Pasos:** cada herramienta de Claude (leer, editar, comando, buscar, MCP) se ve como paso del turno y queda en el registro de la ejecución. Antes eran invisibles.
+- **El mensaje del usuario viaja entero:** antes se cortaba a 5000 caracteres, un límite de cuando iba como argumento de línea de comandos. Antigravity y Codex no cambian.
+
+**Cambio visible:** la respuesta guardada incluye lo que Claude escribe entre herramientas («Voy a leer…»); antes solo quedaba el último párrafo.
+
+**Verificación:**
+- `claude-live-session.test.ts` 19/19, con un Claude falso que habla el protocolo medido. **31 de 31 mutaciones** detectadas.
+- Suite **557/557**; typecheck limpio.
+- **Binario real**, en una carpeta temporal y con permisos normales:
+  - los 4 mensajes de la tabla, con un solo proceso;
+  - una tarea en segundo plano de 10 s: el turno esperó y trajo el resultado, sin procesos vivos después;
+  - Detener a mitad de un texto: cerró en 0,16 s, conservó lo escrito y el mensaje siguiente recordaba el principio;
+  - desconectar: 0 procesos vivos;
+  - memoria de un proceso en espera: unos 220 MB (sin el servidor MCP de Amatista, que no se cargó en esta prueba).
+
+**No verificado:** la ventana de la app con un turno real; Q y el analista con Claude real por este camino; el servidor MCP de Amatista (y una aprobación por su pipe) con el proceso reusado.
+
+Archivos: `src/main/claude-live-session.ts` (nuevo), `cli-agent-runtime.ts`, `context-envelope.ts`, `ipc-agent.ts`, `tests/regression/claude-live-session.test.ts` y `_support/fake-claude.cjs` (nuevos).
+
 ## Fix — DeepSeek PWA: tolerante al leer, estricto al ejecutar (2026-12-13, rama experiment/amatista-cubic)
 
 Pedido del usuario, con una captura: DeepSeek respondía llamadas bien pensadas y Amatista las rechazaba por el formato («creo que puse demasiadas restricciones»).

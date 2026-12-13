@@ -51,9 +51,18 @@ export function normalizeHistory(messages?: ConversationMessage[]): Conversation
   return result
 }
 
-export function formatContextEnvelope(envelope: RuntimeContextEnvelope): string {
+export interface FormatEnvelopeOptions {
+  /** El mensaje sigue una conversacion que el modelo ya tiene en memoria (proceso vivo de Claude): sin encabezado, y el
+   *  historial son solo los mensajes que no vio. */
+  continuation?: boolean
+  /** El mensaje actual entero. El recorte a MAX_MESSAGE_CHARS existe para los CLI que lo reciben como argumento de linea
+   *  de comandos; por stdin no hace falta. */
+  fullCurrent?: boolean
+}
+
+export function formatContextEnvelope(envelope: RuntimeContextEnvelope, options: FormatEnvelopeOptions = {}): string {
   const history = normalizeHistory(envelope.history)
-  const lines = [
+  const lines = options.continuation ? [] : [
     'Contexto comun de AMATISTA:',
     `Workspace: ${envelope.workspace}`,
     `Proveedor activo: ${envelope.providerName}`,
@@ -160,7 +169,7 @@ export function formatContextEnvelope(envelope: RuntimeContextEnvelope): string 
   }
 
   if (history.length > 0) {
-    lines.push('', 'Historial reciente:')
+    lines.push('', options.continuation ? 'Mensajes del chat desde tu ultima respuesta:' : 'Historial reciente:')
     for (const message of history) {
       lines.push(`[${message.role}] ${message.text}`)
     }
@@ -175,6 +184,66 @@ export function formatContextEnvelope(envelope: RuntimeContextEnvelope): string 
     }
   }
 
-  lines.push('', 'Mensaje actual del usuario:', clipText(envelope.current.text))
-  return lines.join('\n')
+  const current = options.fullCurrent ? cleanText(envelope.current.text) : clipText(envelope.current.text)
+  if (options.continuation && lines.length === 0) return current
+  lines.push('', 'Mensaje actual del usuario:', current)
+  return lines.join('\n').trimStart()
+}
+
+/** Lo que un proceso vivo de Claude ya tiene en memoria: el sobre de su ultimo turno y la respuesta que dio. */
+export interface SeenTurn {
+  envelope: RuntimeContextEnvelope
+  reply: string
+}
+
+/**
+ * Los mensajes del chat que el proceso vivo NO vio, o null si el historial ya no es el que tiene en memoria (se edito,
+ * se regenero, se limpio, o su respuesta no esta): ahi no se puede seguir y hay que empezar con el contexto completo.
+ *
+ * Los avisos de sistema (conexion, errores) no cuentan para decidir si es la misma conversacion, pero los nuevos se
+ * mandan. Se compara desde el final porque el presupuesto de historial puede haber recortado los mas viejos.
+ */
+export function unseenMessages(seen: SeenTurn, history: readonly ConversationMessage[]): ConversationMessage[] | null {
+  const before = normalizeHistory(seen.envelope.history)
+  const now = normalizeHistory([...history])
+  const reply = clipText(seen.reply)
+  if (!reply) return null
+  let replyAt = now.length - 1
+  while (replyAt >= 0 && !(now[replyAt].role === 'assistant' && now[replyAt].text === reply)) replyAt--
+  if (replyAt < 0) return null
+  let askedAt = replyAt - 1
+  while (askedAt >= 0 && now[askedAt].role === 'system') askedAt--
+  if (askedAt >= 0 && now[askedAt].role !== 'user') return null
+
+  const core = (messages: readonly ConversationMessage[]): ConversationMessage[] => messages.filter(message => message.role !== 'system')
+  const beforeCore = core(before)
+  const nowCore = core(now.slice(0, Math.max(askedAt, 0)))
+  if (nowCore.length > beforeCore.length) return null
+  const offset = beforeCore.length - nowCore.length
+  if (nowCore.some((message, i) => message.role !== beforeCore[offset + i].role || message.text !== beforeCore[offset + i].text)) return null
+
+  const known = new Set(before.filter(message => message.role === 'system').map(message => message.text))
+  return now.filter((message, i) => (i > replyAt && message.role !== 'system') || (message.role === 'system' && !known.has(message.text)))
+}
+
+/** El mensaje para un proceso vivo: lo que cambio desde su ultimo turno y el pedido nuevo. null: hay que empezar de nuevo. */
+export function formatContinuation(seen: SeenTurn, envelope: RuntimeContextEnvelope): string | null {
+  const unseen = unseenMessages(seen, envelope.history)
+  if (!unseen) return null
+  const same = (a: unknown, b: unknown): boolean => JSON.stringify(a ?? null) === JSON.stringify(b ?? null)
+  const previous = seen.envelope
+  const text = formatContextEnvelope({
+    ...envelope,
+    personaText: same(previous.personaText, envelope.personaText) ? undefined : envelope.personaText,
+    agentsMd: same(previous.agentsMd, envelope.agentsMd) ? undefined : envelope.agentsMd,
+    skills: same(previous.skills, envelope.skills) ? undefined : envelope.skills,
+    todos: same(previous.todos, envelope.todos) ? undefined : envelope.todos,
+    // El resumen y los temas reemplazan mensajes viejos que este proceso todavia tiene enteros.
+    compactSummary: undefined,
+    topics: undefined,
+    history: unseen
+  }, { continuation: true, fullCurrent: true })
+  return previous.planModeActive && !envelope.planModeActive
+    ? `El modo plan termino: ya podes escribir archivos y ejecutar comandos.\n\n${text}`
+    : text
 }

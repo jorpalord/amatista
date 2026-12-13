@@ -1,10 +1,11 @@
 import { app } from 'electron'
-import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process'
+import { ChildProcessWithoutNullStreams, spawn, type SpawnOptionsWithoutStdio } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
-import { createInterface } from 'node:readline'
-import { formatContextEnvelope } from './context-envelope'
+import { ClaudeLiveSession, ClaudeProcessEndedError, type ClaudeTurnHooks } from './claude-live-session'
+import { formatContextEnvelope, formatContinuation, type SeenTurn } from './context-envelope'
 import { antigravityIsolatedEnv, writeAntigravityMcpConfig, writeAntigravitySettingsForAuthMode } from './antigravity-home'
 import { MCP_APPROVAL_PIPE_PATH } from './mcp-pipe-name'
 import { listComposedToolDefinitions } from './composed-tools'
@@ -178,7 +179,7 @@ function claudeExitErrorMessage(
     }
     const result = firstString(record, ['result', 'response', 'text'])
     if (tags.length > 0 || result) {
-      const head = `Claude terminó con código ${String(code)}${tags.length > 0 ? ` (${tags.join(', ')})` : ''}`
+      const head = `${code === null ? 'Claude devolvió un error' : `Claude terminó con código ${String(code)}`}${tags.length > 0 ? ` (${tags.join(', ')})` : ''}`
       return [result ? `${head}:` : `${head}.`, result, stderrText ? `stderr: ${stderrText}` : undefined]
         .filter(Boolean)
         .join('\n')
@@ -389,6 +390,24 @@ function mcpAssistantServerSpawnSpec(bundle: 'mcp-q-server.cjs' | 'mcp-lab-serve
 /** Q1: herramientas propias de Claude Code que el chat de Q nunca usa (no trabaja sobre archivos ni la web). */
 export const Q_CLAUDE_BLOCKED_TOOLS = ['Bash', 'Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Task', 'Read', 'Glob', 'Grep', 'LS']
 
+/** Procesos de Claude esperando el proximo mensaje, del que hace mas que no se usa al mas reciente (toda la app). */
+const liveIdle = new Set<CliAgentRuntime>()
+/** Cada proceso vivo ocupa memoria (claude.exe y su servidor MCP): los chats que no se usan lo sueltan. */
+export const MAX_IDLE_CLAUDE = 4
+
+function claudeIdleMs(): number {
+  const override = Number(process.env.AMATISTA_CLAUDE_IDLE_MS) // opt-in para pruebas
+  return Number.isFinite(override) && override > 0 ? override : 10 * 60_000
+}
+
+type SpawnClaude = (args: string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams
+const spawnRealClaude: SpawnClaude = (args, options) => spawn(claudeCommand(), args, options)
+let spawnClaude = spawnRealClaude
+/** Solo pruebas: un proceso falso en lugar del binario. Sin argumento, vuelve al real. */
+export function setClaudeSpawnerForTests(fake?: SpawnClaude): void {
+  spawnClaude = fake ?? spawnRealClaude
+}
+
 export class CliAgentRuntime extends EventEmitter {
   private config: ConfigureOptions | null = null
   private sessionId?: string
@@ -403,6 +422,10 @@ export class CliAgentRuntime extends EventEmitter {
    *  Reseteado a false apenas se consume -- nunca sobrevive al turno que lo
    *  seteo. */
   private cancelledByUs = false
+  /** Claude: proceso vivo de este chat y lo que ya tiene en memoria (claude-live-session.ts). */
+  private live: ClaudeLiveSession | null = null
+  private seen: SeenTurn | null = null
+  private idleTimer: NodeJS.Timeout | null = null
 
   configure(options: ConfigureOptions): void {
     this.stop()
@@ -417,8 +440,10 @@ export class CliAgentRuntime extends EventEmitter {
    * (perderia la continuidad real de sesion, ej. --resume de claude-cli).
    * Muta SOLO el campo sandbox del config ya guardado -- confirmado real
    * que argsFor()/permissionArgs() leen this.config.sandbox FRESCO en cada
-   * send() (claude-cli/antigravity-cli spawnean un proceso nuevo por
-   * turno), asi que el proximo turno ya usa el valor nuevo sin reconectar.
+   * send(): antigravity-cli arranca un proceso por turno, y el proceso vivo
+   * de claude-cli se reemplaza cuando cambian sus flags (huella, ver
+   * sendClaude()), asi que el proximo turno ya usa el valor nuevo.
+   * Lo mismo vale para los otros update*() de abajo.
    */
   updateSandbox(sandbox: SandboxMode): void {
     if (this.config) this.config.sandbox = sandbox
@@ -427,8 +452,8 @@ export class CliAgentRuntime extends EventEmitter {
   /**
    * Familia A (computer use): mismo patron EXACTO que updateSandbox() de
    * arriba -- mutacion en caliente del config ya guardado, sin reconectar
-   * (cada turno CLI spawnea un proceso nuevo, asi que el proximo turno ya
-   * ve el valor nuevo). Llamado desde runtime-state.ts, setComputerUseActive(),
+   * (el proximo turno ya ve el valor nuevo: Antigravity arranca un proceso
+   * por turno, y Claude reemplaza su proceso vivo si cambian sus flags). Llamado desde runtime-state.ts, setComputerUseActive(),
    * para que activar/desactivar el toggle del composer se refleje en el
    * PROXIMO turno CLI sin que el usuario tenga que reconectar el panel.
    */
@@ -443,9 +468,9 @@ export class CliAgentRuntime extends EventEmitter {
 
   /**
    * `maxTurnsCli`: mismo patron exacto que updateSandbox() de arriba --
-   * mutacion en caliente del config ya guardado, sin reconectar (cada turno
-   * de claude-cli spawnea un proceso nuevo, asi que el proximo turno ya ve
-   * el valor nuevo). Llamado desde ipc-agent.ts antes de cada send() para que
+   * mutacion en caliente del config ya guardado, sin reconectar (el limite es
+   * uno de los flags de Claude: si cambia, el proximo turno reemplaza el
+   * proceso vivo). Llamado desde ipc-agent.ts antes de cada send() para que
    * cambiar el limite en Configuracion no exija reconectar el panel.
    */
   updateMaxTurns(maxTurnsCli: number | undefined): void {
@@ -469,9 +494,9 @@ export class CliAgentRuntime extends EventEmitter {
    * threadear un `--effort` ademas seria redundante con la eleccion de
    * modelo, no investigado si conflictua.
    */
-  async send(text: string, context?: RuntimeContextEnvelope, effort?: string): Promise<CliAgentResult> {
+  async send(text: string, context?: RuntimeContextEnvelope, effort?: string, hooks?: ClaudeTurnHooks): Promise<CliAgentResult> {
     if (!this.config) throw new Error('Runtime CLI no configurado.')
-    if (this.config.kind === 'claude') return this.sendClaude(text, context, effort)
+    if (this.config.kind === 'claude') return this.sendClaude(text, context, effort, hooks)
     return this.sendAntigravity(text, context)
   }
 
@@ -693,292 +718,131 @@ export class CliAgentRuntime extends EventEmitter {
     return ['--mode', 'accept-edits', '--add-dir', this.config.workspace]
   }
 
-  private sendClaude(text: string, context?: RuntimeContextEnvelope, effort?: string): Promise<CliAgentResult> {
-    if (!this.config) return Promise.reject(new Error('Claude runtime no configurado.'))
-
-    // Fase 17 Parte 2 Tarea 2: bifurcacion condicional (decision tomada y
-    // justificada en su momento, ver docs/_arch/CONTRACT.md -- migrar TODO
-    // sendClaude() a stream-json arriesgaba una regresion silenciosa en el
-    // camino mayoritario para resolver un caso opt-in). Turno SIN imagenes:
-    // ver mas abajo.
-    const images = currentImageAttachments(context)
-    if (images.length > 0) return this.sendClaudeWithImages(text, context, images, effort)
-
-    const prompt = context ? formatContextEnvelope(context) : text
-    // Capturado UNA vez por turno: el mismo N va al flag y al mensaje de
-    // error_max_turns de mas abajo (claudeExitErrorMessage), aunque el
-    // setting cambie mientras el proceso corre.
-    const maxTurns = this.maxTurns()
-
-    const args: string[] = [
-      '-p', prompt,
-      '--output-format', 'json',
+  /** Flags del proceso vivo. Todo lo que decide permisos, modelo o herramientas esta aca: si algo cambia, cambia la
+   *  huella y el proceso se reemplaza (los flags se fijan al arrancar). */
+  private claudeArgs(maxTurns: number, effort?: string): string[] {
+    if (!this.config) return []
+    const args = [
+      '-p',
+      '--input-format', 'stream-json',
+      '--output-format', 'stream-json',
+      '--include-partial-messages',
+      // --print + stream-json lo exige: sin --verbose el binario rechaza el proceso entero.
+      '--verbose',
       '--max-turns', String(maxTurns),
-      // Reintegracion de claude-cli (docs/_arch/verify_claude_cli_reintegration.md,
-      // Tarea 3): unico cambio real respecto al codigo pre-dec378c. Confirmado
-      // real con prueba A/B (claude -p ... vs claude -p ... --no-session-persistence,
-      // conteo de archivos en ~/.claude/projects/ antes/despues) -- solo aplica en
-      // modo --print (este camino y el de imagenes, ambos --print), no es variable
-      // de entorno, va como argv.
+      // Nada en disco (~/.claude/projects): la conversacion vive en el proceso y, si se pierde, la recompone Amatista.
+      // Por eso tampoco hay --resume: con este flag nunca encuentra la sesion.
       '--no-session-persistence',
-      ...this.permissionArgs()
+      ...this.permissionArgs(),
+      // Sin --strict-mcp-config en el taller, a proposito: se suma a los MCP que el usuario ya tenga configurados.
+      ...this.claudeMcpArgs()
     ]
-
-    // Servidor MCP de LSP: `--mcp-config` con un JSON INLINE (confirmado
-    // real en verify_mcp_server.md que --mcp-config acepta "JSON files or
-    // strings", no solo archivos) -- efimero por turno, sin escribir nada a
-    // disco, sin --strict-mcp-config a proposito (se SUMA a cualquier MCP
-    // que el usuario ya tenga configurado por su cuenta -- claude mcp add,
-    // .mcp.json de su proyecto -- nunca lo reemplaza). Sin bloquear el
-    // turno si el bundle no existe todavia (mcpLspServerSpawnSpec() null).
-    args.push(...this.claudeMcpArgs())
-
     if (this.config.model.trim()) args.push('--model', this.config.model.trim())
-    // Bug real encontrado en la verificacion en vivo (no anticipado en el
-    // diseno): --resume <sessionId> falla SIEMPRE con --no-session-persistence
-    // activo -- Claude Code CLI nunca escribio esa sesion a disco, asi que
-    // "--resume" no encuentra nada real que resumir ("No conversation found
-    // with session ID: ..."), confirmado reproduciendo un turno de 2 pasos
-    // real (texto + imagen) contra el binario real. this.sessionId ya NO se
-    // usa para --resume aca (nunca funcionaria) -- la continuidad de
-    // conversacion para claude-cli pasa a depender por completo de que
-    // ipc-agent.ts mande el contexto COMPLETO en cada turno (ver el fix
-    // simetrico en seedContext, ipc-agent.ts), no de un --resume que este
-    // flag rompe de raiz.
-    // Fase 13: --effort confirmado real en modo headless -p (thinking_tokens
-    // medible 0 -> 417 entre low/high sobre la misma pregunta, ver
-    // docs/_arch/CONTRACT.md). SOLO si el usuario eligio un nivel — cada
-    // turno spawnea un proceso `claude` nuevo (ver spawn() mas abajo), asi
-    // que no hace falta reconectar para cambiarlo turno a turno.
     if (effort) args.push('--effort', effort)
-
-    return new Promise<CliAgentResult>((resolve, reject) => {
-      const child = spawn(claudeCommand(), args, {
-        cwd: this.config!.workspace,
-        env: this.buildEnv(),
-        windowsHide: true,
-        shell: false
-      })
-
-      this.activeProcess = child
-      let stdout = ''
-      let stderr = ''
-
-      child.stdout.on('data', chunk => { stdout += chunk.toString() })
-      child.stderr.on('data', chunk => {
-        const value = chunk.toString()
-        stderr += value
-        this.emit('log', { type: 'stderr', text: value })
-      })
-
-      child.on('error', error => {
-        this.activeProcess = null
-        reject(error)
-      })
-
-      child.stdin.end()
-
-      child.on('exit', code => {
-        this.activeProcess = null
-        // Fix real (docs/_arch/verify_cli_clean_cancellation_design.md):
-        // chequeado PRIMERO, antes del `code !== 0` generico -- code:null
-        // (la firma real de "lo matamos con una señal", confirmado real
-        // ayer) cae en el mismo branch que un crash real si no se
-        // distingue aca. partialText vacio a proposito: stdout truncado
-        // por un kill a mitad de generacion no es texto de asistente
-        // confiable (a diferencia del loop API, que acumula texto real
-        // turno a turno).
-        if (this.cancelledByUs) {
-          this.cancelledByUs = false
-          reject(new TurnCancelledError(''))
-          return
-        }
-        if (code !== 0) {
-          // Fix B (verify_claude_cli_max_turns_y_error_real.md): el motivo
-          // real (ej. error_max_turns) viene en stdout, no en stderr --
-          // parsear ANTES del mensaje generico, mismo precedente que
-          // sendAntigravity() mas abajo. Sin JSON valido -> stderr/generico.
-          let failure: Record<string, unknown> | null = null
-          try {
-            const parsedFailure: unknown = JSON.parse(stdout)
-            if (typeof parsedFailure === 'object' && parsedFailure !== null && !Array.isArray(parsedFailure)) {
-              failure = parsedFailure as Record<string, unknown>
-            }
-          } catch {
-            // stdout vacio o no-JSON: cae al stderr/generico de siempre.
-          }
-          reject(claudeFailure(claudeExitErrorMessage(failure, code, stderr, maxTurns), failure))
-          return
-        }
-
-        try {
-          const parsed = JSON.parse(stdout)
-          const record = asRecord(parsed)
-          // E4.2: un resultado con is_error es un error aunque el codigo de salida sea 0 (mismo criterio que el
-          // camino con streaming, mas abajo): antes se mostraba el texto del error como respuesta del asistente.
-          if (record.is_error === true) {
-            reject(claudeFailure(firstString(record, ['result', 'response', 'text']) || 'Claude devolvió un error.', record))
-            return
-          }
-          const result = firstString(record, ['result', 'response', 'text']) ?? stdout.trim()
-          const sessionId = firstString(record, ['session_id', 'sessionId'])
-          if (sessionId) this.sessionId = sessionId
-          resolve({ text: result, sessionId, raw: parsed })
-        } catch {
-          resolve({ text: stdout.trim() })
-        }
-      })
-    })
+    return args
   }
 
   /**
-   * Fase 17 Parte 2 Tarea 2: camino SOLO para turnos con imagenes.
-   * --input-format/--output-format stream-json reemplazan -p <texto>/
-   * --output-format json UNICAMENTE aca -- max-turns/permissionArgs()/
-   * model/resume/effort se preservan identicos a sendClaude(), confirmado
-   * contra el transporte real en su momento (no asumido).
-   *
-   * Parseo linea por linea (mismo patron readline que ya usaba, antes del
-   * retiro de gemini-cli, sendGemini() en este archivo) -- NUNCA acumular
-   * todo stdout y hacer un JSON.parse
-   * unico al final: stream-json emite VARIAS lineas JSON por turno
-   * (system/init, rate_limit_event, assistant, system/post_turn_summary,
-   * la linea final), asi que ese string acumulado no es JSON valido. La
-   * regresion exacta que se identifico en su momento: el try/catch viejo
-   * la habria absorbido en silencio, devolviendo las lineas crudas como si
-   * fueran la respuesta.
-   *
-   * La linea final se identifica por tener is_error (boolean) -- ninguna
-   * de las otras lineas del stream trae ese campo, confirmado con el
-   * output real. No tiene "type" propio, a diferencia de
-   * system/assistant/rate_limit_event.
+   * Un turno de Claude. Reusa el proceso vivo del chat si arranco con los mismos flags, entorno y herramientas, y si su
+   * memoria coincide con el historial; si no, arranca otro con el contexto completo (lo que antes pasaba siempre).
    */
-  private sendClaudeWithImages(
-    text: string,
-    context: RuntimeContextEnvelope | undefined,
-    images: ChatAttachment[],
-    effort?: string
-  ): Promise<CliAgentResult> {
-    if (!this.config) return Promise.reject(new Error('Claude runtime no configurado.'))
-    const promptText = context ? formatContextEnvelope(context) : text
-    // Mismo criterio que sendClaude() de arriba: un unico N por turno.
+  private async sendClaude(text: string, context?: RuntimeContextEnvelope, effort?: string, hooks: ClaudeTurnHooks = {}): Promise<CliAgentResult> {
+    if (!this.config) throw new Error('Claude runtime no configurado.')
+    if (this.activeProcess) throw new Error('Claude ya tiene un turno en curso en este chat.')
+    const { workspace } = this.config
     const maxTurns = this.maxTurns()
+    const args = this.claudeArgs(maxTurns, effort)
+    const env = this.buildEnv()
+    const fingerprint = createHash('sha256').update(JSON.stringify([
+      args, workspace, env.ANTHROPIC_API_KEY ?? null, env.ANTHROPIC_BASE_URL ?? null,
+      // En "Acceso completo" las recetas aprobadas no viajan en los flags, pero el servidor MCP las lista al arrancar.
+      this.config.assistantRole ? null : listComposedToolDefinitions(workspace)
+    ])).digest('hex')
 
-    const args: string[] = [
-      '--input-format', 'stream-json',
-      '--output-format', 'stream-json',
-      // Confirmado en vivo (Tarea 3, pre-dec378c): --print + --output-format=stream-json
-      // exige --verbose o claude rechaza el proceso entero antes de leer
-      // stdin ("Error: When using --print, --output-format=stream-json
-      // requires --verbose") -- no es opcional para este camino.
-      '--verbose',
-      '--max-turns', String(maxTurns),
-      // Reintegracion de claude-cli: mismo flag que sendClaude() de arriba,
-      // este camino tambien corre en modo --print (ver comentario ahi).
-      '--no-session-persistence',
-      ...this.permissionArgs()
-    ]
+    const images = claudeImageBlocks(currentImageAttachments(context))
+    const message = (prompt: string): unknown[] => [{ type: 'text', text: prompt }, ...images]
+    const fullPrompt = context ? formatContextEnvelope(context, { fullCurrent: true }) : text
 
-    // Servidor MCP de LSP: mismo mecanismo que sendClaude() (sin imagenes)
-    // de arriba -- ver el comentario completo ahi.
-    args.push(...this.claudeMcpArgs())
-
-    if (this.config.model.trim()) args.push('--model', this.config.model.trim())
-    // Mismo bug real que sendClaude() de arriba -- --resume nunca funciona
-    // con --no-session-persistence activo, ver comentario completo ahi.
-    if (effort) args.push('--effort', effort)
-
-    const userMessage = {
-      type: 'user',
-      message: {
-        role: 'user',
-        content: [{ type: 'text', text: promptText }, ...claudeImageBlocks(images)]
+    const kept = this.live?.reusable && this.live.fingerprint === fingerprint ? this.live : null
+    const continuation = kept && context && this.seen ? formatContinuation(this.seen, context) : null
+    if (kept && continuation !== null) {
+      try {
+        return await this.runClaudeTurn(kept, message(continuation), context, maxTurns, hooks)
+      } catch (error) {
+        // El proceso guardado se murio mientras esperaba: si no llego nada del modelo, ninguna herramienta corrio.
+        if (!(error instanceof ClaudeProcessEndedError) || error.sawActivity || error.rateLimitRejected) throw this.claudeEndedFailure(error, maxTurns)
+        this.emit('log', { type: 'stderr', text: 'El proceso de Claude habia terminado: se arranca otro con el contexto completo.' })
       }
     }
 
-    return new Promise<CliAgentResult>((resolve, reject) => {
-      const child = spawn(claudeCommand(), args, {
-        cwd: this.config!.workspace,
-        env: this.buildEnv(),
-        windowsHide: true,
-        shell: false
-      })
+    this.dropLive()
+    const child = spawnClaude(args, { cwd: workspace, env, windowsHide: true, shell: false })
+    const fresh = new ClaudeLiveSession(child, fingerprint, workspace, (type, value) => this.emit('log', { type, text: value }))
+    this.live = fresh
+    try {
+      return await this.runClaudeTurn(fresh, message(fullPrompt), context, maxTurns, hooks)
+    } catch (error) {
+      throw this.claudeEndedFailure(error, maxTurns)
+    }
+  }
 
-      this.activeProcess = child
-      const stdout = createInterface({ input: child.stdout })
-      let stderr = ''
-      let resultRecord: Record<string, unknown> | null = null
-      let rateLimitRejected = false // E4.2: un rate_limit_event rechazado en este turno
+  private async runClaudeTurn(session: ClaudeLiveSession, content: unknown[], context: RuntimeContextEnvelope | undefined, maxTurns: number, hooks: ClaudeTurnHooks): Promise<CliAgentResult> {
+    liveIdle.delete(this)
+    this.clearIdleTimer()
+    this.seen = null
+    this.cancelledByUs = false
+    this.activeProcess = session.child
+    let keep = false
+    try {
+      const outcome = await session.run(content, hooks)
+      const record = outcome.record
+      if (!record) return { text: outcome.text || outcome.stderr.trim() || 'Claude completó el turno sin resultado final.' }
+      // E4.2: un resultado con is_error es un error aunque el proceso siga vivo o salga con codigo 0.
+      if (record.is_error === true) {
+        throw claudeFailure(claudeExitErrorMessage(record, null, outcome.stderr, maxTurns), record, outcome.rateLimitRejected)
+      }
+      const result = (firstString(record, ['result', 'response', 'text']) ?? '').trim()
+      const reply = !result || outcome.text.endsWith(result) ? outcome.text : [outcome.text, result].filter(Boolean).join('\n\n')
+      const sessionId = firstString(record, ['session_id', 'sessionId'])
+      keep = session.reusable && this.live === session && Boolean(context)
+      if (keep && context) this.seen = { envelope: context, reply }
+      return { text: reply, sessionId, raw: record }
+    } catch (error) {
+      if (error instanceof ClaudeProcessEndedError && this.cancelledByUs) throw new TurnCancelledError(error.partialText)
+      throw error
+    } finally {
+      this.activeProcess = null
+      this.cancelledByUs = false
+      if (keep) this.keepIdle()
+      else if (this.live === session) this.dropLive()
+    }
+  }
 
-      stdout.on('line', line => {
-        const trimmed = line.trim()
-        if (!trimmed) return
-        try {
-          const parsed = JSON.parse(trimmed)
-          const record = asRecord(parsed)
-          if (isRejectedRateLimitEvent(record)) rateLimitRejected = true
-          if (typeof record.is_error === 'boolean') resultRecord = record
-        } catch {
-          this.emit('log', { type: 'stdout', text: trimmed })
-        }
-      })
+  private claudeEndedFailure(error: unknown, maxTurns: number): unknown {
+    if (!(error instanceof ClaudeProcessEndedError)) return error
+    return claudeFailure(claudeExitErrorMessage(null, error.code, error.stderr, maxTurns), null, error.rateLimitRejected)
+  }
 
-      child.stderr.on('data', chunk => {
-        const value = chunk.toString()
-        stderr += value
-        this.emit('log', { type: 'stderr', text: value })
-      })
+  /** El proceso queda esperando el proximo mensaje, con dos topes: tiempo sin uso y cantidad en toda la app. */
+  private keepIdle(): void {
+    this.idleTimer = setTimeout(() => this.dropLive(), claudeIdleMs())
+    this.idleTimer.unref?.()
+    liveIdle.add(this)
+    while (liveIdle.size > MAX_IDLE_CLAUDE) (liveIdle.values().next().value as CliAgentRuntime).dropLive()
+  }
 
-      child.on('error', error => {
-        this.activeProcess = null
-        reject(error)
-      })
+  private clearIdleTimer(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer)
+    this.idleTimer = null
+  }
 
-      // Defensivo (encontrado en vivo antes del fix de --verbose de arriba):
-      // si el proceso rechaza el input y cierra stdin del otro lado antes de
-      // que termine el write, node emite un 'error' propio en el socket de
-      // stdin que NO pasa por child.on('error', ...) -- sin este handler,
-      // ese evento sin listener tira el proceso entero de Amatista abajo
-      // (unhandled 'error' event). child.on('exit', ...) igual corre y
-      // rechaza con el stderr real.
-      child.stdin.on('error', () => {})
-
-      child.stdin.write(JSON.stringify(userMessage) + '\n')
-      child.stdin.end()
-
-      child.on('exit', code => {
-        this.activeProcess = null
-        // Fix real (docs/_arch/verify_cli_clean_cancellation_design.md):
-        // mismo chequeo, mismo motivo que sendClaude() de arriba.
-        if (this.cancelledByUs) {
-          this.cancelledByUs = false
-          reject(new TurnCancelledError(''))
-          return
-        }
-        if (code !== 0) {
-          // Fix B: mismo criterio que sendClaude() de arriba, reusando el
-          // `resultRecord` que el handler 'line' ya extrae del stream (la
-          // linea final con `is_error`) en vez de reparsear nada.
-          reject(claudeFailure(claudeExitErrorMessage(resultRecord, code, stderr, maxTurns), resultRecord, rateLimitRejected))
-          return
-        }
-
-        if (!resultRecord) {
-          resolve({ text: stderr.trim() || 'Claude completó el turno sin resultado final.' })
-          return
-        }
-
-        if (resultRecord.is_error === true) {
-          reject(claudeFailure(firstString(resultRecord, ['result', 'response', 'text']) || 'Claude devolvió un error.', resultRecord, rateLimitRejected))
-          return
-        }
-
-        const resultText = firstString(resultRecord, ['result', 'response', 'text']) ?? ''
-        const sessionId = firstString(resultRecord, ['session_id', 'sessionId'])
-        if (sessionId) this.sessionId = sessionId
-        resolve({ text: resultText, sessionId, raw: resultRecord })
-      })
-    })
+  private dropLive(): void {
+    this.clearIdleTimer()
+    liveIdle.delete(this)
+    this.seen = null
+    const session = this.live
+    this.live = null
+    session?.kill()
   }
 
   /**
@@ -1112,15 +976,17 @@ export class CliAgentRuntime extends EventEmitter {
     this.cancelledByUs = true
     // Con su arbol: lo que el CLI lanzo (shells en segundo plano, monitores
     // de logs) quedaba huerfano con kill() en Windows -- ver process-tree.ts.
-    killProcessTree(this.activeProcess)
+    if (this.live?.child === this.activeProcess) this.live.kill()
+    else killProcessTree(this.activeProcess)
     return true
   }
 
   stop(): void {
-    if (this.activeProcess) {
+    if (this.activeProcess && this.activeProcess !== this.live?.child) {
       killProcessTree(this.activeProcess)
     }
     this.activeProcess = null
+    this.dropLive()
     this.sessionId = undefined
   }
 }

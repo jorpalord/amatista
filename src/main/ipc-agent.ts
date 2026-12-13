@@ -744,6 +744,8 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
   // actual), no solo en el primer turno -- ya no depende de --resume, que
   // cli-agent-runtime.ts dejo de intentar para este runtime (ver comentario
   // ahi). El resto de los runtimes CLI/Codex no cambian este criterio.
+  // Desde 2026-12-13 claude-cli tiene un proceso vivo por chat: el contexto completo se sigue mandando SIEMPRE hasta
+  // cli-agent-runtime.ts, que decide si alcanza con lo nuevo (formatContinuation) o hay que empezar de nuevo.
   const seedContext =
     model.runtime === 'claude-cli' ||
     (!session.activeContextSeeded && context.history.length > 0)
@@ -1255,6 +1257,16 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
   // reset de sessionId de stop() (preserva la continuidad --conversation de
   // Antigravity).
   session.cancelCurrentTurn = (): void => { cliRuntime.cancelTurn() }
+  const emitCli = (method: string, params: Record<string, unknown>): void => {
+    sendSessionEvent(chatId, { chatId: requestChatId, workspace: requestWorkspace, kind: 'notification', method, params })
+  }
+  // Claude escribe en vivo (claude-live-session.ts): el texto se ve y se guarda mientras llega, y cada herramienta
+  // suya es un paso del turno, como en los demas runtimes. Antigravity sigue entregando todo al final.
+  let streamed = false
+  const coalescer = new DeltaCoalescer(delta => {
+    emitCli('item/agentMessage/delta', { itemId: output.messageId, delta })
+    output.append(delta)
+  })
   try {
     // Reintegracion de claude-cli: effort vuelve a threadearse hasta
     // cliRuntime.send() -- CliAgentRuntime.send() lo ignora por completo si
@@ -1263,31 +1275,25 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
     // aca tampoco.
     // `maxTurnsCli` (Configuracion -> Herramientas del workspace): refrescado
     // desde `settings` VIVO (runtime-state.ts) antes de cada turno -- mismo
-    // patron que updateSandbox(): cada turno de claude-cli spawnea un proceso
-    // nuevo, asi que cambiar el limite en Configuracion aplica al proximo
-    // turno sin reconectar el panel. Antigravity lo ignora (sin flag
+    // patron que updateSandbox(): si cambio, el proximo turno reemplaza el
+    // proceso vivo de Claude, asi que el limite de Configuracion aplica al
+    // proximo turno sin reconectar el panel. Antigravity lo ignora (sin flag
     // equivalente en `agy`, ver AppSettings.maxTurnsCli).
     cliRuntime.updateMaxTurns(settings.maxTurnsCli)
-    const result = await cliRuntime.send(payload.text, seedContext, payload.effort)
+    const result = await cliRuntime.send(payload.text, seedContext, payload.effort, {
+      onText: delta => { streamed = true; coalescer.push(delta) },
+      onToolStatus: params => { coalescer.flush(); emitCli('item/toolCall/status', params) }
+    })
+    coalescer.finish()
     session.activeContextSeeded = true
     // E2.3: el consumo sale del resultado crudo de cada CLI.
     setRunUsage(chatId, session.activeRuntime === 'antigravity' ? usageFromAntigravityEnvelope(result.raw) : usageFromClaudeResult(result.raw))
     const itemId = output.messageId
     output.finish(result.text)
-    sendSessionEvent(chatId, {
-      chatId: requestChatId,
-      workspace: requestWorkspace,
-      kind: 'notification',
-      method: 'item/agentMessage/delta',
-      params: { itemId, delta: result.text }
-    })
-    sendSessionEvent(chatId, {
-      chatId: requestChatId,
-      workspace: requestWorkspace,
-      kind: 'notification',
-      method: 'turn/completed',
-      params: {}
-    })
+    // Con streaming, el texto ya esta en pantalla: el final lo REEMPLAZA (agregarlo lo mostraria dos veces).
+    if (streamed) emitCli('item/completed', { itemId, item: { type: 'agentMessage', id: itemId, text: result.text } })
+    else emitCli('item/agentMessage/delta', { itemId, delta: result.text })
+    emitCli('turn/completed', {})
     // Fix real (docs/_arch/verify_claude_cli_compaction_design.md, Hallazgo 3
     // de verify_external_review_findings.md): mismo patron fire-and-forget
     // que el branch API de arriba -- antes, claude-cli/antigravity-cli nunca
@@ -1322,6 +1328,7 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
     // agentState='error'), y NUNCA relanza para este caso puntual.
     // Cualquier OTRO error (crash genuino del binario, code!==0 real) sigue
     // propagandose identico a como lo hacia antes de este fix.
+    coalescer.finish()
     if (error instanceof TurnCancelledError) {
       session.activeContextSeeded = true
       output.cancelled(error.partialText)
