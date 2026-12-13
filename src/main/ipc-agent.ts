@@ -34,7 +34,13 @@ import {
   type DeepSeekPwaHooks,
   type ToolProtocolCatalogOptions
 } from './deepseek-pwa-runtime'
-import { analyzeTextToolCall, describeRejectedToolCall, ToolCallLineGate } from './deepseek-pwa-tool-call'
+import { analyzeTextToolCall, describeRejectedToolCall, formatCorrectionMessage, isCorrectable, ToolCallLineGate } from './deepseek-pwa-tool-call'
+import type { ToolRunResult } from './deepseek-pwa-runtime'
+
+/** Avisos automaticos de formato por turno de DeepSeek PWA antes de rendirse con una nota (fix 2026-12-09). */
+export const MAX_FORMAT_CORRECTIONS = 2
+/** Paso visible en el turno cuando Amatista le pide a DeepSeek que repita una llamada que no se pudo leer. */
+export const FORMAT_CORRECTION_STEP = 'Llamada ilegible: se le pidio a DeepSeek que la repita'
 import { recordDeepSeekExchange, recordDeepSeekLengthLimit } from './deepseek-pwa-thermometer'
 import { describeStreamOutcome, type DeepSeekTurnOutcome } from './deepseek-pwa-stream'
 import { AGENTS_MD_LINE_WARNING_THRESHOLD, refreshAgentsMdCache } from './agents-md'
@@ -975,16 +981,20 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
     const gate = new ToolCallLineGate()
     let shownThisRound = false
     let separatorPending = false
+    let roundVisible = '' // lo que se mostro en vivo en esta ronda (para conservarlo si se pide corregir el formato)
+    let formatCorrections = 0
     const pushVisible = (text: string): void => {
       if (!text) return
       if (separatorPending && text.trim()) { coalescer.push('\n\n'); separatorPending = false }
       coalescer.push(text)
+      roundVisible += text
       if (text.trim()) shownThisRound = true
     }
-    const settleGate = (dispatched: boolean): void => {
-      pushVisible(gate.settle(dispatched))
+    const settleGate = (dispatched: boolean, blockStart?: number): void => {
+      pushVisible(gate.settle(dispatched, blockStart))
       if (dispatched && shownThisRound) separatorPending = true
       shownThisRound = false
+      roundVisible = ''
     }
     // Texto que DeepSeek escribio antes de cada llamada despachada ("Voy a revisar el entorno..."): ya se vio en vivo,
     // asi que tambien queda en el mensaje final, en orden, antes de la respuesta.
@@ -1083,23 +1093,32 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
         throw new RunFailure(registered ? `${verdict.message}\n\n${registered}` : verdict.message, kind, httpStatus !== undefined ? { httpStatus } : {})
       }
 
-      // Solo se despacha una respuesta que TERMINA en una linea TOOL_CALL bien formada (deepseek-pwa-tool-call.ts),
-      // con texto antes o sin el: un TOOL_CALL citado dentro de una frase o de un bloque de codigo, con texto
-      // despues, o con sintaxis invalida NUNCA se ejecuta.
+      // Fix 2026-12-09 (tolerante al leer, estricto al ejecutar -- deepseek-pwa-tool-call.ts): se despachan las
+      // llamadas que TERMINAN la respuesta, en cualquiera de las 4 formas (linea TOOL_CALL, XML, DSML nativo, JSON),
+      // todas las del final y en orden. Lo que parece un pedido pero no se puede leer (roto, con texto despues, o
+      // dentro de un bloque de codigo al final) NO se ejecuta: se le pide a DeepSeek que lo repita bien, hasta
+      // MAX_FORMAT_CORRECTIONS veces por turno, sin intervencion del usuario. Una mencion en prosa es respuesta final.
       const analysis = analyzeTextToolCall(result.outcome.responseText)
-      settleGate(analysis.kind === 'call')
+      const correct = analysis.kind === 'rejected' && isCorrectable(analysis.reason) && formatCorrections < MAX_FORMAT_CORRECTIONS
+      const visibleBefore = roundVisible
+      settleGate(analysis.kind === 'calls' || correct, analysis.kind === 'calls' ? analysis.blockStart : undefined)
 
-      if (analysis.kind !== 'call') {
-        // Respuesta final real. Si menciono un TOOL_CALL que no se despacho, se dice honesto en vez de reintentar
-        // solo (docs/_experiments/deepseek-pwa-tools/CONTRACT.md, Tarea 3: "mostrar la respuesta cruda con un aviso,
-        // nunca reintento automatico").
+      if (correct) {
+        formatCorrections++
+        if (visibleBefore.trim()) preambles.push(visibleBefore.trim())
+        emit('item/toolCall/status', { name: FORMAT_CORRECTION_STEP, phase: 'start' })
+        emit('item/toolCall/status', { name: FORMAT_CORRECTION_STEP, phase: 'done', ok: true })
+        outgoingText = withToolProtocolReminder(formatCorrectionMessage(analysis))
+        continue
+      }
+      if (analysis.kind !== 'calls') {
+        // Respuesta final real. Si quedo un pedido sin ejecutar (prosa, o ya sin correcciones), se dice honesto.
         const shown = analysis.kind === 'rejected'
           ? `${result.outcome.responseText}\n\n${describeRejectedToolCall(analysis)}`
           : result.outcome.responseText
         finalOutcome = { ...result.outcome, responseText: withPreambles(shown) }
         break
       }
-      const call = analysis.call
       if (analysis.preamble) preambles.push(analysis.preamble)
 
       // TOOL_CALL real reconocido -- ejecuta la tool de VERDAD, MISMO toolRegistry.execute()/resolveApproval()/
@@ -1114,12 +1133,20 @@ async function dispatchTurnForWindow(chatId: string, payload: RunTurnPayload, se
       // los crea para runtimes API, alcance deliberado, ver runtime-state.ts): si son null, get_diagnostics/
       // find_definition/find_references/list_symbols/terminal_exec degradan solos con su mensaje honesto de
       // siempre ("este runtime no tiene..."), sin logica nueva que mantener aca.
-      emit('item/toolCall/status', { name: call.name, phase: 'start', ...call.args })
-      const toolResult = await toolRegistry.execute(call.name, call.args, buildPwaToolContext())
-      // E2.2: con lineDiff, igual que el camino API (runtime-state.ts, wireApi): el paso muestra "+n -m" y el registro
-      // de la ejecucion guarda el cambio (file_change).
-      emit('item/toolCall/status', { name: call.name, phase: 'done', ok: toolResult.ok, ...call.args, ...(toolResult.ok && toolResult.lineDiff ? { lineDiff: toolResult.lineDiff } : {}) })
-      outgoingText = toolResultMessage(toolResult.output, analysis.ignoredCalls)
+      // Lote (fix 2026-12-09): todas las llamadas del final, en orden, cada una con su aprobacion de siempre. Detener
+      // entre una y otra corta el lote (el control de arriba del loop cierra el turno como cancelado).
+      const results: ToolRunResult[] = []
+      for (const call of analysis.calls) {
+        if (session.turnAbortSignal?.signal.aborted) break
+        emit('item/toolCall/status', { name: call.name, phase: 'start', ...call.args })
+        const toolResult = await toolRegistry.execute(call.name, call.args, buildPwaToolContext())
+        // E2.2: con lineDiff, igual que el camino API (runtime-state.ts, wireApi): el paso muestra "+n -m" y el
+        // registro de la ejecucion guarda el cambio (file_change).
+        emit('item/toolCall/status', { name: call.name, phase: 'done', ok: toolResult.ok, ...call.args, ...(toolResult.ok && toolResult.lineDiff ? { lineDiff: toolResult.lineDiff } : {}) })
+        results.push({ name: call.name, output: toolResult.output })
+      }
+      if (results.length < analysis.calls.length) continue
+      outgoingText = toolResultMessage(results, analysis.ignoredCalls)
     }
 
     coalescer.finish()

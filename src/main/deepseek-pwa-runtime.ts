@@ -96,43 +96,48 @@ export function buildToolProtocolInstructions(options: ToolProtocolCatalogOption
 Herramientas reales disponibles:
 ${lines.join('\n')}
 
-Para usar UNA herramienta, tu respuesta COMPLETA tiene que ser EXACTAMENTE esta linea, sin nada de texto antes ni despues:
+Para usar una herramienta, TERMINA tu respuesta con la llamada en su propia linea:
 
 TOOL_CALL: nombre_de_la_herramienta(parametro1="valor1", parametro2="valor2")
 
-Solo se ejecuta si tu respuesta completa es esa unica linea: si mencionas un TOOL_CALL dentro de un texto o como ejemplo, NO se ejecuta. Todos los valores van entre comillas dobles, incluso numeros y booleanos (por ejemplo limite="5", activo="false"). Dentro de un valor, escribi las comillas dobles como \\" y las barras invertidas como \\\\ (un salto de linea como \\n).
+Podes pedir VARIAS en la misma respuesta, una por linea y todas al final: las ejecuto en orden y te mando todos los resultados juntos (por ejemplo, leer tres archivos de una vez). Podes escribir una frase corta antes de las llamadas; despues de ellas, nada. Todos los valores van entre comillas dobles, incluso numeros y booleanos (por ejemplo limite="5", activo="false"). Dentro de un valor, escribi las comillas dobles como \\" y las barras invertidas como \\\\ (un salto de linea como \\n).
 
-Yo ejecuto la herramienta de verdad y te mando el resultado real en mi proximo mensaje, con este formato:
+Yo ejecuto las herramientas de verdad y te mando el resultado real en mi proximo mensaje, con este formato:
 
 TOOL_RESULT: <resultado>
 
-Ahi seguis, pidiendo otra herramienta si hace falta, o dando tu respuesta final si ya tenes todo lo que necesitas. Cuando ya no necesites ninguna herramienta mas, responde normal, en texto libre, SIN ningun TOOL_CALL. Algunas herramientas (por ejemplo cerrar aplicaciones, bloquear la pantalla, apagar/reiniciar, o controlar el mouse/teclado/navegador) le piden confirmacion real al usuario antes de ejecutarse de verdad -- si el usuario la rechaza, te lo digo como resultado y segui sin insistir.
+Ahi seguis, pidiendo mas herramientas si hace falta, o dando tu respuesta final si ya tenes todo lo que necesitas. Cuando ya no necesites ninguna herramienta mas, responde normal, en texto libre, SIN ninguna llamada. Algunas herramientas (por ejemplo cerrar aplicaciones, bloquear la pantalla, apagar/reiniciar, o controlar el mouse/teclado/navegador) le piden confirmacion real al usuario antes de ejecutarse de verdad -- si el usuario la rechaza, te lo digo como resultado y segui sin insistir.
 
 Reglas del protocolo (importantes):
 - Encadena herramientas hasta terminar TODO lo que te pidieron. No te detengas a mitad de camino a explicar, resumir ni pedir confirmacion: la explicacion va SOLO en tu respuesta final.
-- No anuncies lo que vas a hacer. Si vas a usar una herramienta, tu respuesta es SOLO la linea TOOL_CALL (nada de "Los leo:" ni "Voy a revisar..." antes).
-- Una sola herramienta por respuesta; si necesitas varias, pedilas de a una.
-- Nunca uses tu formato nativo de llamadas a funciones (por ejemplo <｜DSML｜...>): en esta conversacion solo funciona TOOL_CALL.`
+- Si necesitas varias herramientas que no dependen una de otra, pedilas juntas en la misma respuesta: cada respuesta tuya es un viaje de ida y vuelta lento.
+- Si una llamada no se pudo leer, te aviso con un TOOL_RESULT y la repetis bien.`
 }
 
 /** Recordatorio corto del protocolo para CADA mensaje posterior al primero de una conversacion (las instrucciones
  *  completas viajan solo en el primero): en uso real, lejos de ellas, DeepSeek volvio a narrar antes de la llamada o a
  *  usar su formato nativo, y el parser (fail-closed) no despacha nada de eso. */
 export const TOOL_PROTOCOL_REMINDER =
-  '[Recordatorio de Amatista: si todavia falta algo de lo que te pidieron, tu respuesta completa tiene que ser SOLO la proxima linea TOOL_CALL -- sin texto antes ni despues y sin tu formato nativo de llamadas. Cuando termines TODO lo pedido, responde en texto libre.]'
+  '[Recordatorio de Amatista: si todavia falta algo de lo que te pidieron, termina tu respuesta con las proximas llamadas (una o varias lineas TOOL_CALL, sin texto despues). Cuando termines TODO lo pedido, responde en texto libre, sin llamadas.]'
 
 /** Mensaje del usuario en una conversacion ya iniciada, con el recordatorio del protocolo al final. */
 export function withToolProtocolReminder(text: string): string {
   return `${text}\n\n${TOOL_PROTOCOL_REMINDER}`
 }
 
-/** Resultado real de una herramienta, en el formato del protocolo, con el recordatorio al final. `ignoredCalls`: las
- *  llamadas que el modelo pidio en la misma respuesta despues de la primera (no se ejecutaron), para que las pida. */
-export function toolResultMessage(output: string, ignoredCalls: readonly string[] = []): string {
+export interface ToolRunResult { name: string; output: string }
+
+/** Resultados reales de las herramientas de una respuesta, en el formato del protocolo, con el recordatorio al final.
+ *  Una sola: `TOOL_RESULT: <salida>` (como siempre). Varias: un bloque numerado por herramienta, en el orden pedido.
+ *  `ignoredCalls`: las que pasaron el tope por respuesta (no se ejecutaron). */
+export function toolResultMessage(results: readonly ToolRunResult[], ignoredCalls: readonly string[] = []): string {
+  const body = results.length === 1
+    ? `TOOL_RESULT: ${results[0].output}`
+    : results.map((r, i) => `TOOL_RESULT (${i + 1}/${results.length}) ${r.name}: ${r.output}`).join('\n\n')
   const ignored = ignoredCalls.length > 0
-    ? `\n\n[Amatista: pediste ${ignoredCalls.length + 1} herramientas en una misma respuesta y solo se ejecuto la primera. No se ejecuto: ${ignoredCalls.join(', ')}. Si todavia las necesitas, pedilas de a una.]`
+    ? `\n\n[Amatista: pediste mas herramientas de las que se ejecutan por respuesta. No se ejecuto: ${ignoredCalls.join(', ')}. Si todavia las necesitas, pedilas de nuevo.]`
     : ''
-  return withToolProtocolReminder(`TOOL_RESULT: ${output}${ignored}`)
+  return withToolProtocolReminder(`${body}${ignored}`)
 }
 
 // El parser de las respuestas TOOL_CALL vive en deepseek-pwa-tool-call.ts (modulo puro, probado aislado).

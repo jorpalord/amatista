@@ -1,6 +1,6 @@
-// Protocolo de texto de DeepSeek PWA (src/main/deepseek-pwa-runtime.ts): las reglas que corrigen los desvios vistos en
-// uso real (narrar antes de la llamada, formato nativo DSML, valores sin comillas) y el recordatorio que viaja en cada
-// mensaje posterior al primero (TOOL_RESULT y mensajes del usuario en una conversacion ya iniciada).
+// Protocolo de texto de DeepSeek PWA (src/main/deepseek-pwa-runtime.ts): instrucciones, resultados (uno o varios) y el
+// recordatorio que viaja en cada mensaje posterior al primero. Fix 2026-12-09: varias llamadas por respuesta y sin las
+// prohibiciones (no narrar, una por respuesta, no usar el formato nativo) que cortaban tareas en uso real.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { buildToolProtocolInstructions, TOOL_PROTOCOL_REMINDER, toolResultMessage, withToolProtocolReminder } from '../../src/main/deepseek-pwa-runtime'
@@ -8,21 +8,26 @@ import { analyzeTextToolCall } from '../../src/main/deepseek-pwa-tool-call'
 
 const instructions = buildToolProtocolInstructions({ isPrincipalChat: true, hasWebSearchIntegration: false, planModeActive: false })
 
-test('instrucciones: incluyen las 4 reglas contra los desvios reales y el formato exacto de siempre', () => {
+test('instrucciones: formato de siempre, varias llamadas por respuesta, y sin las prohibiciones que cortaban tareas', () => {
   assert.match(instructions, /TOOL_CALL: nombre_de_la_herramienta\(parametro1="valor1", parametro2="valor2"\)/)
   assert.match(instructions, /Encadena herramientas hasta terminar TODO/)
-  assert.match(instructions, /No anuncies lo que vas a hacer/)
-  assert.match(instructions, /Una sola herramienta por respuesta/)
-  assert.match(instructions, /Nunca uses tu formato nativo de llamadas a funciones/)
+  assert.match(instructions, /Podes pedir VARIAS en la misma respuesta/)
+  assert.match(instructions, /pedilas juntas en la misma respuesta/)
   assert.match(instructions, /incluso numeros y booleanos/)
+  assert.doesNotMatch(instructions, /Una sola herramienta por respuesta/)
+  assert.doesNotMatch(instructions, /No anuncies lo que vas a hacer/)
+  assert.doesNotMatch(instructions, /formato nativo/)
 })
 
-test('recordatorio: TOOL_RESULT conserva el formato y lleva el recordatorio al final', () => {
-  const message = toolResultMessage('dir   docs\nfile  README.md')
-  assert.ok(message.startsWith('TOOL_RESULT: dir   docs\nfile  README.md'))
-  assert.ok(message.endsWith(TOOL_PROTOCOL_REMINDER))
-  assert.match(TOOL_PROTOCOL_REMINDER, /SOLO la proxima linea TOOL_CALL/)
-  assert.match(TOOL_PROTOCOL_REMINDER, /formato nativo/)
+test('resultados: una herramienta conserva el formato de siempre; varias van numeradas y en orden; todo con el recordatorio', () => {
+  const one = toolResultMessage([{ name: 'list_dir', output: 'dir   docs\nfile  README.md' }])
+  assert.ok(one.startsWith('TOOL_RESULT: dir   docs\nfile  README.md'))
+  assert.ok(one.endsWith(TOOL_PROTOCOL_REMINDER))
+  const two = toolResultMessage([{ name: 'list_dir', output: 'a.txt' }, { name: 'read_file', output: 'hola' }], ['read_file'])
+  assert.ok(two.startsWith('TOOL_RESULT (1/2) list_dir: a.txt\n\nTOOL_RESULT (2/2) read_file: hola'))
+  assert.match(two, /No se ejecuto: read_file/)
+  assert.ok(two.endsWith(TOOL_PROTOCOL_REMINDER))
+  assert.match(TOOL_PROTOCOL_REMINDER, /una o varias lineas TOOL_CALL, sin texto despues/)
 })
 
 test('recordatorio: el mensaje del usuario queda intacto al principio', () => {
@@ -32,7 +37,6 @@ test('recordatorio: el mensaje del usuario queda intacto al principio', () => {
 })
 
 test('seguridad: un modelo que repite el recordatorio junto a una llamada NO dispara la llamada', () => {
-  // El recordatorio menciona TOOL_CALL: si el modelo lo copiara alrededor de una llamada, el parser la sigue rechazando.
   const echoed = analyzeTextToolCall(`TOOL_CALL: list_dir(path=".")\n\n${TOOL_PROTOCOL_REMINDER}`)
   assert.equal(echoed.kind, 'rejected')
 })

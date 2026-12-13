@@ -1,5 +1,9 @@
 # PENDING.md — Backlog del experimento deepseek-pwa-tools
 
+## ABIERTO (2026-12-13) — Formato tolerante, sin probar con la cuenta real
+
+El parser nuevo se probó con los textos reales de una captura del usuario y un DeepSeek falso. Falta una conversación larga con la cuenta real: si aparece una quinta forma, y cuántas correcciones automáticas hacen falta por turno.
+
 ## Decisión del usuario: ¿implementar el puente de imágenes/archivos?
 
 Investigación completa en `CONTRACT.md`. No implementado -- pedido explícito del usuario ("con esto decidimos si vale la pena antes de construir nada"). Si se decide seguir, quedan reales:

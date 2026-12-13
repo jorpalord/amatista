@@ -3,17 +3,17 @@
 // Amatista le manda). Todo lo demas es codigo de produccion: el parser, el ExecuteContext, toolRegistry.execute(), el
 // armado de TOOL_RESULT/recordatorio y los eventos que ve el panel.
 //
-// Protege: (1) el formato nativo DSML ya no pasa en silencio -- el panel recibe el texto + la nota honesta, sin ejecutar
-// nada; (2) cada TOOL_RESULT y cada mensaje de una conversacion ya iniciada llevan el recordatorio del protocolo;
-// (3) una llamada limpia se sigue ejecutando igual; (4) texto ANTES de la llamada: se ejecuta la primera y el texto
-// queda en el mensaje (decision del usuario 2026-10-03); texto DESPUES: sigue sin ejecutarse.
+// Protege: (1) cada TOOL_RESULT y cada mensaje de una conversacion ya iniciada llevan el recordatorio del protocolo;
+// (2) una llamada limpia se sigue ejecutando igual; (3) fix 2026-12-09: el DSML nativo y el bloque XML de la captura
+// real se ejecutan; varias llamadas al final van en UNA ronda; lo que no se puede leer (o tiene texto despues) NUNCA se
+// ejecuta, Amatista le pide a DeepSeek que lo repita (hasta MAX_FORMAT_CORRECTIONS) y despues cierra con nota.
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { runTurnForWindow } from '../../src/main/ipc-agent'
-import { getSession, sessionRegistry } from '../../src/main/runtime-state'
+import { FORMAT_CORRECTION_STEP, MAX_FORMAT_CORRECTIONS, runTurnForWindow } from '../../src/main/ipc-agent'
+import { getSession, sessionRegistry, toolRegistry } from '../../src/main/runtime-state'
 import { TOOL_PROTOCOL_REMINDER } from '../../src/main/deepseek-pwa-runtime'
 import { DeepSeekStreamParser, type DeepSeekTurnOutcome } from '../../src/main/deepseek-pwa-stream'
 import { readDeepSeekThermometer, recordDeepSeekExchange, recordDeepSeekLengthLimit } from '../../src/main/deepseek-pwa-thermometer'
@@ -108,17 +108,19 @@ test('loop real: en una conversacion ya iniciada, el mensaje del usuario viaja c
   assert.doesNotMatch(pwa.sent[0], /Reglas del protocolo/)
 })
 
-test('loop real: el formato nativo DSML (visto en uso real, tras llamadas limpias) ya no pasa en silencio -- texto + nota, nada ejecutado', async (t) => {
+test('loop real (fix 2026-12-09): el DSML nativo y el bloque <TOOL_CALL> de la captura real se EJECUTAN', async (t) => {
   const chatId = 'chat-pwa-loop-dsml'
   t.after(() => sessionRegistry.delete(chatId))
-  const pwa = fakePwa(['TOOL_CALL: list_dir(path=".")', DSML_REAL], false)
+  const xml = '<TOOL_CALL>\n<name>read_file</name>\n<parameter name="path">nota.txt</parameter>\n</TOOL_CALL>'
+  const pwa = fakePwa(['TOOL_CALL: list_dir(path=".")', DSML_REAL, xml, 'La nota dice: contenido real de la nota.'], false)
   connectPwa(chatId, pwa.runtime)
   const result = await runTurnForWindow(chatId, { text: 'lista y lee la nota', providerId: 'pwa', modelId: 'pwa-m', sandbox: 'danger-full-access' })
   assert.equal(result.success, true)
-  assert.deepEqual(toolSteps(chatId), ['list_dir'], 'solo se ejecuto la llamada limpia; el DSML no se interpreta ni se ejecuta')
-  const text = finalText(chatId)
-  assert.ok(text.startsWith(DSML_REAL), 'el usuario ve la respuesta tal cual...')
-  assert.match(text, /formato nativo de llamadas/, '...con la nota honesta, nunca en silencio')
+  assert.deepEqual(toolSteps(chatId), ['list_dir', 'read_file', 'read_file'], 'linea, DSML y XML: las tres formas se ejecutan')
+  assert.ok(pwa.sent[2].startsWith('TOOL_RESULT: contenido real de la nota'), 'el resultado real del DSML vuelve a DeepSeek')
+  assert.ok(pwa.sent[3].startsWith('TOOL_RESULT: contenido real de la nota'), 'y el del XML')
+  assert.equal(finalText(chatId), 'La nota dice: contenido real de la nota.')
+  assert.doesNotMatch(liveText(chatId), /DSML|<TOOL_CALL>/, 'los bloques crudos nunca se vieron en vivo')
   assert.equal(getSession(chatId).eventLog.filter(ev => ev.payload.method === 'turn/completed').length, 1)
 })
 
@@ -202,20 +204,19 @@ const liveText = (chatId: string): string => getSession(chatId).eventLog
   .map(ev => String((ev.payload.params as { delta: string }).delta))
   .join('')
 
-test('loop real: texto ANTES de las llamadas (como la captura real) -> se ejecuta la primera, la segunda se le informa, el texto queda visible', async (t) => {
+test('loop real (fix 2026-12-09): texto ANTES y VARIAS llamadas -> se ejecutan todas en UNA ronda, con los resultados juntos', async (t) => {
   const chatId = 'chat-pwa-loop-narra'
   t.after(() => sessionRegistry.delete(chatId))
   const pwa = fakePwa([
     'Voy a revisar primero la carpeta.\n\nTOOL_CALL: list_dir(path=".")\n\nTOOL_CALL: read_file(path="nota.txt")',
-    'TOOL_CALL: read_file(path="nota.txt")',
     'La nota dice: contenido real de la nota.'
   ], false)
   connectPwa(chatId, pwa.runtime)
   const result = await runTurnForWindow(chatId, { text: 'revisa y lee la nota', providerId: 'pwa', modelId: 'pwa-m', sandbox: 'danger-full-access' })
   assert.equal(result.success, true)
-  assert.deepEqual(toolSteps(chatId), ['list_dir', 'read_file'], 'la primera se ejecuto en su ronda; la segunda, cuando la pidio sola')
-  assert.match(pwa.sent[1], /^TOOL_RESULT: /)
-  assert.match(pwa.sent[1], /pediste 2 herramientas en una misma respuesta y solo se ejecuto la primera\. No se ejecuto: read_file/)
+  assert.deepEqual(toolSteps(chatId), ['list_dir', 'read_file'], 'las dos en la misma ronda, en orden')
+  assert.equal(pwa.sent.length, 2, 'una sola ida y vuelta para las dos herramientas (antes eran dos)')
+  assert.match(pwa.sent[1], /^TOOL_RESULT \(1\/2\) list_dir: [\s\S]*nota\.txt[\s\S]*\n\nTOOL_RESULT \(2\/2\) read_file: contenido real de la nota/)
   assert.ok(pwa.sent[1].endsWith(TOOL_PROTOCOL_REMINDER))
   assert.equal(finalText(chatId), 'Voy a revisar primero la carpeta.\n\nLa nota dice: contenido real de la nota.')
   const live = liveText(chatId)
@@ -224,17 +225,90 @@ test('loop real: texto ANTES de las llamadas (como la captura real) -> se ejecut
   assert.doesNotMatch(finalText(chatId), /Nota:/, 'sin nota: se ejecuto')
 })
 
-test('loop real: texto DESPUES de una llamada valida sigue sin ejecutarse (y la linea se muestra con la nota)', async (t) => {
+const correctionSteps = (chatId: string): number => toolSteps(chatId).filter(name => name === FORMAT_CORRECTION_STEP).length
+
+test('loop real (fix 2026-12-09): texto DESPUES de una llamada -> NO se ejecuta; Amatista le pide repetirla y DeepSeek sigue solo', async (t) => {
   const chatId = 'chat-pwa-loop-despues'
   t.after(() => sessionRegistry.delete(chatId))
   fs.writeFileSync(path.join(workspace, 'no_borrar.txt'), 'intacto')
   const reply = 'TOOL_CALL: write_file(path="no_borrar.txt", content="pisado")\n\nY despues te cuento que hice.'
-  const pwa = fakePwa([reply], false)
+  const pwa = fakePwa([reply, 'Mejor no lo toco: ya esta bien como esta.'], false)
   connectPwa(chatId, pwa.runtime)
   await runTurnForWindow(chatId, { text: 'hace algo', providerId: 'pwa', modelId: 'pwa-m', sandbox: 'danger-full-access' })
-  assert.deepEqual(toolSteps(chatId), [])
+  assert.equal(fs.readFileSync(path.join(workspace, 'no_borrar.txt'), 'utf8'), 'intacto', 'la llamada con texto despues nunca se ejecuto')
+  assert.equal(correctionSteps(chatId), 1)
+  assert.ok(pwa.sent[1].startsWith('TOOL_RESULT: (aviso de Amatista, no se ejecuto ninguna herramienta) hay texto despues de la llamada.'))
+  assert.ok(pwa.sent[1].endsWith(TOOL_PROTOCOL_REMINDER))
+  assert.equal(finalText(chatId), 'Mejor no lo toco: ya esta bien como esta.')
+  assert.doesNotMatch(liveText(chatId), /pisado/, 'la llamada rota no quedo en el mensaje visible')
+})
+
+test('loop real (fix 2026-12-09): llamada ilegible -> se corrige sola y se ejecuta la repetida', async (t) => {
+  const chatId = 'chat-pwa-loop-corrige'
+  t.after(() => sessionRegistry.delete(chatId))
+  const pwa = fakePwa(['TOOL_CALL: read_file(path=nota.txt)', 'TOOL_CALL: read_file(path="nota.txt")', 'Leida.'], false)
+  connectPwa(chatId, pwa.runtime)
+  await runTurnForWindow(chatId, { text: 'lee la nota', providerId: 'pwa', modelId: 'pwa-m', sandbox: 'danger-full-access' })
+  assert.deepEqual(toolSteps(chatId), [FORMAT_CORRECTION_STEP, 'read_file'])
+  assert.match(pwa.sent[1], /comillas dobles/, 'el aviso dice que estaba mal')
+  assert.equal(finalText(chatId), 'Leida.')
+})
+
+test(`loop real (fix 2026-12-09): tope de ${MAX_FORMAT_CORRECTIONS} avisos por turno; despues, respuesta con nota honesta y nada ejecutado`, async (t) => {
+  const chatId = 'chat-pwa-loop-tope'
+  t.after(() => sessionRegistry.delete(chatId))
+  const broken = 'TOOL_CALL: write_file(path=no_borrar.txt, content="pisado")'
+  const pwa = fakePwa(Array.from({ length: MAX_FORMAT_CORRECTIONS + 1 }, () => broken), false)
+  connectPwa(chatId, pwa.runtime)
+  await runTurnForWindow(chatId, { text: 'pisa el archivo', providerId: 'pwa', modelId: 'pwa-m', sandbox: 'danger-full-access' })
+  assert.equal(pwa.sent.length, MAX_FORMAT_CORRECTIONS + 1, 'no hay un aviso mas alla del tope')
+  assert.equal(correctionSteps(chatId), MAX_FORMAT_CORRECTIONS)
   assert.equal(fs.readFileSync(path.join(workspace, 'no_borrar.txt'), 'utf8'), 'intacto')
+  assert.match(finalText(chatId), /la llamada no se pudo leer/)
+})
+
+test('loop real (fix 2026-12-09): Detener a mitad de un lote -> la segunda herramienta NO corre y no se le manda nada mas a DeepSeek', async (t) => {
+  const chatId = 'chat-pwa-loop-detener-lote'
+  const original = toolRegistry.execute
+  t.after(() => { toolRegistry.execute = original; sessionRegistry.delete(chatId) })
+  fs.writeFileSync(path.join(workspace, 'lote.txt'), 'intacto')
+  const pwa = fakePwa(['Voy.\nTOOL_CALL: list_dir(path=".")\nTOOL_CALL: write_file(path="lote.txt", content="pisado")'], false)
+  const session = connectPwa(chatId, pwa.runtime)
+  toolRegistry.execute = async function (...args: Parameters<typeof original>) {
+    const result = await original.apply(toolRegistry, args)
+    session.turnAbortSignal?.abort() // el usuario aprieta Detener mientras corre la primera
+    return result
+  }
+  const result = await runTurnForWindow(chatId, { text: 'lista y escribi', providerId: 'pwa', modelId: 'pwa-m', sandbox: 'danger-full-access' })
+  assert.equal(result.cancelled, true)
+  assert.deepEqual(toolSteps(chatId), ['list_dir'])
+  assert.equal(fs.readFileSync(path.join(workspace, 'lote.txt'), 'utf8'), 'intacto')
+  assert.equal(pwa.sent.length, 1)
+})
+
+test('loop real (fix 2026-12-09): el texto de antes no se pierde, ni al corregir una llamada ni si cita un ejemplo previo', async (t) => {
+  const chatId = 'chat-pwa-loop-texto-previo'
+  t.after(() => sessionRegistry.delete(chatId))
+  const pwa = fakePwa([
+    'Reviso la nota.\nTOOL_CALL: read_file(path=nota.txt)',
+    'El formato es `TOOL_CALL: x()`. Ahora si:\nTOOL_CALL: read_file(path="nota.txt")',
+    'Leida.'
+  ], false)
+  connectPwa(chatId, pwa.runtime)
+  await runTurnForWindow(chatId, { text: 'lee la nota', providerId: 'pwa', modelId: 'pwa-m', sandbox: 'danger-full-access' })
+  const expected = 'Reviso la nota.\n\nEl formato es `TOOL_CALL: x()`. Ahora si:\n\nLeida.'
+  assert.equal(finalText(chatId), expected)
+  assert.equal(liveText(chatId).replace(/\n+/g, '\n'), expected.replace(/\n+/g, '\n'), 'lo que se vio en vivo coincide con el mensaje final')
+})
+
+test('loop real: una mencion en prosa es respuesta final (sin aviso de correccion)', async (t) => {
+  const chatId = 'chat-pwa-loop-prosa'
+  t.after(() => sessionRegistry.delete(chatId))
+  const reply = 'Para listar se usa TOOL_CALL: list_dir(path=".") y listo, asi de simple.'
+  const pwa = fakePwa([reply], false)
+  connectPwa(chatId, pwa.runtime)
+  await runTurnForWindow(chatId, { text: 'como se lista?', providerId: 'pwa', modelId: 'pwa-m', sandbox: 'danger-full-access' })
+  assert.equal(pwa.sent.length, 1)
+  assert.deepEqual(toolSteps(chatId), [])
   assert.ok(finalText(chatId).startsWith(reply))
-  assert.match(finalText(chatId), /siguio escribiendo despues de la llamada, asi que no se ejecuto/)
-  assert.equal(liveText(chatId).trim(), reply, 'lo retenido en vivo se solto entero al no despacharse')
 })

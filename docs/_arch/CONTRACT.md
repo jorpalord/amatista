@@ -8272,6 +8272,26 @@ Pedido del usuario (2026-12-03): mientras Q ejecuta un comando, que la mascota s
 
 Archivos: `src/renderer/public/mascot/mascot-cursor.js`, `tests/regression/mascot-cursor.test.ts` (nuevos); `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`.
 
+## Fix — DeepSeek PWA: tolerante al leer, estricto al ejecutar (2026-12-13, rama experiment/amatista-cubic)
+
+Pedido del usuario, con una captura: DeepSeek respondía llamadas bien pensadas y Amatista las rechazaba por el formato («creo que puse demasiadas restricciones»).
+
+**Causa:** el parser aceptaba una sola forma (una línea `TOOL_CALL: f(a="b")` sola en la respuesta). DeepSeek, sobre todo tras varias rondas, vuelve a su formato nativo (DSML), lo envuelve en XML, escribe una frase antes o pide varias herramientas juntas. Todo eso terminaba el turno con una nota y el usuario tenía que insistir. La restricción no protegía nada: la seguridad está en la ejecución (`toolRegistry.execute`: sandbox, aprobaciones, diálogos duros), que no cambió.
+
+**Contrato (`deepseek-pwa-tool-call.ts`):**
+- **Cuatro formas:** línea `TOOL_CALL`, bloque XML `<TOOL_CALL>`, DSML nativo (barras anchas o ASCII, con o sin espacios) y JSON con `name` **y** argumentos.
+- **Posición:** solo se ejecuta lo que **termina** la respuesta, fuera de un bloque de código. Una mención en prosa o un ejemplo en el medio nunca se ejecuta.
+- **Varias por respuesta:** hasta 8, en orden, cada una con su aprobación. Las que pasan del tope se informan a DeepSeek. Detener corta el lote.
+- **Todo o nada:** si una del lote no se puede leer, no se ejecuta ninguna.
+- **Corrección automática:** una llamada rota, con texto después o dentro de un bloque de código al final no se ejecuta; Amatista le pide a DeepSeek que la repita, hasta 2 veces por turno. Después, respuesta final con la nota honesta de siempre. Reemplaza la regla anterior de «cero reintento automático» solo para el formato.
+- El texto anterior a las llamadas se ve en vivo y queda en el mensaje final.
+
+**Verificación:** parser 27/27 (con los textos literales de la captura), protocolo 4/4, loop 14/14, **25 de 25 mutaciones** detectadas.
+
+**No verificado:** una conversación con la cuenta real de DeepSeek (se probó con las respuestas reales de la captura y un DeepSeek falso).
+
+Archivos: `src/main/deepseek-pwa-tool-call.ts`, `deepseek-pwa-runtime.ts`, `ipc-agent.ts`, y sus tres pruebas.
+
 ## Fix — el modelo del analista del laboratorio no se guardaba (rama experiment/amatista-cubic)
 
 Encontrado el 2026-12-08 al revisar el reinicio de configuración; corregido el 2026-12-09.
