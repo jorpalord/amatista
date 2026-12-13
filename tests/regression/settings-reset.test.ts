@@ -33,7 +33,7 @@ const ipcHandler = (channel: string) =>
 /** Una configuracion con TODOS los campos de AppSettings con un valor distinto del default. */
 function fullSettings(): AppSettings {
   return {
-    providers: [{ id: 'conexion-propia', name: 'Mia', type: 'openai', authMode: 'api-key', endpoint: 'https://api.example.test', enabled: true, models: [{ id: 'm1', providerId: 'conexion-propia', displayName: 'M1', model: 'm1', runtime: 'openai-api', enabled: true } as never] }],
+    providers: [{ id: 'conexion-propia', name: 'Mia', type: 'openai', authMode: 'api-key', endpoint: 'https://api.example.test', enabled: true, models: [{ id: 'm1', providerId: 'conexion-propia', displayName: 'M1', model: 'm1', runtime: 'openai-chat', enabled: true } as never] }],
     projectRoots: [{ id: 'r1', name: 'proyecto', path: 'D:\\proyecto' }],
     activeProviderId: 'conexion-propia',
     activeModelId: 'm1',
@@ -104,6 +104,20 @@ test('settings:resetLocalState (handler real): conserva aceptaciones, integracio
     assert.equal(current.qModelId, 'qcfg-claude-subscription-opus')
     assert.equal(current.compactionModelId, 'qcfg-claude-subscription-sonnet')
   }
+})
+
+test('ida y vuelta: TODOS los campos de AppSettings sobreviven guardar y cargar (antes se perdia el modelo del laboratorio)', () => {
+  // fullSettings() tiene todos los campos: el primer test lo compara con RESET_FIELD, que TypeScript obliga a completar.
+  const full = fullSettings()
+  saveSettings(full)
+  const loaded = loadSettings()
+  // JSON quita las claves en undefined (la carga agrega apiKey/apiKeyUnreadable en undefined: es lo mismo que ausentes).
+  const plain = (value: unknown): unknown => (value === undefined ? undefined : JSON.parse(JSON.stringify(value)))
+  for (const key of Object.keys(full) as Array<keyof AppSettings>) {
+    assert.deepEqual(plain(loaded[key]), plain(full[key]), `se pierde o cambia al guardar y cargar: ${key}`)
+  }
+  assert.equal(loaded.labProviderId, 'qcfg-claude-subscription')
+  assert.equal(loaded.labModelId, 'qcfg-claude-subscription-sonnet')
 })
 
 test('DeepSeek PWA aceptado por defecto: sin el campo o con false se carga en true, y se guarda en true', () => {

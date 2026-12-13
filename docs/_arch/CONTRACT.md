@@ -8272,6 +8272,30 @@ Pedido del usuario (2026-12-03): mientras Q ejecuta un comando, que la mascota s
 
 Archivos: `src/renderer/public/mascot/mascot-cursor.js`, `tests/regression/mascot-cursor.test.ts` (nuevos); `src/renderer/src/App.tsx`, `src/renderer/src/assets/main.css`.
 
+## Fix — el modelo del analista del laboratorio no se guardaba (rama experiment/amatista-cubic)
+
+Encontrado el 2026-12-08 al revisar el reinicio de configuración; corregido el 2026-12-09.
+
+**Causa:** `labProviderId`/`labModelId` (L5) estaban en `AppSettings` y `settings:save` los aceptaba en memoria, pero `settings-store.ts` no los escribía en `settings.json` ni los leía. Al cerrar Amatista el laboratorio volvía a pedir «Elegí con qué modelo piensa el analista».
+
+**Contrato:**
+- `StoredSettings` tiene `labProviderId?`/`labModelId?` (texto plano, no son secretos).
+- `loadSettings` los lee si son `string`, igual que `qProviderId`/`qModelId`; si no, `undefined`.
+- `saveSettings` los escribe.
+- **Regla nueva (prueba):** todo campo de `AppSettings` sobrevive guardar y cargar. `settings-reset.test.ts` guarda un `AppSettings` con todos los campos y compara uno por uno al cargar; como `RESET_FIELD` obliga a clasificar cada campo, un campo nuevo que no se guarde hace fallar esa prueba.
+
+**Verificación:**
+- `settings-reset.test.ts` 5/5 (la ida y vuelta es nueva). Sin el fix, falla justo en `labProviderId`.
+- **8 mutaciones** de `settings-store.ts` detectadas: no leer o no guardar cada uno de los dos campos del laboratorio, y no guardar el modelo de Q, la vista cubo, los presets o el modelo de compactación.
+- **App real**, dos arranques sobre el mismo storage aislado, sin cuentas y con una conexión falsa en `127.1:1`:
+  - se elige el modelo en la pestaña «Analista», se cierra la app y se abre otra vez;
+  - con el build anterior: 5/9 (`settings.json` sin el modelo y el laboratorio pidiéndolo de nuevo);
+  - con el fix: **9/9**.
+  - `AMATISTA_LAB_ROOT` apunta a una carpeta temporal: VirtualBox corre con una configuración vacía, sin la VM registrada (`vmExists: false` en las dos fases), y la VM real no se toca.
+- Suite **532/532**; typecheck y build limpios.
+
+Archivos: `src/main/settings-store.ts`, `tests/regression/settings-reset.test.ts`.
+
 ## Fix — cada click sobre la zona de la mascota desbordaba la pila (rama experiment/amatista-cubic)
 
 Encontrado el 2026-12-08 por la prueba en la app real del fix anterior, mientras se investigaban los trabones que reportó el usuario. Venía de `6cddaf6` (2026-09-17).

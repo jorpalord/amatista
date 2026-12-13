@@ -63,6 +63,9 @@ interface StoredSettings {
   /** Q1: modelo de Q (plano, no es secreto). */
   qProviderId?: string
   qModelId?: string
+  /** Banco de pruebas L5: modelo del analista (plano, no es secreto). Fix 2026-12-08: antes no se guardaba. */
+  labProviderId?: string
+  labModelId?: string
 }
 
 /** Fase 14: descarta cualquier valor invalido (no numerico, 0, negativo,
@@ -312,7 +315,11 @@ export function loadSettings(): AppSettings {
     layoutMode: stored.layoutMode === 'cube' ? 'cube' : 'grid',
     voice: stored.voice && typeof stored.voice === 'object' ? stored.voice : undefined,
     qProviderId: typeof stored.qProviderId === 'string' ? stored.qProviderId : undefined,
-    qModelId: typeof stored.qModelId === 'string' ? stored.qModelId : undefined
+    qModelId: typeof stored.qModelId === 'string' ? stored.qModelId : undefined,
+    // Fix 2026-12-08: el modelo del laboratorio se perdia al cerrar la app (settings:save lo aceptaba, pero este
+    // archivo no lo leia ni lo escribia). Mismo criterio que el de Q.
+    labProviderId: typeof stored.labProviderId === 'string' ? stored.labProviderId : undefined,
+    labModelId: typeof stored.labModelId === 'string' ? stored.labModelId : undefined
   }
 }
 
@@ -390,7 +397,9 @@ export function saveSettings(settings: AppSettings): void {
     layoutMode: settings.layoutMode === 'cube' ? 'cube' : 'grid',
     voice: settings.voice,
     qProviderId: settings.qProviderId,
-    qModelId: settings.qModelId
+    qModelId: settings.qModelId,
+    labProviderId: settings.labProviderId,
+    labModelId: settings.labModelId
   }
 
   writeFileSync(settingsPath(), JSON.stringify(stored, null, 2), 'utf8')

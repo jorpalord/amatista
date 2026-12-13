@@ -5,7 +5,7 @@
 ## ABIERTO — Configuración: reinicio y modelo del laboratorio (2026-12-08)
 
 - **No verificado:** el reinicio con la instalación real del usuario (se probó en la app real con un storage aislado de la misma forma, con DeepSeek en `false`).
-- **El modelo del laboratorio no se guarda:** `labProviderId`/`labModelId` están en `AppSettings` y `settings:save` los acepta, pero `loadSettings`/`saveSettings` (`settings-store.ts`) no los leen ni los escriben. Se pierde al cerrar la app. Encontrado al revisar el reinicio; no se corrigió en ese fix.
+- ~~**El modelo del laboratorio no se guarda**~~ — **corregido el 2026-12-09** (CONTRACT, «Fix — el modelo del analista del laboratorio no se guardaba»).
 - **Los trabones que reportó el usuario** («se traba o no responde como se debe» en chats y workspaces): el fix de la mascota explica los clicks sobre la esquina del compositor. Falta un caso concreto del usuario para buscar el resto. En su base real del 2026-12-08: ningún mensaje guardado ese día, chats vacíos creados y borrados en minutos, 3 sin carpeta, y uno que apunta a una conexión que ya no existe.
 
 ## ABIERTO — Espacio cúbico (rama experiment/amatista-cubic): lo no verificado y lo que sigue (2026-11-22)
